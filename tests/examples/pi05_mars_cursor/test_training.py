@@ -328,6 +328,115 @@ def test_a_fine_tune_on_a_time_budget_keeps_its_best_scored_weights(trained, mon
     assert torch.load(trained / "u_scored" / "adapter.pt")["meta"]["args"]["model"] == "scored"
 
 
+def test_a_fine_tune_reads_the_task_modules_scene_and_trains_on_its_rigid_copies(trained, tmp_path, monkeypatch):
+    """train_policy.py --token_source vlm_image --scene_from <module>: the policy reads the task module's view of the
+    scene in place of obstacle tokens (its fixed reduction copied in, the module's picture size) and trains on the
+    module's rigid copies of the demonstrations (its count, mirrored as its were); every split's scenes and the scored
+    layouts get their tokens, and pi0.5 is closed before training."""
+    from train import train_policy
+    from lerobot.policies.steering.processor_steering import SCENE_VLM_PATH
+
+    module = LearnedTaskModule(horizon=16, token_source="vlm_image", scene_dim=8, scene_tokens=16, image_size=224, scene_rank=4,
+                               token_geometry="relative")
+    module.set_reduction(torch.randn(module.scene_dim), torch.randn(module.scene_dim, 4))
+    AdapterModules.save_module(module, tmp_path / "m" / "adapter.pt", "task", meta={})
+    (tmp_path / "m" / "train_log.json").write_text(json.dumps({"args": {"rigid_motions": 1, "rigid_mirror": None, "vlm": SCENE_VLM_PATH}}))
+    monkeypatch.setattr(train_policy, "adapter_path", lambda name: tmp_path / name / "adapter.pt")
+    monkeypatch.setattr(train_policy, "adapter_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(train_policy, "policy_path", lambda name: trained / name)
+    rendered, closed = [], []
+
+    class Encoder:  # pi0.5 stand-in
+        def __init__(self, *a):
+            pass
+
+        def close(self):
+            closed.append(len(rendered))
+
+    def render(layouts, source, size, encoder):
+        rendered.append((len(layouts), source, size))
+        return np.random.default_rng(len(rendered)).standard_normal((len(layouts), module.scene_tokens, module.scene_dim)).astype(np.float16)
+
+    monkeypatch.setattr(train_policy, "SceneEncoder", Encoder)
+    monkeypatch.setattr(train_policy, "render_scene_array", render)
+    tiny = ["--val_demos", "6", "--steps", "2", "--batch", "8", "--log_every", "2", "--warmup", "1", "--targets", "4", "4",
+            "--reach", "0.35", "0.5", "--d_model", "32", "--layers", "1", "--heads", "2"]
+    train_policy.main(["--name", "sbase", "--n_demos", "20", *tiny])
+    autocast, loss = [], FlowPolicy.loss  # --bf16: every loss (the steps' and the val's) under bfloat16 autocast
+
+    def recorded(self, *a):
+        autocast.append(torch.is_autocast_enabled("cuda" if torch.cuda.is_available() else "cpu"))
+        return loss(self, *a)
+
+    monkeypatch.setattr(FlowPolicy, "loss", recorded)
+    # a demo-time budget's copies: encoded ENCODE_CHUNK layouts at a time, the tokens past RESIDENT_SCENE_BYTES kept on the host
+    samplers, sampler = [], train_policy.DemoSampler
+    monkeypatch.setattr(train_policy, "DemoSampler", lambda *a, **k: samplers.append(sampler(*a, **k)) or samplers[-1])
+    monkeypatch.setattr(train_policy, "ENCODE_CHUNK", 7)
+    monkeypatch.setattr(train_policy, "RESIDENT_SCENE_BYTES", 0)
+    # GPU_DUTY=0.5 (a GPU shared with a desktop): a pause as long as the work after every step and every encoded chunk
+    pauses = []
+    monkeypatch.setattr(train_policy.time, "sleep", pauses.append)
+    monkeypatch.setenv("GPU_DUTY", "0.5")
+    train_policy.main(["--name", "seen", "--init", "sbase", "--obstacle", IMAGE, "--n_demos", "10", "--token_source", "vlm_image",
+                       "--scene_from", "m", "--eval_steps", "2", "--eval_trials", "3", "--bf16", *tiny])
+    assert autocast and all(autocast)
+    assert all(s.scene["vlm_image"].device.type == "cpu" for s in samplers) and len(samplers) == 2
+    assert len(pauses) >= 2 + 3 and all(p >= 0 for p in pauses)  # the 2 steps and the encoded chunks
+    policy = load_policy(trained / "seen").model
+    assert (policy.scene_source, policy.scene_rank, policy.image_size, policy.obstacle_tokens) == ("vlm_image", 4, 224, False)
+    torch.testing.assert_close(policy.scene_basis, module.scene_basis) and torch.testing.assert_close(policy.scene_mean, module.scene_mean)
+    args = json.loads((trained / "seen" / "train_log.json").read_text())["args"]
+    assert args["rigid_motions"] == 1 and args["rigid_mirror"] is True and 0 < args["rigid_kept"] <= 10
+    n = 10 + args["rigid_kept"]
+    chunks = [7] * (n // 7) + ([n % 7] if n % 7 else []) + [6, 3]
+    assert [r[0] for r in rendered] == chunks and {r[1:] for r in rendered} == {("vlm_image", 224)}
+    assert closed == [len(chunks)]  # after the scored layouts', before training
+
+
+def test_a_user_module_on_a_policy_that_reads_the_scene_gives_it_its_scene(tmp_path, monkeypatch):
+    """train_adapter.py --kind user --model <a policy with a scene_source> (a fine-tune reading the task module's
+    tokens): every split's layouts carry that policy's scene tokens, reduced by its own reduction, so the reversals
+    and the field see the scene; with --policy-scene-store DIR the full-width tokens stay in a disk store, and a later
+    run on the same layouts (another user on the same seed) encodes none."""
+    from cursor_sa import dataset
+    from lerobot.policies.cursor_flow.modeling_cursor_flow import CursorFlowPolicy
+
+    torch.manual_seed(0)
+    policy = FlowPolicy(d_model=32, layers=1, heads=2, d_ff=64, action_scale=0.01, scene_source="vlm_image", scene_rank=4)
+    policy.set_reduction(torch.randn(policy.scene_dim), torch.randn(policy.scene_dim, 4))
+    CursorFlowPolicy.wrapping(policy).save_pretrained(tmp_path / "policies" / "sp")
+    monkeypatch.setattr(train_adapter, "policy_path", lambda name: tmp_path / "policies" / name)
+    monkeypatch.setattr(train_adapter, "adapter_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(train_adapter, "adapter_path", lambda name: tmp_path / name / "adapter.pt")
+    rendered, widths, closed = [], [], []
+
+    class Encoder:  # pi0.5 stand-in
+        def __init__(self, *a):
+            pass
+
+        def close(self):
+            closed.append(len(widths))
+
+    def render(layouts, source, size, encoder):
+        rendered.append(len(layouts))
+        return np.random.default_rng(len(layouts)).standard_normal((len(layouts), policy.scene_tokens, policy.scene_dim)).astype(np.float16)
+
+    scene_context = FlowPolicy.scene_context
+    monkeypatch.setattr(FlowPolicy, "scene_context", lambda self, obs, pos: widths.append(obs["scene"]["vlm_image"].shape[-1])
+                        or scene_context(self, obs, pos))
+    monkeypatch.setattr(train_adapter, "SceneEncoder", Encoder)
+    monkeypatch.setattr(train_adapter, "render_scene_array", render)
+    monkeypatch.setattr(dataset, "render_scene_array", render)
+    argv = ["--kind", "user", *ROT, "--model", "sp", *COMMON]
+    train_adapter.train(_args(*argv, "--name", "u"))
+    assert rendered == [60, 40] and widths and set(widths) == {4} and closed == [0]  # pi0.5 gone before the first use
+    store = ["--policy-scene-store", str(tmp_path / "store")]
+    for name in ("u1", "u2"):
+        train_adapter.train(_args(*argv, "--name", name, *store))
+    assert rendered == [60, 40, 60, 40] and (tmp_path / "u2" / "adapter.pt").exists()
+
+
 POOLED = ["--kind", "task", "--pooled", "POOLED", "--name", "x"]
 VIEWS_TASK = [*TASK, "--obstacle", IMAGE, "--name", "x", "--token-source", "vlm_views"]
 DISCS_TASK = [*TASK, "--obstacle", IMAGE, "--name", "x"]

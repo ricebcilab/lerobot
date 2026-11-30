@@ -174,10 +174,11 @@ def flow(policy, obs, x, t0, h, n, adapter=None):
     """n Euler steps of signed size h from flow time t0 through the policy's field, adapted by
     `adapter` (see `as_adapter`; the task module in both directions, the user module when h < 0),
     bound to `obs`. Differentiable, for training; `reverse_flow` and `forward_flow` are its no-grad
-    forms. The core's `Flow.integrate`."""
+    forms. The core's `Flow.integrate`; the n steps share the observation's context (`FlowPolicy.context`)."""
     adapter = as_adapter(adapter, x.device)
-    return Flow(lambda x_t, t: policy(obs, x_t, t), None if adapter is None else adapter.field(obs), noise_time=0.0,
-                batch_time=True).integrate(x, t0, h, n, backward=h < 0, grad=True)
+    context = policy.context(obs)
+    return Flow(lambda x_t, t: policy(obs, x_t, t, context=context), None if adapter is None else adapter.field(obs),
+                noise_time=0.0, batch_time=True).integrate(x, t0, h, n, backward=h < 0, grad=True)
 
 
 @torch.no_grad()
@@ -281,10 +282,13 @@ class SharedController:
         self.execute, self.dt, self.max_speed, self.device = execute, dt, max_speed, device
         self.layouts = layouts
         # what every observation repeats, on the device once (`observation` adds the positions and histories), with
-        # the layouts' scene arrays the task module reads: none without one, every one for a module without a source
+        # the layouts' scene arrays the task module reads (none without one, every one for a module without a source)
+        # and the one a policy built with a scene source reads
         task = None if self.adapter is None else self.adapter.task
         source = getattr(task, "token_source", None)
         sources = () if task is None else tuple(layouts.scene or ()) if source is None else (source,)
+        own = getattr(getattr(policy, "model", policy), "scene_source", None)
+        sources += () if own is None or own in sources else (own,)
         self._static = static_arrays(layouts, device, sources)
         self.pos = layouts.start.copy()
         self.hist = np.zeros((len(layouts), policy.hist, 2))

@@ -46,6 +46,14 @@ class CursorFlowConfig(PreTrainedConfig):
         action_scale: Screen units per normalized action unit (the RMS demo step): the postprocessor's action std.
             The trained value is also held in the weights as a buffer, which is what the model uses.
         obstacle_tokens: Whether the policy reads obstacles as tokens.
+        scene_source: The scene array the policy reads (e.g. ``"vlm_image"``, a picture's vision tokens), or None.
+        scene_dim: The width of those tokens.
+        scene_rank: The width of their fixed linear reduction (None: none), held in the weights.
+        scene_tokens: Their number, one per patch of a square grid.
+        image_size: The side of the picture they are made of, in pixels.
+        scene_geometry: None (each patch's centre, offset from the cursor and half width) or ``"relative"`` (the
+            task module's relative token geometry: offset, half width and distance, in units of ``scene_scale``).
+        scene_scale: With ``scene_geometry="relative"``, the screen units those features are measured in.
         num_inference_steps: Euler steps of a chunk's flow (10, as the cursor example samples).
         n_action_steps: The chunk steps ``select_action`` serves before it plans the next chunk.
         noise_time: The flow time of pure noise: 0.0, the cursor's convention (t = 1 is the action).
@@ -61,6 +69,13 @@ class CursorFlowConfig(PreTrainedConfig):
     mode: str = "flow"
     action_scale: float = 0.01
     obstacle_tokens: bool = False
+    scene_source: str | None = None
+    scene_dim: int = 2048
+    scene_rank: int | None = None
+    scene_tokens: int = 256
+    image_size: int = 224
+    scene_geometry: str | None = None
+    scene_scale: float = 0.2
     num_inference_steps: int = 10
     n_action_steps: int = 8
     noise_time: float = 0.0

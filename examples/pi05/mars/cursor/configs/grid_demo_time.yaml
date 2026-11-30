@@ -1,13 +1,18 @@
-# Figure 3e: the grid's 16 obstacle cells (U1-U4 x T2-T5, noise 1.0) against the time spent demonstrating each task
+# Figure 2c: the grid's 16 obstacle cells (U1-U4 x T2-T5, noise 1.0) against the time spent demonstrating each task
 # (30 s to 180 min; 2026-11-25, demo_time_vision.yaml, demo_time_ft.yaml and demo_time_baselines.yaml in one; its
-# runs, results/cursor_sim/sweeps/demo_time_s<k>, are merged from theirs). Per budget t<seconds>, on the same trials:
+# runs, results/cursor_sim/sweeps/demo_time_s<k>, are merged from theirs; the fine-tuned arms rerun on 2026-11-28 on
+# the policies below, the other arms kept: run_sweep.py --rerun-from). Per budget t<seconds>, on the same trials:
 #   mars_t<s>                MARS with the vision task module trained on that budget's demonstrations
 #                            (cursor_time/task_<task>_t<s>_s0_with_<user>_vlm_image_rel_rigid_r256) and the grid's user module
-#   ft_mars_user_t<s>        the frozen policy fine-tuned on the same demonstrations, through each user's module refitted on it
+#   ft_mars_user_t<s>        the frozen policy fine-tuned as that module learned (train_policy.py --demo_seconds <s>
+#                            --token_source vlm_image --scene_from <that module> --bf16 --scene_geometry relative): its
+#                            demonstrations and its 32 rigid copies of each, the scene read through its vision tokens,
+#                            rank-256 reduction and relative patch geometry in place of the obstacle geometry (as
+#                            configs/grid.yaml's fine-tunes), through each user's module refitted on it
 #   ft_flow_control_t<s>, ft_frs_t<s>  flow control and FRS on that fine-tuned policy, each tuned on its paper's one knob
 # teleop replays the grid's trials, a check. Seeds: 0 tuned, 1-2 at its settings:
 #   python run_sweep.py --sweep grid_demo_time --cells U1xT2 --out demo_time_s0_parts/U1xT2   # a part per cell, then --merge
-#   python run_sweep.py --sweep grid_demo_time --module-seed 1 --fixed-settings ../results/sim/sweeps/demo_time_s0/settings.yaml --out demo_time_s1
+#   python run_sweep.py --sweep grid_demo_time --module-seed 1 --fixed-settings ../results/cursor_sim/sweeps/demo_time_s0/settings.yaml --out demo_time_s1
 name: demo_time
 agent: expert
 arm: condition_grid.yaml

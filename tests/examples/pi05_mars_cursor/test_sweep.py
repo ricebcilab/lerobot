@@ -192,6 +192,46 @@ def test_tiny_sweep_tunes_jointly_and_replays_fixed_settings(tmp_path, monkeypat
         sweep_main(common + ["--fixed-settings", str(tmp_path / "short.yaml"), "--out", "short"])
 
 
+def test_a_rerun_replaces_the_named_methods_on_the_old_runs_trials_and_keeps_the_rest(tmp_path, monkeypatch):
+    """--rerun-from OLD --rerun m...: the named methods tuned (or, with --fixed-settings, replayed) and tested again on
+    OLD's cells and trials, the other methods' results kept as OLD saved them, and the leads redrawn from every
+    method's outcomes; a part holds only its --cells, and merging OLD with the parts gives the whole grid."""
+    _user_adapter(tmp_path, monkeypatch)
+    spec = ("name: jt\nmethods:\n  teleop: {{mode: teleop, time_limit_s: 1}}\n  frs: {{mode: frs, time_limit_s: 1}}\n"
+            "  mars: {{mode: frs, time_limit_s: 1, reversal_adapter: {{learned: u}}}}\n"
+            "tune: {{frs: {{n_reverse_steps: [10], pinned_steps: {pinned}}}}}\n"
+            "grid: {{family: gain, levels: [0.25, 0.5], noises: [1.25]}}\nfocus: mars\n")
+    (tmp_path / "old.yaml").write_text(spec.format(pinned="[2, 16]"))
+    (tmp_path / "new.yaml").write_text(spec.format(pinned="[4]"))  # frs changed (its own model, in a real rerun)
+    common = ["--tune-trials", "2", "--test-trials", "4", "--cpu", "--results", str(tmp_path)]
+    sweeps = tmp_path / "cursor_sim" / "sweeps"
+    read = lambda run, name: json.loads((sweeps / run / f"{name}.json").read_text())  # noqa: E731
+    sweep_main(["--sweep", str(tmp_path / "old.yaml"), *common, "--out", "old"])
+    old = read("old", "test")
+    old["test"]["0.25|1.25"]["metrics"]["teleop"]["success"] = 0.123  # a kept method's saved result is not recomputed
+    (sweeps / "old" / "test.json").write_text(json.dumps(old))
+    rerun = ["--sweep", str(tmp_path / "new.yaml"), *common, "--rerun-from", "old", "--rerun", "frs", "--cells", "0.25"]
+    sweep_main(rerun + ["--out", "part"])
+    new, tuning, was = read("part", "test")["test"], read("part", "tuning")["tuning"], read("old", "tuning")["tuning"]
+    assert set(new) == {"0.25|1.25"}
+    cell, before = new["0.25|1.25"], old["test"]["0.25|1.25"]
+    assert cell["metrics"]["teleop"]["success"] == 0.123 and cell["settings"]["frs"] == {"n_reverse_steps": 10, "pinned_steps": 4}
+    assert set(tuning["0.25|1.25"]["frs"]) == {"n_reverse_steps=10,pinned_steps=4"}
+    assert all(tuning["0.25|1.25"][m] == was["0.25|1.25"][m] for m in ("teleop", "mars"))
+    for m in ("teleop", "mars"):
+        assert cell["trials"]["outcome"][m] == before["trials"]["outcome"][m] and cell["settings"][m] == before["settings"][m]
+    hits = {m: np.array([o == "hit" for o in cell["trials"]["outcome"][m]], float) for m in ("frs", "mars")}
+    assert cell["lead"]["frs"][0] == pytest.approx((hits["mars"] - hits["frs"]).mean())
+    sweep_main(rerun + ["--fixed-settings", str(sweeps / "part" / "settings.yaml"), "--out", "replay"])
+    replay = read("replay", "test")["test"]["0.25|1.25"]
+    assert replay["trials"]["outcome"] == cell["trials"]["outcome"] and replay["settings"] == cell["settings"]
+    sweep_main(["--sweep", str(tmp_path / "new.yaml"), *common, "--merge", "old", "part", "--out", "merged"])
+    merged = read("merged", "test")["test"]
+    assert merged["0.25|1.25"] == cell and merged["0.5|1.25"] == old["test"]["0.5|1.25"]
+    with pytest.raises(ValueError, match="rerun"):
+        sweep_main(["--sweep", str(tmp_path / "new.yaml"), *common, "--rerun-from", "old", "--rerun", "nope", "--out", "x"])
+
+
 def test_task_axes_make_cells_skip_impossible_ones_rank_and_resume(tmp_path, monkeypatch):
     (tmp_path / "ax.yaml").write_text(
         "name: ax\nmethods:\n  teleop: {mode: teleop}\n  frs: {mode: frs}\n"
@@ -272,6 +312,20 @@ def _lay(seed=0, n=3):
 
 def _files(folder):
     return sorted(p.name for p in folder.iterdir())
+
+
+def test_scene_sources_name_what_the_task_modules_and_the_policies_read():
+    """A policy built with a scene source needs its scene attached as a task module's is, at its image size."""
+    from lerobot.policies.cursor_flow.modeling_cursor_flow import CursorFlowPolicy, FlowPolicy
+
+    def policy(**scene):
+        return CursorFlowPolicy.wrapping(FlowPolicy(d_model=16, layers=1, heads=1, d_ff=32, **scene))
+
+    reads = dict(scene_source="vlm_image", scene_dim=8, scene_rank=4, scene_tokens=4)
+    assert run_sweep.scene_sources({}, {"plain": policy()}) == {}
+    assert run_sweep.scene_sources(None, {"ft": policy(**reads)}) == {"vlm_image": 224}
+    with pytest.raises(ValueError, match="two image sizes"):
+        run_sweep.scene_sources(None, {"ft": policy(**reads), "small": policy(**reads, image_size=112)})
 
 
 def test_scene_cache_is_keyed_by_cell_split_source_size_and_the_digest(tmp_path, monkeypatch):

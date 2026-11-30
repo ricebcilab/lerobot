@@ -77,7 +77,10 @@ class FieldFlowPolicy(FlowPolicy):
         super().__init__(horizon=CHUNK, d_model=8, layers=1, heads=1, d_ff=8)
         self.field = field
 
-    def forward(self, obs, x=None, t=None):
+    def context(self, obs):  # a field has no context tokens
+        return None
+
+    def forward(self, obs, x=None, t=None, context=None):
         return self.field(x, t)
 
 

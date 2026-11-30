@@ -16,10 +16,7 @@ def test_fig1_builds_from_its_pictograms_and_reaches(tmp_path):
         assert path.ndim == 2 and path.shape[1] == 2 and np.isfinite(path).all(), kind
         assert np.allclose(path[0], bf.START) or kind == "misjudge", kind   # misjudge's path starts at its turn
         assert ((path >= 0) & (path <= [bf.TILE_W, bf.TILE_H])).all(), kind   # inside the tile
-    ends = bf.flow_lines(bf.FLOW_NOISES, bf.POLICY_MODES)[-1]   # panel b's policy flow carries each noise to a behaviour
-    assert np.min(np.abs(ends[:, None] - np.array(bf.POLICY_MODES)), 1).max() < 3 * bf.MODE_SD
-    assert (ends < 0).sum() == (ends > 0).sum() == len(ends) // 2   # half the noises to each, in order
-    assert np.allclose(bf.user_lines(bf.FLOW_NOISES)[0], bf.FLOW_NOISES)   # the user's flow starts at the same noises
+    assert bf.ARCH_SVG.exists()   # panel b is drawn from this file
     bf.main(["--only", "fig1", "--out", str(tmp_path), "--device", "cpu"])
     assert (tmp_path / "fig1_method.pdf").exists() and (tmp_path / "fig1_method.png").exists()
     stats = json.loads((tmp_path / "stats.json").read_text())
@@ -39,12 +36,12 @@ def _seed_runs(per_seed, cell="U1xT2"):
 
 
 def test_the_statistics_count_sessions_and_pair_trials_within_a_seed():
-    sessions = {("cursor_study_short", "p2", "study_short_U1", 1): [_trial("teleop", "hit"), _trial("teleop", "timeout"), _trial("mars", "hit")],
-                ("cursor_study_short", "p2", "study_short_U2", 1): [_trial("teleop", "hit"), _trial("mars", "wrong_target")],
+    sessions = {("cursor_study", "p2", "study_short_U1", 1): [_trial("teleop", "hit"), _trial("teleop", "timeout"), _trial("mars", "hit")],
+                ("cursor_study", "p2", "study_short_U2", 1): [_trial("teleop", "hit"), _trial("mars", "wrong_target")],
                 ("cursor_study", "p2", "study_T2_U1", 1): [_trial("teleop", "hit", "T2")]}
     rates = bf.group_rates(sessions, ("T1",))   # one entry per session, a participant's profiles apart
-    assert rates == {("cursor_study_short", "p2", "study_short_U1", 1): {"teleop": 50.0, "mars": 100.0},
-                     ("cursor_study_short", "p2", "study_short_U2", 1): {"teleop": 100.0, "mars": 0.0}}
+    assert rates == {("cursor_study", "p2", "study_short_U1", 1): {"teleop": 50.0, "mars": 100.0},
+                     ("cursor_study", "p2", "study_short_U2", 1): {"teleop": 100.0, "mars": 0.0}}
     assert bf.group_rates(sessions, ("T2",)) == {("cursor_study", "p2", "study_T2_U1", 1): {"teleop": 100.0}}
     m, lo, hi = bf.t_ci([0.75, 0.5])
     assert m == 0.625 and lo < m < hi
@@ -103,7 +100,7 @@ def test_fig3_builds_from_the_libero_users(tmp_path):
 
 
 def _grid_results(sweeps):
-    """Seed 0 of a one-user grid run (configs/grid.yaml's arms: teleop, the fine-tuned baselines, MARS-T, MARS-UT and the
+    """Seed 0 of a one-user grid run (configs/grid.yaml's arms: teleop, the fine-tuned baselines, MARS-T, MARS and the
     fine-tuned policy with the user module), two trials a cell."""
     cells = {"U1xT1": None, "U1xT2": {"kind": "disc"}}
     methods = ["teleop", "ft_flow_control", "ft_frs", "mars_task", "mars", "ft_mars_user"]
@@ -120,7 +117,7 @@ def _grid_results(sweeps):
 
 def _demo_time_results(root, mars, ft, teleop=("hit", "timeout")):
     """Figure 2c's runs on two cells, one per seed (configs/grid_demo_time.yaml's arms): the vision module (mars),
-    Fine-tuned + MARS-U (ft), flow control and FRS on the fine-tuned policy (ft - 0.1 and 0.1), and teleop; and the grid's
+    on the fine-tuned policy MARS-U (ft), flow control and FRS (ft - 0.1 and 0.1), and teleop; and the grid's
     run, whose teleop the curve's must replay."""
     cells = ["U1xT2|1.0", "U2xT3|1.0"]
     def write(name, methods, outcome=("hit", "timeout")):
@@ -153,7 +150,7 @@ def test_fig2_reads_one_run_per_seed_on_the_grids_trials(tmp_path, monkeypatch):
     bf.paper_style()
     fig = bf.plt.figure(figsize=(bf.FULL_W, bf.FIG2_H))
     stats = bf.draw_demo_time(fig, D, (0.6, 0.4, 0.35, 0.15))
-    assert [line.get_color() for line in fig.axes[0].get_lines()] == [bf.GRID_COLOR[arm] for arm in bf.DEMO_ARMS]   # MARS-UT last, on top
+    assert [line.get_color() for line in fig.axes[0].get_lines()] == [bf.GRID_COLOR[arm] for arm in bf.DEMO_ARMS]   # MARS last, on top
     assert stats["success"]["mars"]["300"][0] == pytest.approx(75) and stats["grid_demonstrations_minutes"]["T2"] == pytest.approx(5.0)
     bf.plt.close(fig)
     _demo_time_results(tmp_path / "other" / "cursor_sim" / "sweeps", mars=[0.7], ft=[0.4], teleop=("timeout", "timeout"))

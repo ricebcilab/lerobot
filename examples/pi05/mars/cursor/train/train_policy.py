@@ -13,6 +13,15 @@ policy steered onto it by the task module. --init fine-tunes a trained policy in
 scratch: its architecture, weights and action scale, with an obstacle head new to it (the obstacle
 tokens' input layer and type embedding) starting fresh (the study's policy fine-tuned this way did worse
 in closed loop than one trained from scratch under the study's controller: README, the grid's checks).
+--token_source vlm_image --scene_from <task module> gives the policy the task module's view of the scene in place of
+the obstacle tokens: pi0.5's vision tokens of a picture of each layout (render_scene_array, --vlm), reduced by that
+module's own fixed linear map (copied into the policy, so both read the same features) and placed at their patches'
+centres, and trains on the module's rigid copies of the demonstrations (`augment_demos` from default_rng([seed, 11]),
+--rigid_motions copies each, mirrored unless the module's were not), so policy and module learn from the same data.
+--scene_geometry relative places each patch as that module places it (its offset from the cursor, half width and
+distance in units of the module's scale; the grid's and the demo-time fine-tunes since 2026-11-28): with the default
+geometry (centre, offset and half width in the policy's units) the fine-tune on T2 stopped near 56% alone with the goal
+given at any budget past 2 min, with this one it reached 74% at 1 h.
 --demo_seconds trains on as many demonstrations as fit in that much demonstrating, drawn as the adapter
 trainer draws them (train_adapter.budget_demos), so a task module given the same budget and seed sees the same
 ones. --eval_steps picks how long the policy trains: at those steps and the last it scores the EMA weights alone
@@ -36,6 +45,7 @@ import argparse
 import copy
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -45,22 +55,50 @@ import yaml
 
 from cursor_sa import config
 from cursor_sa.agents import make_agent
-from cursor_sa.demos import DemoSampler, make_demos
+from cursor_sa.demos import DemoSampler, augment_demos, make_demos
 from lerobot.envs.cursor import obstacle_spec, sample_layouts
 from lerobot.policies.cursor_flow import make_cursor_flow_pre_post_processors
-from cursor_sa.paths import policy_path
+from lerobot.policies.cursor_flow.processor_cursor_flow import render_scene_array
+from lerobot.policies.steering import AdapterModules, SceneEncoder
+from lerobot.policies.steering.processor_steering import SCENE_VLM_PATH
+from cursor_sa.paths import adapter_dir, adapter_path, policy_path
 from cursor_sa.policy import CursorFlowPolicy, FlowPolicy, load_policy
 from cursor_sa.session import arm_task, readout_for, run_trials
 from train.train_adapter import budget_demos, layouts_for
 
+ENCODE_CHUNK = 4096                # layouts rendered, encoded and reduced at a time (a 3 h budget's copies: 343 GB full width)
+RESIDENT_SCENE_BYTES = 4 << 30     # a split's reduced scene tokens past this stay on the host, gathered per batch
+THROTTLED_ENCODE_CHUNK = 256       # with GPU_DUTY below 1: short bursts of encoding
 
-def goal_given_scorer(args, device):
+
+class Throttle:
+    """GPU_DUTY (environment, default 1): the share of the time this run keeps its GPU busy (a GPU that also drives a
+    desktop). Below 1, `pause()` after a unit of work (a training step, an encoded chunk) sleeps so the work since
+    the last pause fills that share; the results do not depend on it."""
+
+    def __init__(self, device):
+        self.duty = float(os.environ.get("GPU_DUTY", "1"))
+        self.cuda = torch.device(device).type == "cuda"
+        self.tic = time.perf_counter()
+
+    def pause(self):
+        if self.duty >= 1:
+            return
+        if self.cuda:
+            torch.cuda.synchronize()
+        time.sleep((time.perf_counter() - self.tic) * (1 / self.duty - 1))
+        self.tic = time.perf_counter()
+
+
+def goal_given_scorer(args, device, attach=None):
     """The share of --eval_trials layouts of the task (its obstacle placed as --eval_obstacle says) that a policy alone
     hits with the goal given (the expert_chunk agent with the readout off: grid_task_check's oracle) under --eval_arm's
     controller. The layouts and the trials' noise come from --eval_seed, and scoring leaves the training's random
-    state as it was."""
+    state as it was. `attach(layouts)` gives the layouts the scene a policy reading one needs."""
     arm = config.load_arm(args.eval_arm, {"mode": "teleop", "obstacle": args.eval_obstacle})
     layouts = sample_layouts(np.random.default_rng(args.eval_seed), args.eval_trials, tuple(arm["targets"]), arm_task(arm))
+    if attach is not None:
+        attach(layouts)
 
     def score(policy):
         with torch.random.fork_rng(devices=range(torch.cuda.device_count())):
@@ -95,7 +133,18 @@ def main(argv=None):
     p.add_argument("--obstacle", type=yaml.safe_load, help="an obstacle task to train on; gives the policy obstacle tokens")
     p.add_argument("--p_free", type=float, default=0.25, help="with --obstacle: share of layouts without it (as a task module)")
     p.add_argument("--init", help="fine-tune this policy (under checkpoints/policies/): its architecture, weights and "
-                   "action scale; an obstacle head new to it starts fresh")
+                   "action scale; an obstacle (or scene) head new to it starts fresh")
+    p.add_argument("--token_source", choices=["vlm_image"], help="with --obstacle and --scene_from: the policy reads the "
+                   "task module's scene tokens in place of obstacle tokens, and trains on its rigid copies")
+    p.add_argument("--scene_from", help="with --token_source: the task module (under checkpoints/adapters/) whose token "
+                   "reduction, picture size and rigid copies the policy takes")
+    p.add_argument("--rigid_motions", type=int, help="with --token_source: copies per demonstration (default: the "
+                   "module's)")
+    p.add_argument("--vlm", default=SCENE_VLM_PATH, help="with --token_source: the pi0.5 checkpoint whose vision tokens "
+                   "the scene is read through (the module's)")
+    p.add_argument("--scene_geometry", choices=["relative"], help="with --token_source: each patch placed as the task "
+                   "module with relative token geometry places it (offset from the cursor, half width and distance in "
+                   "units of the module's scale) in place of its centre, offset and half width")
     p.add_argument("--val_demos", type=int, default=2000)
     p.add_argument("--log_every", type=int, default=1000)
     p.add_argument("--horizon", type=int, default=16)
@@ -111,10 +160,24 @@ def main(argv=None):
     p.add_argument("--goal_dropout", type=float, default=0.0,
                    help="fraction of samples trained with no goal flag (goal-free policy)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--bf16", action="store_true", help="the losses under bfloat16 autocast (the weights, the EMA and "
+                   "the scoring stay float32): a policy reading scene tokens trains 2.3x faster")
     args = p.parse_args(argv)
     args.obstacle = obstacle_spec(args.obstacle, "--obstacle")
     args.eval_obstacle = (args.obstacle if args.eval_obstacle is None
                           else obstacle_spec(args.eval_obstacle, "--eval_obstacle"))
+    module = None
+    if args.token_source:  # the task module's view of the scene, and its rigid copies
+        if args.obstacle is None or not args.scene_from:
+            p.error("--token_source needs --obstacle and --scene_from")
+        module = AdapterModules.load(adapter_path(args.scene_from)).task
+        made = json.loads((adapter_dir(args.scene_from) / "train_log.json").read_text())["args"]
+        if module is None or module.token_source != args.token_source or module.scene_rank is None:
+            p.error(f"--scene_from {args.scene_from}: not a reduced {args.token_source} task module")
+        if made.get("vlm", SCENE_VLM_PATH) != args.vlm:
+            p.error(f"--scene_from {args.scene_from} read the scene through {made.get('vlm')}, not --vlm {args.vlm}")
+        args.rigid_motions = (made.get("rigid_motions") or 0) if args.rigid_motions is None else args.rigid_motions
+        args.rigid_mirror = made.get("rigid_mirror") is not False
     base = None
     if args.init:  # the base policy's architecture (and its weights, below)
         init = load_policy(policy_path(args.init)).model
@@ -138,23 +201,57 @@ def main(argv=None):
         else:
             layouts, task = layouts_for(args, args.obstacle, rng, n, args.p_free)
             data[split] = (layouts, *make_demos(rng, layouts, task, allow_failed=args.obstacle is not None))
+        if split == "train" and module is not None and args.rigid_motions:  # the module's copies (train_adapter.expert_splits)
+            layouts, actions, lengths, kept, _ = augment_demos(np.random.default_rng([args.seed, 11]), *data[split],
+                                                               args.rigid_motions, task, mirror=args.rigid_mirror)
+            data[split], args.rigid_kept = (layouts, actions, lengths), int(kept.sum())
+            print(f"train: {len(kept)} demonstrations and {kept.sum()} moved copies ({kept.min()}-{kept.max()} per "
+                  f"demonstration{'' if args.rigid_mirror else ', no mirror'})", flush=True)
+    attach, throttle = None, Throttle(device)
+    if module is not None:  # every split's scene tokens, reduced as the module reduces them, resident
+        encoder = SceneEncoder(args.vlm, device)
+        mean, basis = module.scene_mean.to(device), module.scene_basis.to(device)
+
+        def attach(layouts, chunk=256):
+            parts, step = [], ENCODE_CHUNK if throttle.duty >= 1 else min(ENCODE_CHUNK, THROTTLED_ENCODE_CHUNK)
+            for lo in range(0, len(layouts), step):
+                full = render_scene_array(layouts[lo:lo + step], args.token_source, module.image_size, encoder)
+                parts += [((torch.as_tensor(full[i:i + chunk], device=device).float() - mean) @ basis).half().cpu().numpy()
+                          for i in range(0, len(full), chunk)]
+                throttle.pause()
+            layouts.scene = {args.token_source: np.concatenate(parts)}
+
+        for split, (layouts, *_) in data.items():
+            started = time.time()
+            attach(layouts)
+            print(f"{split}: {len(layouts)} scenes encoded and reduced to width {module.scene_rank} "
+                  f"({time.time() - started:.0f}s)", flush=True)
     actions = data["train"][1]
     moving = actions[np.linalg.norm(actions, axis=-1) > 0]
     action_scale = float(np.sqrt((moving ** 2).mean()))
-    samplers = {k: DemoSampler(*v, args.horizon, args.hist, device) for k, v in data.items()}
+    big = lambda layouts: sum(a.nbytes for a in (layouts.scene or {}).values()) > RESIDENT_SCENE_BYTES  # noqa: E731
+    samplers = {k: DemoSampler(*v, args.horizon, args.hist, device, scene_device="cpu" if big(v[0]) else None)
+                for k, v in data.items()}
     print(f"{args.n_demos} demos ({data['train'][2].sum()} samples, {data['train'][2].sum() * task.dt:.0f} s of "
           f"demonstrating) in {time.time() - tic:.0f}s; action scale {action_scale:.4f}", flush=True)
 
+    inputs = dict(obstacle_tokens=args.obstacle is not None and module is None)  # obstacle tokens, or the module's scene
+    if module is not None:
+        inputs.update(scene_source=args.token_source, scene_dim=module.scene_dim, scene_rank=module.scene_rank,
+                     scene_tokens=module.scene_tokens, image_size=module.image_size)
+        if args.scene_geometry:
+            inputs.update(scene_geometry=args.scene_geometry, scene_scale=module.scale)
     if base is None:
         model = FlowPolicy(horizon=args.horizon, hist=args.hist, d_model=args.d_model, layers=args.layers,
-                           heads=args.heads, mode=args.mode, action_scale=action_scale,
-                           obstacle_tokens=args.obstacle is not None).to(device)
-    else:  # its weights and action scale (the units its users' modules work in); a new obstacle head starts fresh
-        model = FlowPolicy(**{**base["config"], "obstacle_tokens": args.obstacle is not None}).to(device)
+                           heads=args.heads, mode=args.mode, action_scale=action_scale, **inputs).to(device)
+    else:  # its weights and action scale (the units its users' modules work in); a new obstacle or scene head starts fresh
+        model = FlowPolicy(**{**base["config"], **inputs}).to(device)
         missing, unexpected = model.load_state_dict(base["state_dict"], strict=False)
-        assert not unexpected and all(k.startswith("obstacle_") for k in missing), (missing, unexpected)
+        assert not unexpected and all(k.startswith(("obstacle_", "scene_")) for k in missing), (missing, unexpected)
         action_scale = float(model.action_scale)
         print(f"fine-tuning {args.init} (action scale {action_scale:.4f}); new: {sorted(missing)}", flush=True)
+    if module is not None:
+        model.set_reduction(module.scene_mean, module.scene_basis)
     ema = copy.deepcopy(model).requires_grad_(False)
     print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -162,11 +259,15 @@ def main(argv=None):
                                               * 0.5 * (1 + math.cos(math.pi * s / args.steps)))
 
     scored = set(args.eval_steps) | ({args.steps} if args.eval_steps else set())
-    score = goal_given_scorer(args, device) if scored else None
+    score = goal_given_scorer(args, device, attach) if scored else None
+    if module is not None:
+        encoder.close()  # pi0.5 leaves the GPU before training
     scores, best = [], None  # best: (success, step, the EMA weights then)
     log, running, tic = [], 0.0, time.time()
+    autocast = lambda: torch.autocast(torch.device(device).type, dtype=torch.bfloat16, enabled=args.bf16)  # noqa: E731
     for step in range(1, args.steps + 1):
-        loss = model.loss(*samplers["train"].sample(args.batch, args.goal_dropout))
+        with autocast():
+            loss = model.loss(*samplers["train"].sample(args.batch, args.goal_dropout))
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -175,6 +276,7 @@ def main(argv=None):
         with torch.no_grad():
             for pe, pm in zip(ema.parameters(), model.parameters()):
                 pe.lerp_(pm, 1 - args.ema)
+        throttle.pause()
         running += loss.item()
         if step in scored:
             success = score(ema)
@@ -184,7 +286,7 @@ def main(argv=None):
             print(f"step {step:6d}  alone with the goal given {100 * success:.1f}%  {time.time() - tic:.0f}s", flush=True)
 
         if step % args.log_every == 0:
-            with torch.no_grad():
+            with torch.no_grad(), autocast():
                 val = np.mean([ema.loss(*samplers["val"].sample(args.batch, args.goal_dropout)).item()
                                for _ in range(10)])
             log.append(dict(step=step, train=running / args.log_every, val=float(val)))

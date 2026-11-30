@@ -65,7 +65,10 @@ class _FieldPolicy(FlowPolicy):
     def __init__(self):
         super().__init__(horizon=6, d_model=8, layers=1, heads=1, d_ff=8)
 
-    def forward(self, obs, x=None, t=None):
+    def context(self, obs):  # a field has no context tokens
+        return None
+
+    def forward(self, obs, x=None, t=None, context=None):
         return torch.tanh(x + 0.3) * (1.5 - t.reshape(-1, 1, 1))
 
 

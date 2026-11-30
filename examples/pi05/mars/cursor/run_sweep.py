@@ -5,7 +5,8 @@
     python run_sweep.py --sweep grid --resume                               # continue an interrupted sweep
     python run_sweep.py --sweep grid --cells U1xT3 U2xT4 --out part1        # some cells, in a process of their own
     python run_sweep.py --sweep grid --merge part1 part2 --out grid_s0      # combine the parts
-    python run_sweep.py --sweep grid --module-seed 1 --fixed-settings ../results/sim/sweeps/grid_s0/settings.yaml --out grid_s1
+    python run_sweep.py --sweep grid --module-seed 1 --fixed-settings ../results/cursor_sim/sweeps/grid_s0/settings.yaml --out grid_s1
+    python run_sweep.py --sweep grid --rerun-from grid_s0 --rerun ft_frs --cells U1xT2 --out part  # one method again, the rest kept
 
 A sweep config (configs/<name>.yaml: grid.yaml, grid_demo_time.yaml, or a study protocol's `cells`) names the agent, the base arm, the
 methods (overrides of the arm), the settings to tune per mode (`tune`: for
@@ -782,17 +783,20 @@ def fig_showcase(sweep, test, key, out):
     plt.close(fig)
 
 
-def scene_sources(adapters):
-    """The scene arrays the loaded task modules read: source -> image size (discs-only modules need none, and nor do
-    vlm_views modules, whose tokens are made at every observation, see `run_trials`)."""
+def scene_sources(adapters, policies=None):
+    """The scene arrays the loaded task modules and policies read: source -> image size (discs-only modules need none,
+    and nor do vlm_views modules, whose tokens are made at every observation, see `run_trials`; a policy reads one
+    when built with a scene_source)."""
+    readers = [(name, adapter.task.token_source, adapter.task.image_size) for name, adapter in (adapters or {}).items()
+               if adapter.task is not None and adapter.task.token_source not in ("discs", "vlm_views")]
+    for name, policy in (policies or {}).items():
+        model = getattr(policy, "model", policy)
+        if getattr(model, "scene_source", None) is not None:
+            readers.append((name, model.scene_source, model.image_size))
     sources = {}
-    for name, adapter in (adapters or {}).items():
-        task = adapter.task
-        if task is None or task.token_source in ("discs", "vlm_views"):
-            continue
-        if sources.setdefault(task.token_source, task.image_size) != task.image_size:
-            raise ValueError(f"task modules read {task.token_source} at two image sizes "
-                             f"({sources[task.token_source]} and {task.image_size}, {name})")
+    for name, source, size in readers:
+        if sources.setdefault(source, size) != size:
+            raise ValueError(f"{source} is read at two image sizes ({sources[source]} and {size}, {name})")
     return sources
 
 
@@ -926,10 +930,16 @@ def main(argv=None):
                    "(the trainer's --vlm; it is in the scene cache's file names)")
     p.add_argument("--precompute-scene", action="store_true",
                    help="fill the scene cache for every cell and exit, running no trials")
+    p.add_argument("--rerun-from", help="an output folder of this sweep (under results/cursor_sim/sweeps/): with --rerun, "
+                   "run only the methods --rerun names on its cells and trials, keeping its other methods' results")
+    p.add_argument("--rerun", nargs="+", help="with --rerun-from: the methods to tune (or replay, --fixed-settings) and test "
+                   "again, e.g. after their checkpoints were retrained; the leads are redrawn from every method's outcomes")
     p.add_argument("--cpu", action="store_true")
     args = p.parse_args(argv)
     if args.precompute_scene and args.merge:
         p.error("--precompute-scene runs no trials; it cannot be combined with --merge")
+    if bool(args.rerun) != bool(args.rerun_from) or (args.rerun and (args.merge or args.resume or args.precompute_scene)):
+        p.error("--rerun and --rerun-from go together, and with neither --merge, --resume nor --precompute-scene")
 
     sweep = load_sweep(args.sweep, args.module_seed)
     if args.tune_trials:
@@ -977,7 +987,7 @@ def run(args, sweep, out, encoder_factory=None):
         arms = {f"{m}@{l}": method_arm(sweep, m, l) for m in methods for l in grid["levels"]}
         policies, adapters = load_checkpoints(arms, device)
     agent = make_agent(sweep["agent"])
-    sources = scene_sources(adapters)
+    sources = scene_sources(adapters, policies)
     base = sweep["name"].removesuffix(f"_s{args.module_seed}") if args.module_seed is not None else sweep["name"]
     cache_dir = Path(args.scene_cache) if args.scene_cache else cursor_paths.CHECKPOINTS / "scene" / base  # not per seed
     scene_of = lambda layouts, key: attach_scene(layouts, sources, cache_dir, key, encoder_factory, args.vlm)  # noqa: E731
@@ -997,6 +1007,19 @@ def run(args, sweep, out, encoder_factory=None):
                     if (fixed[k][m] is None) == is_tuned(method_arm(sweep, m, level, axes)):
                         raise ValueError(f"--fixed-settings {args.fixed_settings}: cell {k} gives {m} the setting "
                                          f"{fixed[k][m]!r}, but {m} {'takes' if fixed[k][m] is None else 'has'} no setting")
+
+    rerun, old_test, old_tuning = set(getattr(args, "rerun", None) or methods), {}, {}
+    if getattr(args, "rerun_from", None):  # the named methods again on the old run's cells; the rest as it saved them
+        if not rerun <= set(methods):
+            raise ValueError(f"--rerun {sorted(rerun - set(methods))}: not methods of {sweep['name']} ({methods})")
+        src = Path(args.results) / "cursor_sim" / "sweeps" / args.rerun_from
+        old_test = json.loads((src / "test.json").read_text())["test"]
+        old_tuning = json.loads((src / "tuning.json").read_text())["tuning"]
+        absent = [cell_key(level, s, axes) for level, axes in run for s in noises if cell_key(level, s, axes) not in old_test]
+        if absent:
+            raise ValueError(f"--rerun-from {args.rerun_from}: it has no cells {absent}")
+        print(f"rerunning {sorted(rerun)} on {args.rerun_from}'s cells and trials; kept: {sorted(set(methods) - rerun)}",
+              flush=True)
 
     tuning, test, skipped = {}, {}, {}
     if args.merge:
@@ -1066,12 +1089,15 @@ def run(args, sweep, out, encoder_factory=None):
             continue
 
         # tuning: every method at every setting, all noises at once (none with --fixed-settings)
-        if fixed is not None:
-            settings = {s: dict(fixed[keys[s]]) for s in noises}
+        if fixed is not None:  # a kept method keeps the setting its saved outcomes were played at
+            settings = {s: {m: fixed[keys[s]][m] if m in rerun else old_test[keys[s]]["settings"][m] for m in methods}
+                        for s in noises}
         else:
             for k in keys.values():
-                tuning[k] = {m: {} for m in methods}
+                tuning[k] = {m: {} if m in rerun else old_tuning[k][m] for m in methods}
             for m in methods:
+                if m not in rerun:
+                    continue
                 arm = method_arm(sweep, m, level, axes)
                 for d in (settings_for(sweep, arm["mode"], m) if is_tuned(arm) else [None]):
                     per_noise = run_cell_batch(sweep, arm if d is None else with_setting(arm, d), m, tune_layouts, noises,
@@ -1084,6 +1110,10 @@ def run(args, sweep, out, encoder_factory=None):
         # test: every method at its tuned setting, on new layouts
         hit, records = {s: {} for s in noises}, {s: {} for s in noises}
         for m in methods:
+            if m not in rerun:  # its saved outcomes, on the same trials
+                for s in noises:
+                    hit[s][m] = np.array([o == "hit" for o in old_test[keys[s]]["trials"]["outcome"][m]])
+                continue
             arm = method_arm(sweep, m, level, axes)
             by_setting = {}  # noises sharing a setting run together, keyed by its label
             for s in noises:
@@ -1101,19 +1131,23 @@ def run(args, sweep, out, encoder_factory=None):
             boot = np.random.default_rng([0, zlib.crc32(keys[s].encode())])  # a cell's own bootstrap
             lead = {m: bootstrap_mean(hit[s][focus].astype(float) - hit[s][m], boot) for m in methods if m != focus}
             best_other = max(against, key=lambda m: hit[s][m].mean())
+            was = old_test.get(keys[s])  # a kept method's saved summaries (--rerun-from)
             test[keys[s]] = dict(level=level, noise=s, axes=axes, user=cell.get("user"), task=cell.get("task"),
                                  train_cell=cell.get("train"), settings=settings[s],
-                                 metrics={m: summarize(records[s][m]) for m in methods},
+                                 metrics={m: summarize(records[s][m]) if m in rerun else was["metrics"][m] for m in methods},
                                  success_ci={m: bootstrap_mean(hit[s][m], boot) for m in methods},
                                  lead=lead, best_other=best_other, lead_over_best=lead[best_other],
                                  beats_all=bool(all(lead[m][1] > 0 for m in against)))
             if set(sides) - {"straight"}:  # the outcomes by the side the route passes the obstacle on
                 test[keys[s]]["by_side"] = {
-                    side: dict(n=sides.count(side), metrics={m: summarize([r for r, d in zip(records[s][m], sides) if d == side])
-                                                             for m in methods})
+                    side: dict(n=sides.count(side), metrics={
+                        m: summarize([r for r, d in zip(records[s][m], sides) if d == side]) if m in rerun
+                        else was["by_side"][side]["metrics"][m] for m in methods})
                     for side in ("left", "right", "straight") if side in sides}
-            test[keys[s]]["trials"] = dict(side=sides, outcome={m: [r["outcome"] for r in records[s][m]] for m in methods},
-                                           duration_s={m: [r["duration_s"] for r in records[s][m]] for m in methods})
+            played = lambda m, field: ([r[field] for r in records[s][m]] if m in rerun  # noqa: E731
+                                       else was["trials"][field][m])
+            test[keys[s]]["trials"] = dict(side=sides, outcome={m: played(m, "outcome") for m in methods},
+                                           duration_s={m: played(m, "duration_s") for m in methods})
         save()
         elapsed = time.time() - tic
         print(f"{g}/{len(run)} {label} ({elapsed:.0f}s, {elapsed / 60 * (len(run) - g) / g:.0f} min left)", flush=True)

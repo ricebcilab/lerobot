@@ -115,6 +115,91 @@ def test_round_trip_is_exact(tmp_path, obstacle_tokens):
         assert torch.equal(loaded.model(obs, x, t), model(obs, x, t))
 
 
+def test_a_policy_with_scene_tokens_reads_the_scene_and_round_trips(tmp_path):
+    """A policy built with scene tokens (the task module's: a picture's vision tokens through a fixed linear reduction,
+    each placed at its patch's centre relative to the cursor) reads obs['scene'][source] in place of obstacle
+    geometry: full-width tokens are reduced by its basis, reduced ones are taken as they are, a scene it lacks is an
+    error, and saving and loading keeps the reduction."""
+    torch.manual_seed(0)
+    model = FlowPolicy(
+        d_model=32,
+        layers=2,
+        heads=2,
+        d_ff=64,
+        action_scale=0.0123,
+        scene_source="vlm_image",
+        scene_dim=12,
+        scene_rank=4,
+        scene_tokens=16,
+    ).eval()
+    mean, basis = torch.randn(12), torch.randn(12, 4)
+    model.set_reduction(mean, basis)
+    full = torch.randn(3, 16, 12)
+    obs = {**_obs(), "scene": {"vlm_image": full}}
+    x, t = torch.randn(3, 16, 2), torch.rand(3)
+    out = model(obs, x, t)
+    reduced = ((full - mean) @ basis).to(torch.float16)
+    assert torch.allclose(model({**obs, "scene": {"vlm_image": reduced}}, x, t), out, atol=1e-5)
+    # the scene matters
+    assert not torch.allclose(model({**obs, "scene": {"vlm_image": full.flip(0)}}, x, t), out)
+    moved = {**obs, "obstacles": obs["obstacles"] + 0.3}  # obstacle geometry is not read
+    assert torch.equal(model(moved, x, t), out)
+    with pytest.raises(ValueError, match="scene"):
+        model(_obs(), x, t)
+    CursorFlowPolicy.wrapping(model).save_pretrained(tmp_path / "p")
+    loaded = CursorFlowPolicy.from_pretrained(tmp_path / "p", strict=True)
+    assert (loaded.config.scene_source, loaded.config.scene_rank, loaded.config.scene_tokens) == (
+        "vlm_image",
+        4,
+        16,
+    )
+    assert torch.equal(loaded.model(obs, x, t), out) and loaded.model.config == model.config
+
+
+def test_relative_scene_geometry_gives_each_patch_the_task_modules_features_and_round_trips(tmp_path):
+    """scene_geometry="relative" places each patch as the task module with relative token geometry does: its
+    centre's offset from the cursor, its half width and the offset's length, all in units of scene_scale; saving and
+    loading keeps it. A policy without it keeps the config it always had."""
+    torch.manual_seed(0)
+    model = FlowPolicy(
+        d_model=32,
+        layers=1,
+        heads=2,
+        d_ff=64,
+        scene_source="vlm_image",
+        scene_dim=12,
+        scene_rank=4,
+        scene_tokens=16,
+        scene_geometry="relative",
+        scene_scale=0.2,
+    ).eval()
+    module = LearnedTaskModule(
+        horizon=16,
+        token_source="vlm_image",
+        scene_dim=12,
+        scene_tokens=16,
+        image_size=224,
+        token_geometry="relative",
+        scale=0.2,
+        scene_rank=4,
+    )
+    seen = {}
+    model.scene_geom_in.register_forward_hook(lambda m, inputs, out: seen.update(policy=inputs[0]))
+    module.token_in.register_forward_hook(lambda m, inputs, out: seen.update(module=inputs[0]))
+    obs = {**_obs(), "scene": {"vlm_image": torch.randn(3, 16, 4).half()}}
+    x, t = torch.randn(3, 16, 2), torch.rand(3)
+    out = model(obs, x, t)
+    module.tokens(obs, 3)
+    assert torch.allclose(seen["policy"], seen["module"], atol=1e-6)
+    CursorFlowPolicy.wrapping(model).save_pretrained(tmp_path / "p")
+    loaded = CursorFlowPolicy.from_pretrained(tmp_path / "p", strict=True)
+    assert (loaded.config.scene_geometry, loaded.config.scene_scale) == ("relative", 0.2)
+    assert torch.equal(loaded.model(obs, x, t), out) and loaded.model.config == model.config
+    assert "scene_geometry" not in FlowPolicy(scene_source="vlm_image", scene_rank=4).config
+    with pytest.raises(ValueError, match="scene_geometry"):
+        FlowPolicy(scene_source="vlm_image", scene_geometry="absolute")
+
+
 PIPELINE_FILES = {
     "policy_preprocessor.json",
     "policy_postprocessor.json",
@@ -153,8 +238,8 @@ def test_a_converted_folder_without_pipelines_gets_them(tmp_path):
 
 def test_predict_action_chunk_is_the_plain_policy_chunk():
     """The plain policy chunk, normalized: noise drawn first, then the core's 10-step Euler flow in the t = 0 noise
-    convention (``FlowPolicy.sample_chunk``, the loop the steering wrappers drive); the postprocessor scales it to
-    screen units."""
+    convention (``FlowPolicy.sample_chunk``, the loop the steering wrappers drive; its steps share the context's keys
+    and values, the full forward's velocity up to float rounding); the postprocessor scales it to screen units."""
     model = _small_policy(True)
     policy = CursorFlowPolicy(CursorFlowConfig(**model.config, action_scale=0.0123, device="cpu"))
     policy.model.load_state_dict(model.state_dict())
@@ -165,10 +250,11 @@ def test_predict_action_chunk_is_the_plain_policy_chunk():
     expected = Flow(lambda x, t: model(obs, x, t), batch_time=True).integrate(noise, 0.0, 0.1, 10)
     torch.manual_seed(7)
     chunk = policy.predict_action_chunk(obs)
-    assert chunk.shape == (3, 16, 2) and torch.equal(chunk, expected)
-    assert torch.equal(post(chunk), expected * model.action_scale)
+    assert chunk.shape == (3, 16, 2)
+    torch.testing.assert_close(chunk, expected, rtol=0, atol=1e-5)
+    assert torch.equal(post(chunk), chunk * model.action_scale)
     torch.manual_seed(7)
-    assert torch.equal(policy.select_action(obs), expected[:, 0])
+    assert torch.equal(policy.select_action(obs), chunk[:, 0])
     with pytest.raises(NotImplementedError, match="train_policy.py"):
         policy.forward(obs)
 
@@ -235,13 +321,55 @@ def test_select_action_serves_n_action_steps_then_replans():
     assert torch.equal(policy.select_action(obs), chunk[:, 0])
 
 
+def test_the_samplers_compute_the_context_once_and_give_the_full_forwards_velocity(monkeypatch):
+    """The context tokens (cursor, targets, obstacles or scene) never read the action tokens, so ``sample_chunk`` and
+    ``velocity_field`` compute their keys and values once per observation (``FlowPolicy.context``) and run only the
+    action tokens at every flow step: the velocity is the full forward's, padded targets and obstacles included."""
+    torch.manual_seed(0)
+    scene = FlowPolicy(
+        d_model=32,
+        layers=2,
+        heads=2,
+        d_ff=64,
+        action_scale=0.0123,
+        scene_source="vlm_image",
+        scene_dim=12,
+        scene_rank=4,
+        scene_tokens=16,
+    ).eval()
+    scene.set_reduction(torch.randn(12), torch.randn(12, 4))
+    x, t = torch.randn(3, 16, 2), torch.rand(3)
+    for model, obs in (
+        (_small_policy(True), _obs()),
+        (scene, {**_obs(), "scene": {"vlm_image": torch.randn(3, 16, 12)}}),
+    ):
+        torch.testing.assert_close(
+            model(obs, x, t, context=model.context(obs)), model(obs, x, t), rtol=0, atol=1e-5
+        )
+        made, context = [], model.context
+        monkeypatch.setattr(
+            model, "context", lambda o, made=made, context=context: made.append(1) or context(o)
+        )
+        z = torch.randn(3, 16, 2)
+        expected = Flow(lambda x_t, s, model=model, obs=obs: model(obs, x_t, s), batch_time=True).integrate(
+            z, 0.0, 0.1, 10
+        )
+        torch.testing.assert_close(model.sample_chunk(obs, 10, noise=z), expected, rtol=0, atol=1e-5)
+        assert len(made) == 1
+        field = CursorFlowPolicy.wrapping(model).velocity_field(obs)
+        torch.testing.assert_close(field(x, t), model(obs, x, t), rtol=0, atol=1e-5)
+        torch.testing.assert_close(field(x, 0.3), model(obs, x, torch.full((3,), 0.3)), rtol=0, atol=1e-5)
+        assert len(made) == 2
+
+
 def test_velocity_field_is_the_model():
     policy = _contract_policy()
     obs = _obs()
     x, t = torch.randn(3, 16, 2), torch.rand(3)
     field = policy.velocity_field({f"observation.{k}": v for k, v in obs.items()})
-    assert torch.equal(field(x, t), policy.model(obs, x, t))
-    assert torch.equal(field(x, 0.3), policy.model(obs, x, torch.full((3,), 0.3)))
+    # float rounding apart
+    torch.testing.assert_close(field(x, t), policy.model(obs, x, t), rtol=0, atol=1e-5)
+    torch.testing.assert_close(field(x, 0.3), policy.model(obs, x, torch.full((3,), 0.3)), rtol=0, atol=1e-5)
 
 
 def test_wrapping_shares_the_model():
