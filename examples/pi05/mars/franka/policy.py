@@ -33,6 +33,7 @@ form of the same quantile map.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -228,6 +229,75 @@ class Bundle:
 
 # ---------------------------------------------------------------- loading
 
+LOAD_PHASES = ("config", "model", "weights", "processors", "stats")
+"""The five costs a load reports, in reading order: the checkpoint's config, its model, its weights, the
+two pipelines and the action statistics."""
+
+
+def format_load_line(total_seconds: float, phases: dict[str, float]) -> str:
+    """The one line a load prints: its wall-clock total and the five phases, always in ``LOAD_PHASES`` order."""
+    parts = ", ".join(f"{name} {phases[name]:.1f}" for name in LOAD_PHASES)
+    return f"load_bundle: {total_seconds:.1f} s ({parts})"
+
+
+def _model_and_weights(policy: Any, policy_seconds: float) -> tuple[float, float]:
+    """A loaded policy's time split into construction and weights, from the load it reported.
+
+    ``PI05Policy.from_pretrained`` records ``build``/``read``/``copy`` on the model and prints them as
+    its own ``pi05 load`` line; the weights are the file read plus the state dict copy. A policy that
+    reports no timings (another policy class, a fake) is all construction.
+    """
+    timings = getattr(policy, "load_timings", None)
+    if timings is None:
+        return policy_seconds, 0.0
+    return timings["build"], timings["read"] + timings["copy"]
+
+
+def _policy_config(cfg: Config, device: str | None) -> Any:
+    """The checkpoint's own config with this run's path, device, dtype and chunk length put on it."""
+    from lerobot.configs.policies import PreTrainedConfig
+
+    path = str(cfg.policy.path)
+    policy_cfg = PreTrainedConfig.from_pretrained(path)
+    policy_cfg.pretrained_path = path
+    policy_cfg.device = str(device if device is not None else cfg.policy.device)
+    policy_cfg.dtype = cfg.policy.dtype
+    policy_cfg.n_action_steps = cfg.policy.n_action_steps
+    return policy_cfg
+
+
+def _load_policy(policy_cfg: Any) -> Any:
+    """The checkpoint's model, built and evaluated; its weights load inside ``from_pretrained``."""
+    from lerobot.policies.factory import get_policy_class
+
+    policy = get_policy_class(policy_cfg.type).from_pretrained(policy_cfg.pretrained_path, config=policy_cfg)
+    policy.eval()
+    return policy
+
+
+def _load_processors(policy_cfg: Any, path: str) -> tuple[Any, Any]:
+    """The checkpoint's pre/post-processors, on the run's device and with no observation rename."""
+    from lerobot.policies import make_pre_post_processors
+
+    return make_pre_post_processors(
+        policy_cfg=policy_cfg,
+        pretrained_path=path,
+        preprocessor_overrides={
+            "device_processor": {"device": policy_cfg.device},
+            "rename_observations_processor": {"rename_map": {}},
+        },
+    )
+
+
+def _install_stats(
+    cfg: Config, preprocessor: Any, postprocessor: Any
+) -> tuple[NDArray | None, NDArray | None]:
+    """The action statistics ``cfg.policy.stats`` names, or ``(None, None)`` when it names no file on disk."""
+    stats = getattr(cfg.policy, "stats", None)
+    if stats is None or not Path(stats).is_file():
+        return None, None
+    return install_stats(preprocessor, postprocessor, Path(stats))
+
 
 def load_bundle(cfg: Config, device: str | None = None, task: Path | None = None) -> Bundle:
     """pi0.5-DROID on ``device`` (default: ``cfg.policy.device``) with its pipelines and statistics.
@@ -241,6 +311,9 @@ def load_bundle(cfg: Config, device: str | None = None, task: Path | None = None
     openpi asset is gitignored): the shared modes then refuse to build in ``make_steering`` and
     ``Bundle.action`` refuses to act, and teleop never comes here at all.
 
+    Every call also prints one line, the wall-clock total and the five phases (``format_load_line``),
+    so a reload's cost can be read off the station's log; the return value is the same either way.
+
     ``task`` is a MARS task module's checkpoint (``AdapterModules.save_module``'s format). Its recorded
     scene (``scene.from_checkpoint``: the token source and render size no module or weights are
     needed to read) goes on the bundle, so ``prepare`` encodes the scene camera's pictures before the
@@ -253,40 +326,33 @@ def load_bundle(cfg: Config, device: str | None = None, task: Path | None = None
     This needs the checkpoint's weights and the gated PaliGemma tokenizer; it cannot run in the
     offline test environment (it runs on the station, ``probe`` first).
     """
+    started = time.perf_counter()
     scene = None
     if task is not None:
         from scene import from_checkpoint
 
         scene = from_checkpoint(Path(task))
 
-    from lerobot.configs.policies import PreTrainedConfig
-    from lerobot.policies import make_pre_post_processors
-    from lerobot.policies.factory import get_policy_class
-
     path = str(cfg.policy.path)
-    device = str(device if device is not None else cfg.policy.device)
+    phases: dict[str, float] = {}
 
-    policy_cfg = PreTrainedConfig.from_pretrained(path)
-    policy_cfg.pretrained_path = path
-    policy_cfg.device = device
-    policy_cfg.dtype = cfg.policy.dtype
-    policy_cfg.n_action_steps = cfg.policy.n_action_steps
-    policy = get_policy_class(policy_cfg.type).from_pretrained(path, config=policy_cfg)
-    policy.eval()
+    phase_started = time.perf_counter()
+    policy_cfg = _policy_config(cfg, device)
+    phases["config"] = time.perf_counter() - phase_started
 
-    preprocessor, postprocessor = make_pre_post_processors(
-        policy_cfg=policy_cfg,
-        pretrained_path=path,
-        preprocessor_overrides={
-            "device_processor": {"device": device},
-            "rename_observations_processor": {"rename_map": {}},
-        },
-    )
+    phase_started = time.perf_counter()
+    policy = _load_policy(policy_cfg)
+    phases["model"], phases["weights"] = _model_and_weights(policy, time.perf_counter() - phase_started)
 
-    mean = std = None
-    stats = getattr(cfg.policy, "stats", None)
-    if stats is not None and Path(stats).is_file():
-        mean, std = install_stats(preprocessor, postprocessor, Path(stats))
+    phase_started = time.perf_counter()
+    preprocessor, postprocessor = _load_processors(policy_cfg, path)
+    phases["processors"] = time.perf_counter() - phase_started
+
+    phase_started = time.perf_counter()
+    mean, std = _install_stats(cfg, preprocessor, postprocessor)
+    phases["stats"] = time.perf_counter() - phase_started
+
+    print(format_load_line(time.perf_counter() - started, phases))
 
     command = getattr(cfg, "command", None)
     return Bundle(

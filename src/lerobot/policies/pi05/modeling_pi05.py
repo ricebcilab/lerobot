@@ -17,6 +17,7 @@
 import builtins
 import logging
 import math
+import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
@@ -1050,11 +1051,15 @@ class PI05Policy(PreTrainedPolicy):
 
         # Initialize model without loading weights
         # Check if dataset_stats were provided in kwargs
+        started = time.perf_counter()
         model = cls(config, **kwargs)
+        build_seconds = time.perf_counter() - started
+        read_seconds = copy_seconds = 0.0
 
         # Load state dict (expects keys with "model." prefix)
         try:
             print(f"Loading model from: {pretrained_name_or_path}")
+            read_started = time.perf_counter()
             try:
                 from transformers.utils import cached_file
 
@@ -1077,6 +1082,8 @@ class PI05Policy(PreTrainedPolicy):
                 print(f"Could not load state dict from remote files: {e}")
                 print("Returning model without loading pretrained weights")
                 return model
+            finally:
+                read_seconds = time.perf_counter() - read_started
 
             # First, fix any key differences (see openpi model.py, _fix_pytorch_state_dict_keys)
             fixed_state_dict = model._fix_pytorch_state_dict_keys(original_state_dict, model.config)
@@ -1097,7 +1104,9 @@ class PI05Policy(PreTrainedPolicy):
                 print(f"Remapped {remap_count} state dict keys")
 
             # Load the remapped state dict into the model
+            copy_started = time.perf_counter()
             missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=strict)
+            copy_seconds = time.perf_counter() - copy_started
 
             if missing_keys:
                 print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
@@ -1124,6 +1133,17 @@ class PI05Policy(PreTrainedPolicy):
 
         except Exception as e:
             print(f"Warning: Could not load state dict: {e}")
+        finally:
+            # the split is carried on the model so policy.load_bundle can report it in its own line
+            model.load_timings = {
+                "build": build_seconds,
+                "read": read_seconds,
+                "copy": copy_seconds,
+            }
+            print(
+                f"pi05 load: {time.perf_counter() - started:.1f} s "
+                f"(build {build_seconds:.1f}, read {read_seconds:.1f}, copy {copy_seconds:.1f})"
+            )
 
         return model
 
