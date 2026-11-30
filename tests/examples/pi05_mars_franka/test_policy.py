@@ -246,7 +246,9 @@ def test_make_steering_builds_the_modes_knobs(mode):
         core = steering.core
         assert (core.tau, core.lam, core.ic_gain) == (3, 1, 2.0)
         assert core._dims == slice(0, ARM_DIMS)  # the A1 patch: write dims 0..n_dims-1
-        assert len(core._mean) == 3
+        # The full statistics from the postprocessor, then the 7-wide slice the write takes: not a 3-dim truncation.
+        assert len(core._mean) == len(core._std) == CHECKPOINT_WIDTH
+        np.testing.assert_array_equal(core._mean[core._dims], FAKE_ACTION_MEAN)
         return
     core = steering.core
     assert core._reference_step == REFERENCE_STEP
