@@ -25,9 +25,12 @@ subtracting that offset is what makes "stick at rest" mean a zero command. With 
 ``[spacemouse] tare`` default, ``True``) the source captures the six-vector once at start — after the
 node has delivered its first translation report and after the mapped reading has stayed unchanged for
 ``SETTLE_SECONDS`` (the stick is at rest; a stick that keeps moving is captured where it is at the
-deadline) — and subtracts that six-vector from every later reading, clipped to [-1, 1]. The offset is a
-property of the device, not of the session: the probe prints it (``rest six-vector``) and it should be
-stable across sessions; ``tare = false`` reads the device untared.
+deadline) — and subtracts that six-vector from every later reading, clipped to [-1, 1]. The device
+sends a translation report only when the stick changes, so a stick already at rest may never report:
+the capture waits at most ``TARE_SECONDS`` and then assumes a zero offset, because a reading that
+never arrives is the reading zero. ``describe()`` says which happened. The offset is a property of the
+device, not of the session: the probe prints it (``rest six-vector``) and it should be stable across
+sessions; ``tare = false`` reads the device untared.
 """
 
 from __future__ import annotations
@@ -122,10 +125,11 @@ class SpaceMouseSource:
     one device (`SPACEMOUSE_HID_ID`'s form). If no node delivers motion the constructor raises
     :class:`FileNotFoundError` naming every candidate; it never silently takes a silent node.
 
-    ``full_scale``/``rotation_full_scale``/``source``/``sign`` are ``SpaceMouseTwist``'s. With ``tare``
-    the source captures the rest six-vector at start (``rest``) and subtracts it from every later
-    reading, clipped to [-1, 1]; see the module docstring for the capture rule. ``describe()`` is the
-    run header's line: the node it took and whether it tared.
+    ``full_scale``/``rotation_full_scale``/``source``/``sign``/``gain`` map the six device channels:
+    the source permutation, the sign flips and the per-channel gain. With ``tare`` the source captures
+    the rest six-vector at start (``rest``) and subtracts it from every later reading, clipped to
+    [-1, 1]; see the module docstring for the capture rule. ``describe()`` is the run header's line:
+    the node it took and whether and how it tared.
 
     ``nodes``/``motion_seconds``/``settle_seconds``/``tare_seconds``/``poll_seconds`` are the search
     and capture knobs (the defaults are the hardware's; a test shortens them).
@@ -140,6 +144,7 @@ class SpaceMouseSource:
         rotation_full_scale: float | None = None,
         source: Sequence[int] | None = None,
         sign: Sequence[float] | None = None,
+        gain: Sequence[float] | None = None,
         tare: bool = True,
         nodes: Sequence[str] | None = None,
         motion_seconds: float = MOTION_SECONDS,
@@ -152,6 +157,7 @@ class SpaceMouseSource:
         self._module = mouse
         self._source = (0, 1, 2, 3, 4, 5) if source is None else tuple(source)
         self._sign = (1.0,) * TWIST_DIMS if sign is None else tuple(float(value) for value in sign)
+        self._gain = (1.0,) * TWIST_DIMS if gain is None else tuple(float(value) for value in gain)
         self._full_scale = full_scale
         self._rotation_full_scale = rotation_full_scale
         self._tare = bool(tare)
@@ -161,6 +167,7 @@ class SpaceMouseSource:
         self._poll_seconds = float(poll_seconds)
         self._closed = False
         self.rest: NDArray | None = None
+        self.rest_assumed_zero = False
 
         if path is not None:
             self.path = str(path)
@@ -241,22 +248,23 @@ class SpaceMouseSource:
                 if candidate != chosen:
                     twist.close()
 
-    def _capture_rest(self) -> NDArray | None:
+    def _capture_rest(self) -> NDArray:
         """The rest six-vector: the mapped reading after reports arrive and the stick has settled.
 
-        Waits up to ``tare_seconds`` for the node's first translation report (the search already saw
-        one, so this is immediate; an explicit path may be silent), then requires the mapped
-        six-vector to stay exactly unchanged for ``settle_seconds`` — a stick being held still is
-        also unchanged, but the operator is told to release it — and captures it. A reading that never
-        settles is captured where it is at the deadline; a silent node captures nothing (None).
-        Note the capture is *after* the device's zeroing reports have stopped changing the reading:
-        the rest offset is the sensor's, so it is what the stick reads when released, not zeros.
+        Waits up to ``tare_seconds`` for the node's first translation report, then requires the
+        mapped six-vector to stay exactly unchanged for ``settle_seconds`` (a stick held still counts,
+        but the operator is told to release it) and captures it; a reading that never settles is
+        captured where it is at the deadline. A node that never reports gets a zero offset: the device
+        sends a translation report only when the stick changes, so a stick at rest is silent, and the
+        reading that never arrived is the reading zero. The capture is after the device's zeroing
+        reports have stopped: the rest offset is what the stick reads when released, not zeros.
         """
         reader = self._twist.reader
         deadline = time.monotonic() + self._tare_seconds
         while reader.motion_reports == 0:
             if time.monotonic() >= deadline:
-                return None
+                self.rest_assumed_zero = True
+                return np.zeros(TWIST_DIMS)
             time.sleep(self._poll_seconds)
         rest = self._mapped()
         stable_since = time.monotonic()
@@ -272,15 +280,19 @@ class SpaceMouseSource:
         return rest
 
     def _mapped(self) -> NDArray:
-        """The reader's latest six channels in the twist's axes, in [-1, 1] per channel."""
+        """The reader's latest six channels in the twist's axes, after the sign and the gain."""
         raw = np.asarray([*self._twist.reader.axes, *self._twist.reader.rotation], dtype=np.float64)
-        return raw[np.asarray(self._source, dtype=np.intp)] * np.asarray(self._sign, dtype=np.float64)
+        return (
+            raw[np.asarray(self._source, dtype=np.intp)]
+            * np.asarray(self._sign, dtype=np.float64)
+            * np.asarray(self._gain, dtype=np.float64)
+        )
 
     # ---------------------------------------------------------------- the port
 
     def deflection(self) -> NDArray:
         """The six axes in [-1, 1]; with a captured rest offset, that offset is subtracted first."""
-        six = np.asarray(self._twist.twist, dtype=np.float64)
+        six = self._mapped()
         if self.rest is not None:
             six = six - self.rest
         return np.clip(six, -1.0, 1.0)
@@ -301,11 +313,11 @@ class SpaceMouseSource:
         self._closed = False
 
     def describe(self) -> str:
-        """The run header's line: the node it took, and whether and where it tared."""
+        """The run header's line: the node it took, and whether and how it tared."""
         if not self._tare:
             return f"{self.path} (tare off)"
-        if self.rest is None:
-            return f"{self.path} (tare on, rest offset not captured: the node reported no motion)"
+        if self.rest_assumed_zero:
+            return f"{self.path} (tare on, rest assumed zero: the node has not reported)"
         return f"{self.path} (tare on, rest offset {_vector(self.rest)})"
 
     def close(self) -> None:

@@ -261,6 +261,14 @@ def test_make_steering_builds_the_modes_knobs(mode):
     assert delegated[8:].all()  # the rest of the chunk is the policy's
 
 
+def test_make_steering_forwards_the_action_ic_gain():
+    """FC's write units reach the core unchanged: ``"action"`` is ``(command - mean) / std`` in the
+    checkpoint's action units, not a numeric gain in the noise prior's sigma."""
+    steering = make_steering(_fake_bundle(), dataclasses.replace(FC, ic_gain="action"))
+    assert steering.config.ic_gain == "action"
+    assert steering.core.ic_gain == "action"
+
+
 def test_make_steering_builds_the_adapter_from_the_resolved_matrix():
     """The adapter fields go straight into the ``SteeringConfig``: the fixed 7x7 F arrives resolved and
     ``SteeringPolicy`` builds the ``AdapterModules`` holder itself; an unset matrix leaves FRS plain."""

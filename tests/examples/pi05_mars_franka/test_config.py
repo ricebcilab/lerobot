@@ -33,10 +33,10 @@ n_action_steps = 8
 dtype = "bfloat16"
 
 [command]
-translation_gain = 0.11
-rotation_gain = 0.5
+translation_gain = 0.6
+rotation_gain = 1.0
 twist_length = 0.2
-deadband = 0.02
+deadband = 0.0
 gain = "auto"
 q0 = []
 
@@ -53,7 +53,7 @@ pinned_steps = 8
 mode = "flow_control"
 tau = 8
 lam = 1
-ic_gain = 15.0
+ic_gain = "action"
 
 [modes.frs]
 mode = "frs"
@@ -105,8 +105,8 @@ def test_the_shipped_schema_parses_to_the_documented_tree(tmp_path):
     assert cfg.cameras.third is None  # absent: the third image key is omitted
     assert cfg.policy.path == "lerobot/pi05_droid" and cfg.policy.device == "cuda"
     assert cfg.policy.n_action_steps == 8 and cfg.policy.dtype == "bfloat16"
-    assert cfg.command.translation_gain == 0.11 and cfg.command.rotation_gain == 0.5
-    assert cfg.command.twist_length == 0.2 and cfg.command.deadband == 0.02
+    assert cfg.command.translation_gain == 0.6 and cfg.command.rotation_gain == 1.0
+    assert cfg.command.twist_length == 0.2 and cfg.command.deadband == 0.0
     assert cfg.command.gain == "auto" and cfg.command.q0 == ()
     assert cfg.readout.corruption == {"rotation_z_deg": 20} and cfg.readout.noise == 0.35
     assert cfg.readout.seed == 0
@@ -114,7 +114,7 @@ def test_the_shipped_schema_parses_to_the_documented_tree(tmp_path):
     assert cfg.steering.pinned_steps == 8
     assert set(cfg.modes) == {"fc", "frs", "mars-f", "mars-u", "mars-t", "mars"}
     assert cfg.modes["fc"].mode == "flow_control"
-    assert (cfg.modes["fc"].tau, cfg.modes["fc"].lam, cfg.modes["fc"].ic_gain) == (8, 1, 15.0)
+    assert (cfg.modes["fc"].tau, cfg.modes["fc"].lam, cfg.modes["fc"].ic_gain) == (8, 1, "action")
     assert cfg.modes["frs"].mode == "frs"
     assert cfg.modes["mars-f"].adapter_matrix == "corruption"
     assert cfg.modes["mars-u"].adapter_user == EXAMPLE_DIR / "assets/user/u/user.pt"
@@ -260,6 +260,17 @@ def test_gain_is_auto_or_a_fraction(tmp_path):
             _load(tmp_path, "[command]" + bad)
 
 
+def test_ic_gain_is_action_or_a_positive_number(tmp_path):
+    """FC's write is either in action units ("action", the recorded study's) or in noise-prior sigma."""
+    action = _load(tmp_path, '[modes.fc]\nmode = "flow_control"\nic_gain = "action"\n')
+    assert action.modes["fc"].ic_gain == "action"
+    numeric = _load(tmp_path, '[modes.fc]\nmode = "flow_control"\nic_gain = 2.5\n')
+    assert numeric.modes["fc"].ic_gain == 2.5
+    for bad in ('"sigma"', "0.0", "-1.0", "true"):
+        with pytest.raises(ValueError, match="ic_gain"):
+            _load(tmp_path, f'[modes.fc]\nmode = "flow_control"\nic_gain = {bad}\n')
+
+
 def test_q0_is_empty_or_the_seven_joint_reset_pose(tmp_path):
     assert _load(tmp_path, "[command]\nq0 = []\n").command.q0 == ()
     angles = [0.0, -0.6, 0.0, -2.5, 0.0, 1.9, 0.0]
@@ -354,6 +365,7 @@ def test_the_spacemouse_section_has_the_documented_defaults(tmp_path):
     assert (spacemouse.full_scale, spacemouse.rotation_full_scale) == (350.0, 350.0)
     assert spacemouse.source == (0, 1, 2, 3, 4, 5)
     assert spacemouse.sign == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    assert spacemouse.gain == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
     assert spacemouse.tare is True  # the rest offset is a device property: subtract it by default
 
 
@@ -367,6 +379,7 @@ def test_the_spacemouse_section_parses_a_path_mapping_and_scales(tmp_path):
         "rotation_full_scale = 200.0\n"
         "source = [5, 4, 3, 2, 1, 0]\n"
         "sign = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0]\n"
+        "gain = [1.0, 1.0, 1.0, 1.0, 1.0, 1.5]\n"
         "tare = false\n",
     )
     spacemouse = cfg.spacemouse
@@ -374,6 +387,7 @@ def test_the_spacemouse_section_parses_a_path_mapping_and_scales(tmp_path):
     assert (spacemouse.full_scale, spacemouse.rotation_full_scale) == (300.0, 200.0)
     assert spacemouse.source == (5, 4, 3, 2, 1, 0)
     assert spacemouse.sign == (1.0, -1.0, 1.0, -1.0, 1.0, -1.0)
+    assert spacemouse.gain == (1.0, 1.0, 1.0, 1.0, 1.0, 1.5)  # a per-axis sensitivity, after the sign
     assert spacemouse.tare is False  # false reads the device untared
 
 
@@ -386,6 +400,13 @@ def test_the_spacemouse_section_parses_a_path_mapping_and_scales(tmp_path):
         ("[spacemouse]\nsource = [0, 1, 2, 3, 4, 5.0]\n", "source"),
         ("[spacemouse]\nsign = [1.0, 1.0, 1.0]\n", "sign"),
         ('[spacemouse]\nsign = [1.0, 1.0, 1.0, 1.0, 1.0, "up"]\n', "sign"),
+        # 1.5 is a sensitivity, not a sign: the message names the gain field that now holds it
+        ("[spacemouse]\nsign = [1.0, 1.0, -1.0, 1.0, 1.0, -1.5]\n", "gain"),
+        ("[spacemouse]\nsign = [1.0, 1.0, -1.0, 1.0, 1.0, 0.0]\n", "gain"),
+        ("[spacemouse]\ngain = [1.0, 1.0, 1.0, 1.0, 1.0]\n", "gain"),
+        ("[spacemouse]\ngain = [1.0, 1.0, 1.0, 1.0, 1.0, -1.0]\n", "gain"),
+        ('[spacemouse]\ngain = [1.0, 1.0, 1.0, 1.0, 1.0, "more"]\n', "gain"),
+        ("[spacemouse]\ngain = [1.0, 1.0, 1.0, 1.0, 1.0, nan]\n", "gain"),
         ("[spacemouse]\nfull_scale = 0.0\n", "full_scale"),
         ("[spacemouse]\nrotation_full_scale = -1.0\n", "rotation_full_scale"),
         ("[spacemouse]\ntare = 1\n", "tare"),

@@ -365,12 +365,14 @@ def test_the_shipped_config_is_the_study_config():
         "cuda",
         8,
     )
-    assert config.command.translation_gain == 0.11 and config.command.gain == "auto"
+    assert config.command.translation_gain == 0.6 and config.command.gain == "auto"
+    assert (config.command.rotation_gain, config.command.twist_length) == (1.0, 0.2)
+    assert config.command.deadband == 0.0  # never idle: the command source's jitter is the premise
     assert config.readout.corruption == {"rotation_z_deg": 20} and config.readout.noise == 0.35
     # The six method arms the config ships: Phase B's user module and Phase C's task module name
     # gitignored checkpoints, so the shipped tables are the ones their trainers write to.
     assert set(config.modes) == {"fc", "frs", "mars-f", "mars-u", "mars-t", "mars"}
-    assert config.modes["fc"].ic_gain == 15.0 and config.modes["mars-f"].adapter_matrix == "corruption"
+    assert config.modes["fc"].ic_gain == "action" and config.modes["mars-f"].adapter_matrix == "corruption"
     assert config.modes["mars-u"].mode == "frs"
     assert config.modes["mars-u"].adapter_user == config.user.checkpoint
     assert config.modes["mars-t"].mode == "frs"
@@ -379,7 +381,10 @@ def test_the_shipped_config_is_the_study_config():
     assert config.modes["mars"].adapter_user == config.user.checkpoint
     assert config.modes["mars"].adapter_task == config.task.checkpoint
     assert (config.steering.n_reversal_steps, config.steering.pinned_steps) == (10, 8)
-    assert config.spacemouse.source == (0, 1, 2, 3, 4, 5)
+    assert config.spacemouse.source == (1, 0, 2, 4, 3, 5)
+    assert config.spacemouse.sign == (1.0, 1.0, -1.0, 1.0, 1.0, -1.0)
+    assert config.spacemouse.gain == (1.0, 1.0, 1.0, 1.0, 1.0, 1.5)
+    assert config.spacemouse.path == "/dev/hidraw8"
     assert config.recording.dir == EXAMPLE_DIR / "outputs" / "mars_franka"
     # Phase B's tables: the study's calibration session and the trainer's loop
     assert config.user.states == EXAMPLE_DIR / "assets" / "states" / "pilot"
@@ -1093,7 +1098,8 @@ def test_the_spacemouse_table_reaches_the_source(real_components, tmp_path):
         'path = "/dev/hidraw9"\n'
         'hid_id = "0000046D:0000C62B"\n'
         "source = [3, 4, 5, 0, 1, 2]\n"
-        "sign = [1.0, 1.0, 1.0, -1.0, -1.0, -1.0]\n",
+        "sign = [1.0, 1.0, 1.0, -1.0, -1.0, -1.0]\n"
+        "gain = [1.0, 1.0, 1.0, 1.0, 1.0, 1.5]\n",
     )
     assert cli.main(["teleop", "--config", str(path), "--steps", "1"]) == 0
     mouse = real_components.instances[-1].kwargs["source"]
@@ -1104,6 +1110,7 @@ def test_the_spacemouse_table_reaches_the_source(real_components, tmp_path):
         "rotation_full_scale": 350.0,
         "source": (3, 4, 5, 0, 1, 2),
         "sign": (1.0, 1.0, 1.0, -1.0, -1.0, -1.0),
+        "gain": (1.0, 1.0, 1.0, 1.0, 1.0, 1.5),
         "tare": True,
     }
 
@@ -1124,10 +1131,18 @@ def test_the_run_header_names_the_source_and_its_tare(real_components, monkeypat
     )
 
 
-def test_an_empty_spacemouse_path_means_search(real_components):
-    assert cli.main(["teleop", "--config", str(SHIPPED), "--steps", "1"]) == 0
+def test_an_empty_spacemouse_path_means_search(real_components, tmp_path):
+    """The empty path is the search. The shipped config pins /dev/hidraw8, so a variant writes ""."""
+    path = _write(tmp_path, '[spacemouse]\npath = ""\nhid_id = ""\n')
+    assert cli.main(["teleop", "--config", str(path), "--steps", "1"]) == 0
     mouse = real_components.instances[-1].kwargs["source"]
     assert mouse.kwargs["path"] is None and mouse.kwargs["hid_id"] is None
+
+
+def test_the_shipped_spacemouse_path_is_passed_through(real_components):
+    assert cli.main(["teleop", "--config", str(SHIPPED), "--steps", "1"]) == 0
+    mouse = real_components.instances[-1].kwargs["source"]
+    assert mouse.kwargs["path"] == "/dev/hidraw8" and mouse.kwargs["hid_id"] is None
 
 
 @pytest.mark.parametrize(

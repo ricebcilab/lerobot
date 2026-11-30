@@ -202,6 +202,34 @@ def test_the_node_enumeration_uses_the_librarys_vendor_test_and_the_hid_id_filte
     assert spacemouse_nodes("0000C62B", module=module, sysfs=sysfs) == []
 
 
+# ---------------------------------------------------------------- the mapping
+
+
+def test_the_mapping_applies_the_source_then_the_sign_then_the_gain(monkeypatch):
+    """The gain is a per-channel sensitivity after the source permutation and the sign, and the
+    deflection carries it: a gain applied only to the tare capture would not move the command."""
+    _install(
+        monkeypatch,
+        {
+            "/dev/hidraw8": {
+                "motion": 1,
+                "axes": (0.1, 0.2, 0.3),
+                "rotation": (0.4, 0.5, 0.6),
+            }
+        },
+    )
+    source = _spacemouse(
+        nodes=["/dev/hidraw8"],
+        tare=False,
+        source=(5, 4, 3, 2, 1, 0),
+        sign=(1.0, -1.0, 1.0, -1.0, 1.0, -1.0),
+        gain=(1.0, 2.0, 3.0, 4.0, 5.0, 6.0),
+    )
+    np.testing.assert_allclose(source._mapped(), [0.6, -1.0, 1.2, -1.2, 1.0, -0.6])
+    np.testing.assert_allclose(source.deflection(), [0.6, -1.0, 1.0, -1.0, 1.0, -0.6])
+    source.close()
+
+
 # ---------------------------------------------------------------- the tare
 
 
@@ -233,8 +261,9 @@ def test_tare_off_reads_the_device_untared(monkeypatch):
     source.close()
 
 
-def test_a_silent_node_captures_no_tare(monkeypatch):
-    """An explicit path is trusted even when it reports nothing: the tare is not invented from zeros."""
+def test_a_silent_node_assumes_a_zero_rest_offset(monkeypatch):
+    """At rest the device sends no translation report (it reports only when the stick changes), so a
+    silent node is not a missing tare: the reading is zero, and zero is the offset to subtract."""
     _install(monkeypatch, {"/dev/hidraw3": {"motion": 0}})
     source = SpaceMouseSource(
         path="/dev/hidraw3",
@@ -244,8 +273,10 @@ def test_a_silent_node_captures_no_tare(monkeypatch):
         tare_seconds=0.05,
         poll_seconds=0.001,
     )
-    assert source.rest is None
-    assert "not captured" in source.describe()
+    np.testing.assert_array_equal(source.rest, np.zeros(TWIST_DIMS))
+    assert "tare on" in source.describe()
+    assert "rest assumed zero: the node has not reported" in source.describe()
+    np.testing.assert_array_equal(source.deflection(), np.zeros(TWIST_DIMS))
     source.close()
 
 
@@ -314,8 +345,11 @@ def test_the_spacemouse_button_latches_the_gripper_once_per_press(monkeypatch):
     button is a switch and not a momentary "hold to close" (DESIGN's SpaceMouse contract)."""
     presses = [False, True, False, True, False]
     twist = types.SimpleNamespace(
-        twist=np.array([0.1, 0.2, 0.3, 0.0, 0.0, 0.0]),
-        reader=types.SimpleNamespace(take_press=lambda: presses.pop(0) if presses else False),
+        reader=types.SimpleNamespace(
+            axes=(0.1, 0.2, 0.3),
+            rotation=(0.0, 0.0, 0.0),
+            take_press=lambda: presses.pop(0) if presses else False,
+        ),
         close=lambda: None,
     )
     module = types.ModuleType("lerobot.teleoperators.spacemouse.teleop_spacemouse")

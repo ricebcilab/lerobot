@@ -146,6 +146,19 @@ def test_the_damped_inverse_tracks_a_small_twist(q):
     assert np.linalg.norm(residual) < 1e-2 * np.linalg.norm(twist)
 
 
+def test_the_twist_length_does_not_change_the_lift_or_the_command_on_this_arm():
+    """The mixed-unit scale is the damped solve's weighting, and on this full-row-rank 7-DoF arm the
+    weighting cancels: F is the same 7x7 to float precision and a full translation deflection's
+    command moves by under 0.1% between 0.2 and 1.0. So twist_length is a unit, not a feel knob."""
+    matrix6 = matrix6_from_spec({"rotation_z_deg": 20})
+    np.testing.assert_allclose(
+        corruption_lift(matrix6, RESET, 1.0), corruption_lift(matrix6, RESET, 0.2), atol=1e-12
+    )
+    twist = np.array([0.6, 0.0, 0.0, 0.0, 0.0, 0.0])  # the shipped translation gain at full deflection
+    short, long = operator_command(twist, RESET, 0.2), operator_command(twist, RESET, 1.0)
+    assert np.linalg.norm(long - short) < 1e-3 * np.linalg.norm(short)
+
+
 def test_a_pure_translation_at_q_zero_has_the_reference_signs():
     """The reference implementation's qdot for 0.11 m/s along +x at q = 0 (REFERENCE_QDOT_AT_ZERO).
     The mixed-unit damping perturbs the magnitudes, so the test pins the structure the units must
