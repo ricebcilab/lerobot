@@ -51,8 +51,10 @@ if TYPE_CHECKING:
 ARM_DIMS = 7
 """The Franka's joints: the steering command's width, and dims 0-6 of the action."""
 
-DEFAULT_DEADBAND = 0.02
-"""The operator's idle threshold in action units (DESIGN's ``[command] deadband`` default)."""
+DEFAULT_DEADBAND = 0.0
+"""The operator's idle threshold in action units: the shipped ``[command] deadband`` (0 means always
+active; the source's background jitter at rest is the experiment's premise), for a bundle built
+without a config to carry."""
 
 REFERENCE_STEP = 1.0
 """FRS's action units one full deflection commands per control step (DESIGN's ``[steering] reference_step``).

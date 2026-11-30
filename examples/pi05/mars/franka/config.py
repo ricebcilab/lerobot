@@ -120,10 +120,20 @@ class PolicyConfig:
 
 @dataclass(frozen=True)
 class CommandConfig:
-    translation_gain: float = 0.11  # m/s at full deflection (FC App. E's ~11 cm/s)
-    rotation_gain: float = 0.5  # rad/s at full deflection
-    twist_length: float = 0.2  # m: the mixed-unit scale of bridge.joint_velocity
-    deadband: float = 0.02  # action units below which the operator is idle
+    """The ``[command]`` table: the study's interface calibration, the same values the shipped toml sets.
+
+    ``translation_gain``/``rotation_gain`` set the command's magnitude in the checkpoint's action
+    units, hence its signal-to-noise ratio against ``[readout] noise``; they are the 2026-11-30
+    natural-feel calibration, part of the experiment. ``twist_length`` is the mixed-unit scale of the
+    IK's 6-row solve, and on this full-row-rank 7-DoF arm its weighting cancels, so it is inert (not a
+    feel knob). ``deadband = 0`` means the operator is never idle: the source's background jitter is
+    present at rest too.
+    """
+
+    translation_gain: float = 0.6  # m/s at full deflection
+    rotation_gain: float = 1.0  # rad/s at full deflection
+    twist_length: float = 0.2  # m: the mixed-unit scale of bridge.joint_velocity, inert on this arm
+    deadband: float = 0.0  # action units; 0 means always active (noise at rest is the premise)
     gain: str | float = "auto"  # "auto" = 1 / ||F||_2 with corruption on, else 1.0
     q0: tuple[float, ...] = ()  # () = the station's reset pose
 

@@ -20,7 +20,7 @@ import cli
 import numpy as np
 import pytest
 import torch
-from config import load_config
+from config import CommandConfig, load_config
 from policy import Bundle
 from scene import TASK_SOURCE, Scene, from_checkpoint
 from source import FakeSource
@@ -407,6 +407,25 @@ def test_the_shipped_config_is_the_study_config():
     assert (config.study.trials, config.study.order, config.study.max_steps) == (10, "shuffled", 600)
     assert config.study.out == EXAMPLE_DIR / "outputs" / "mars_franka" / "study"
     assert config.study.seed == 0
+
+
+def test_the_command_defaults_are_the_shipped_study_calibration():
+    """A variant config that omits ``[command]`` inherits the interface calibration, not a neutral
+    fallback: the dataclass defaults and configs/franka.toml's table must not drift apart, because
+    the gains set the command's magnitude in action units and with it its SNR against the noise."""
+    shipped = load_config(SHIPPED).command
+    defaults = CommandConfig()
+    assert (
+        defaults.translation_gain,
+        defaults.rotation_gain,
+        defaults.twist_length,
+        defaults.deadband,
+    ) == (
+        shipped.translation_gain,
+        shipped.rotation_gain,
+        shipped.twist_length,
+        shipped.deadband,
+    )
 
 
 @pytest.mark.parametrize("command", SHIPPED_COMMANDS)
