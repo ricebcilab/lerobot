@@ -22,7 +22,12 @@ JOINT = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, 0.75])
 
 DEFLECTION = np.array([0.5, -0.5, 0.4, 0.0, 0.0, 0.0])
 
-COMMAND_LIST = "commands: teleop, autonomous, fc, frs, mars-f, mars-u, mars-t, mars, help, quit"
+COMMAND_LIST = (
+    "commands: teleop, autonomous, fc, frs, mars-f, mars-u, mars-t, mars, prompt <text>, help, quit"
+)
+
+HEADER = "session: prompt 'pick the cube'; type help for the commands, quit to exit"
+"""The header a test's ``--prompt pick the cube`` produces; it names the text in force."""
 
 
 def _observation() -> dict[str, np.ndarray]:
@@ -117,6 +122,19 @@ def _operator(monkeypatch, *commands: str | BaseException) -> None:
         return value
 
     monkeypatch.setattr("builtins.input", read)
+
+
+def _record_prompts(monkeypatch) -> list[str]:
+    """The session's ``Loop``, subclassed to record the prompt each trial ran with."""
+    prompts: list[str] = []
+
+    class _RecordingLoop(cli.Loop):
+        def run(self, *, prompt: str, **kwargs) -> None:
+            prompts.append(prompt)
+            return super().run(prompt=prompt, **kwargs)
+
+    monkeypatch.setattr(cli, "Loop", _RecordingLoop)
+    return prompts
 
 
 def _config(tmp_path: Path, extra: str = "") -> Path:
@@ -277,6 +295,74 @@ def test_help_lists_the_commands_without_running_a_trial(tmp_path, rig, monkeypa
     assert _session(path) == 0
 
     assert COMMAND_LIST in capsys.readouterr().out
+    assert rig.station.resets == 0 and len(rig.station.actions) == 0
+
+
+# ---------------------------------------------------------------- the prompt is the session's
+
+
+def test_a_prompt_line_between_trials_changes_the_task_text_without_a_reload(
+    tmp_path, rig, monkeypatch, capsys
+):
+    """``prompt`` sets the next trial's text only: two trials run with ``A`` and ``B``, one load."""
+    prompts = _record_prompts(monkeypatch)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "prompt A", "frs", "prompt B", "frs", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert prompts == ["A", "B"]
+    assert len(rig.loaded) == 1
+    assert capsys.readouterr().out.count("session: prompt now ") == 2
+
+
+def test_prompt_alone_reports_the_current_text_and_changes_nothing(tmp_path, rig, monkeypatch, capsys):
+    """A bare ``prompt`` prints the text in force and how to change it; the next trial keeps it."""
+    prompts = _record_prompts(monkeypatch)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "prompt", "frs", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    out = capsys.readouterr().out
+    assert "session: prompt 'pick the cube'" in out
+    assert "type prompt <text> to change it" in out
+    assert prompts == ["pick the cube"]
+
+
+def test_a_prompt_line_with_spaces_keeps_the_whole_text(tmp_path, rig, monkeypatch, capsys):
+    """The text is the rest of the line, spaces included, not just the first word."""
+    prompts = _record_prompts(monkeypatch)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "prompt put the block in the bowl", "frs", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert prompts == ["put the block in the bowl"]
+    assert "session: prompt now 'put the block in the bowl'" in capsys.readouterr().out
+
+
+def test_the_header_and_help_name_the_prompt_command_and_the_current_text(tmp_path, rig, monkeypatch, capsys):
+    """An operator who looks away still sees the text in force, and ``help`` names the command."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, "help", "quit")
+
+    assert _session(path) == 0
+
+    out = capsys.readouterr().out
+    assert HEADER in out
+    assert COMMAND_LIST in out
+    assert "prompt <text>" in out
+
+
+def test_a_prompt_line_composes_no_arm_and_loads_nothing(tmp_path, rig, monkeypatch):
+    """``prompt`` is not an arm: it never composes, loads or resets anything."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, "prompt put the block in the bowl", "quit")
+
+    assert _session(path) == 0
+
+    assert rig.loaded == [] and rig.made == []
     assert rig.station.resets == 0 and len(rig.station.actions) == 0
 
 

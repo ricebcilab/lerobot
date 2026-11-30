@@ -276,7 +276,9 @@ uv run --extra pi mars-franka session --prompt "put the red block in the bowl" -
 This runs the study's config; add `--config /tmp/mars-franka-shared.toml` for a noise-free first look.
 At the `session>` prompt type `teleop`, `autonomous`, `fc`, `frs`, `mars-f`, `mars-u`, `mars-t`,
 `mars` (or a `[modes.<name>]` table of the config), one per trial; `help` lists them and `quit` (or
-Ctrl-D) exits. Ctrl-C stops the trial that is running and returns to the prompt without reloading the
+Ctrl-D) exits. `prompt <text>` changes the task text for the next trial without reloading the model --
+the trial that is running keeps the text it started with -- and a bare `prompt` prints the text in
+force. Ctrl-C stops the trial that is running and returns to the prompt without reloading the
 model, and the line it prints says how many steps the trial ran; Ctrl-C at the prompt does nothing.
 Leave `--steps` off to run each trial until Ctrl-C. The first policy arm pays the load once (one load
 per distinct task checkpoint for the whole session); `teleop` never loads anything. The arms are
