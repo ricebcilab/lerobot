@@ -26,7 +26,7 @@ SHIPPED = EXAMPLE_DIR / "configs" / "franka.toml"
 
 GROUPS = {
     "spacemouse": ["source", "sign", "gain", "full_scale", "rotation_full_scale"],
-    "command": ["translation_gain", "rotation_gain", "twist_length", "deadband", "q0"],
+    "command": ["translation_gain", "rotation_gain", "twist_length", "deadband", "gain", "q0"],
     "readout": ["corruption", "noise", "seed"],
 }
 
@@ -67,6 +67,7 @@ def test_the_fields_carry_the_shipped_values_as_json():
         "rotation_gain": 1.0,
         "twist_length": 0.2,
         "deadband": 0.0,
+        "gain": shipped.command.gain,
         "q0": list(shipped.command.q0),
     }
     assert fields["spacemouse"] == {
@@ -102,6 +103,7 @@ def test_the_digest_is_the_canonical_json_and_ignores_order():
         ("command", "rotation_gain", 1.2),
         ("command", "twist_length", 0.3),
         ("command", "deadband", 0.05),
+        ("command", "gain", 0.5),  # a pinned gain, not ``auto``: it scales the served command too
         ("command", "q0", (0.1, -0.6, 0.0, -2.5, 0.0, 1.9, 0.0)),
         ("spacemouse", "sign", (1.0, -1.0, -1.0, 1.0, 1.0, -1.0)),  # the sign map the first jog sets
         ("spacemouse", "gain", (1.0, 1.0, 1.0, 1.0, 1.0, 2.0)),
@@ -120,6 +122,17 @@ def test_the_digest_changes_when_a_field_that_sets_the_command_changes(section, 
     tuned = _replaced(base, section, key, value)
     assert interface.fields(tuned)[section][key] != interface.fields(base)[section][key]
     assert interface.digest_of(tuned) != interface.digest_of(base)
+
+
+def test_two_pinned_command_gains_are_two_interfaces():
+    """``[command] gain`` is not always ``auto``: a pinned number scales the served command exactly as
+    the other gains do, so 0.5 and 0.7 -- and either against ``auto`` -- must digest differently."""
+    auto = Config()
+    half = _replaced(auto, "command", "gain", 0.5)
+    seven_tenths = _replaced(auto, "command", "gain", 0.7)
+    assert interface.fields(half)["command"]["gain"] == 0.5
+    assert interface.fields(seven_tenths)["command"]["gain"] == 0.7
+    assert len({interface.digest_of(config) for config in (auto, half, seven_tenths)}) == 3
 
 
 def test_importing_the_interface_needs_neither_torch_nor_c3po():

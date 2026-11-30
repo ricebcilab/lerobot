@@ -30,16 +30,16 @@ if TYPE_CHECKING:
 
 _FIELDS: dict[str, tuple[str, ...]] = {
     "spacemouse": ("source", "sign", "gain", "full_scale", "rotation_full_scale"),
-    "command": ("translation_gain", "rotation_gain", "twist_length", "deadband", "q0"),
+    "command": ("translation_gain", "rotation_gain", "twist_length", "deadband", "gain", "q0"),
     "readout": ("corruption", "noise", "seed"),
 }
 """The interface's semantic fields, section by section: what a mapping change can move.
 
 ``[spacemouse]`` is the channel map, the sign semantics and the device's scale; ``tare`` is a device
-property, not a mapped field, so it is not recorded. ``[command]`` is what a full deflection commands
-and where it is commanded from; its ``gain`` is not a field, because under ``auto`` it follows the
-corruption, which is recorded. ``[readout]`` is the corruption and the noise the command is served
-against.
+property, not a mapped field, so it is not recorded. ``[command]`` is what a full deflection commands,
+the scale it is served at and where it is commanded from: ``gain`` belongs with the gains because a
+pinned number scales the served command exactly as they do. ``[readout]`` is the corruption and the
+noise the command is served against.
 """
 
 
