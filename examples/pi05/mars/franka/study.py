@@ -75,6 +75,7 @@ from pathlib import Path
 from typing import Any
 
 import cli
+import interface
 import numpy as np
 from bridge import ARM_DIMS
 from config import Config, StudyConfig, load_config
@@ -461,6 +462,7 @@ def _provenance(
         "run": run_dir.name,
         "config_path": None if config_path is None else str(config_path),
         "config_sha256": digest,
+        "interface_sha256": interface.digest_of(config),
         "git_head": head,
         "git_dirty": dirty,
         "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),

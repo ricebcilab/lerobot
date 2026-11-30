@@ -81,6 +81,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import interface
 import numpy as np
 from bridge import ARM_DIMS
 from config import STEERED_COMMANDS, Config, ReadoutConfig, SteeringConfig, load_config, mode_tables
@@ -694,8 +695,10 @@ def _states_meta(config_path: Path, config: Config, loop_config: Config) -> dict
     """The provenance a states file carries: what replaying its rows has to be reproduced against.
 
     The readout is ``loop_config``'s -- the effective one the loop ran -- because plain teleop runs the
-    clean readout even though the file's ``[readout]`` may say otherwise. The digest is of the config
-    file's bytes, so a file can be matched to the exact config that collected it.
+    clean readout even though the file's ``[readout]`` may say otherwise. The interface is
+    ``loop_config``'s for the same reason: its digest is what a trainer compares, and the fields are
+    recorded beside it so a mismatch can name the field that changed. The digest of the config file's
+    bytes is separate, so a file can be matched to the exact config that collected it.
     """
     return {
         "config": str(config_path),
@@ -711,6 +714,8 @@ def _states_meta(config_path: Path, config: Config, loop_config: Config) -> dict
         "corruption": loop_config.readout.corruption,
         "noise": loop_config.readout.noise,
         "seed": loop_config.readout.seed,
+        "interface": interface.fields(loop_config),
+        "interface_sha256": interface.digest_of(loop_config),
         "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
     }
 
