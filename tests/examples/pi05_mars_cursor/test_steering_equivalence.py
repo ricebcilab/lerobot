@@ -123,6 +123,8 @@ def _twin(old, new_cls):
 def setup():
     torch.manual_seed(0)
     policy = FlowPolicy().eval()
+    # the full forward at every flow step, as the reference's (the cache: test_cursor_flow)
+    policy.context = lambda obs: None
     old_user, old_task = (
         _perturb(ref.UserModule(policy.horizon), 1),
         _perturb(ref.TaskModule(policy.horizon), 2),

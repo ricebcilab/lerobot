@@ -3,8 +3,10 @@
 # noise 1.0 (the grid's), which the readout serves at every read. About 14 minutes (up to 20 if every trial ran out).
 # study_T<t>_U<k>.yaml (20 files) differ only in their user, their task and its settings.
 # On T2 flow control and FRS play the task's fine-tuned policy (flow_goaldrop_disc_large_ft_n300_s0: the frozen policy
-# fine-tuned on the 300 demonstrations its task module saw, with the obstacles as inputs) and MARS adds the grid's vision
-# task module (task_disc_large_n300_s0_with_gain025y_vlm_image_rel_rigid_r256) to the user's module.
+# fine-tuned on the 300 demonstrations its task module saw and 32 rigid copies of each, reading the scene as
+# the module does, pi0.5's vision tokens of a picture through the module's rank-256 reduction, each patch placed
+# by its offset from the cursor in the module's units) and MARS adds
+# the grid's vision task module (task_disc_large_n300_s0_with_gain025y_vlm_image_rel_rigid_r256) to the user's module.
 #
 #   python run_experiment.py --protocol study --task T2 --user U2 --participant p1               # a person on the SpaceMouse
 #   python run_experiment.py --protocol study --task T2 --user U2 --participant p1 --resume      # continue after a stop
@@ -16,8 +18,10 @@
 # `cells` is the sweep that builds the arms and tunes them with the simulated expert: the baselines as their papers
 # define them, each with its one knob tuned (flow control over tau at lambda 1, its gain the command in action units;
 # FRS over the pinned prefix at the full reversal); MARS, with the user's module (the grid's own, trained at noise 1.0),
-# tunes the reversal depth x the pinned prefix. cells.settings are the values the expert's tuning picked (2026-11-25, the
-# same cell under the multi-task protocol study_long_U2.yaml, since removed: results/cursor_sim/sweeps/study_long_U2/).
+# tunes the reversal depth x the pinned prefix. cells.settings are the values the expert's tuning picked: flow
+# control's and FRS's on 2026-11-28, on the fine-tuned policy above (this protocol's sweep with those two arms
+# alone, results/cursor_sim/sweeps/study_retune/study_T2_U2/), MARS's on 2026-11-25 (the same cell under the
+# multi-task protocol study_long_U2.yaml, since removed with its results).
 # Every arm sees the same 40 layouts, in a different order per block; the block order is a balanced Latin square row
 # by participant number, visit and task. The condition is hidden, and the window shows the cursor, the targets and the obstacles
 # and nothing of the command or the plan (display.cues: false). The records go to
@@ -52,8 +56,8 @@ cells:
   seed: 800
   settings:
     U2xT2|1.0:
-      flow_control: {tau: 6}
-      frs: {pinned_steps: 4}
+      flow_control: {tau: 12}
+      frs: {pinned_steps: 8}
       mars: {n_reverse_steps: 5, pinned_steps: 16}
 blocks: {trials: 40, practice: 5, order: latin_square}
 trial: {ready_s: 0.3, feedback_s: 0.6}

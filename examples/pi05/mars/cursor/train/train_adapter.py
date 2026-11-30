@@ -404,6 +404,32 @@ class ExpertData:
         return obs, chunk, self.push[i, k], self.core[i, k], i, k
 
 
+def reads_scene(policy):
+    """The scene source a policy reads (a fine-tune on a task module's view), or None."""
+    return getattr(policy, "scene_source", None)
+
+
+def policy_scene(args, policy, layouts, device, encoder, chunk=256):
+    """A policy that reads the scene gets every layout's tokens of its source in `layouts.scene`, reduced by its own
+    reduction: rendered and encoded by pi0.5 (`encoder`) on forked generators, so every later draw is a run without
+    them's, or kept full width in --policy-scene-store's SceneDataset, which a later run on the same layouts reads."""
+    source = reads_scene(policy)
+    if source is None or source in (layouts.scene or {}):
+        return
+    with torch.random.fork_rng(devices=range(torch.cuda.device_count())):
+        if args.policy_scene_store:
+            store = SceneDataset(args.policy_scene_store, source, policy.image_size, encoder_digest(args.vlm), args.vlm)
+            rows = store.rows_for(layouts, encoder)
+            full = lambda lo: store.gather(rows[lo:lo + chunk])  # noqa: E731
+        else:
+            array = render_scene_array(layouts, source, policy.image_size, encoder)
+            full = lambda lo: torch.as_tensor(array[lo:lo + chunk])  # noqa: E731
+        reduce = ((lambda x: x) if policy.scene_rank is None
+                  else (lambda x: (x.to(device).float() - policy.scene_mean) @ policy.scene_basis))
+        parts = [reduce(full(lo)).half().cpu().numpy() for lo in range(0, len(layouts), chunk)]
+    layouts.scene = {**(layouts.scene or {}), source: np.concatenate(parts)}
+
+
 def expert_splits(args, obstacle, policy, device, rng, corruption, curl, p_free=0.0, encoder=None):
     """ExpertData for the train and val splits of a task: the train split --n-demos demonstrations, or with
     --demo-seconds as many as fit in that much demonstrating (`budget_demos`; args.n_demos becomes their count).
@@ -418,7 +444,8 @@ def expert_splits(args, obstacle, policy, device, rng, corruption, curl, p_free=
     args.scene_reduction already holds one (a pooled run's first entry's), stores it there with its kept share in
     args.scene_kept, and a stored split's sampler reduces with it. With --rigid-motions the train split gains its
     demonstrations' moved copies (`augment_demos` on the expert's pushes, drawing from default_rng([seed, 11])) before
-    anything is rendered; the count is added to args.rigid_kept. --jitter goes to the train split's sampler."""
+    anything is rendered; the count is added to args.rigid_kept. --jitter goes to the train split's sampler. A policy
+    that reads the scene gets each split's tokens of its source (`policy_scene`, with `encoder`)."""
     out = {}
     if args.teacher:
         args.teacher_demos = {}
@@ -479,6 +506,7 @@ def expert_splits(args, obstacle, policy, device, rng, corruption, curl, p_free=
                 print(f"train: a token reduction to width {args.scene_rank}, {100 * args.scene_kept:.1f}% of the token {what} "
                       f"kept", flush=True)
             reduction = args.scene_reduction if stored is not None else None   # the resident tokens: the module reduces
+        policy_scene(args, policy, layouts, device, encoder)
         out[split] = ExpertData(layouts, actions, lengths, policy, device, corruption, curl,
                                 frozen_noise=split == "train" and args.frozen_noise, frames=frames, push=push,
                                 jitter=args.jitter if split == "train" else 0.0, jitter_steps=args.jitter_steps,
@@ -747,7 +775,7 @@ def train_task(args, policy, device, rng):
     (seeded by `train`), each later one from a fresh stream of `args.seed` (numpy and torch), so every entry's
     demonstrations are those of the single-context module for it: the pooled arm trains on the per-task modules'
     demonstrations together."""
-    encoder = SceneEncoder(args.vlm, device) if args.token_source.startswith("vlm_") else None
+    encoder = SceneEncoder(args.vlm, device) if args.token_source.startswith("vlm_") or reads_scene(policy) else None
     entries = entries_of(args)
     args.rigid_kept = 0 if args.rigid_motions else None
     args.rigid_mirror = True if args.rigid_motions else None
@@ -836,7 +864,12 @@ def train_user(args, policy, model, device, rng):
     """User module from expert labels on the open-field task, with closed-loop recalibration data mixed in
     when `--closed-loop` names an initial module (see the module docstring)."""
     corruption, curl = corruption_spec(args.corruption)
-    data = expert_splits(args, None, policy, device, rng, corruption, curl)
+    encoder = SceneEncoder(args.vlm, device) if reads_scene(policy) else None  # the policy's scene (policy_scene)
+    try:
+        data = expert_splits(args, None, policy, device, rng, corruption, curl, encoder=encoder)
+    finally:
+        if encoder is not None:
+            encoder.close()
     closed = closed_loop_splits(args, policy, model, device, np.random.default_rng(args.seed + 1)) if args.closed_loop else None
     user = LearnedUserModule(policy.horizon, n_dims=2, step_rank=args.step_rank, cross_step_rank=args.cross_step_rank,
                              cross_step_dims=args.cross_step_dims).to(device)
@@ -986,6 +1019,9 @@ def parse_args(argv=None):
                    "fits it uncentred (the tokens' constant part kept: a zero mean, the second moment's top directions)")
     p.add_argument("--scene-store", help="task, vlm_image / vlm_prefix: a folder (created if missing) whose disk token store "
                    "holds the scenes' tokens, gathered per batch, instead of the device (default: the device)")
+    p.add_argument("--policy-scene-store", help="a --model that reads the scene (a fine-tune on a task module's view): a "
+                   "folder whose disk token store keeps its layouts' full-width tokens, so a later run on the same layouts "
+                   "reads them instead of encoding them (default: encoded for this run only)")
     p.add_argument("--view-affine", type=float, default=0.0, help="task, vlm_views: the probability a stored training "
                    "picture is moved (a small rotation and shift, frozen in the frame table)")
     p.add_argument("--token-drop", type=float, default=0.0, help="task, an image source: the share of scene tokens hidden "

@@ -190,7 +190,8 @@ def fig_paths(trials, arms, participant, out):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--results", default=str(RESULTS))
-    p.add_argument("--study", help="the study (study; study_short for the earlier T1 sessions), whose participants under --results/cursor_<study>/ are read")
+    p.add_argument("--study", help="the study (study), whose participants under --results/cursor_<study>/ are read; "
+                   "the earlier T1 sessions are in it too, their protocols study_short_U<k> (pick them with --protocol)")
     p.add_argument("--participants", nargs="+", help="p1 p2 ... sim (default: all)")
     p.add_argument("--protocol", help="only runs of this protocol name")
     p.add_argument("--out", help="folder name under results/analysis/ (default: the study, or all)")

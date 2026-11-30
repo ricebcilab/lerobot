@@ -13,7 +13,7 @@
 # define them, each with its one knob tuned (flow control over tau at lambda 1, its gain the command in action units;
 # FRS over the pinned prefix at the full reversal); MARS, with the user's module (the grid's own, trained at noise 1.0),
 # tunes the reversal depth x the pinned prefix. cells.settings are the values the expert's tuning picked (2026-11-25, the
-# same cell under the multi-task protocol study_long_U3.yaml, since removed: results/cursor_sim/sweeps/study_long_U3/).
+# same cell under the multi-task protocol study_long_U3.yaml, since removed with its results).
 # Every arm sees the same 40 layouts, in a different order per block; the block order is a balanced Latin square row
 # by participant number, visit and task. The condition is hidden, and the window shows the cursor, the targets
 # and nothing of the command or the plan (display.cues: false). The records go to

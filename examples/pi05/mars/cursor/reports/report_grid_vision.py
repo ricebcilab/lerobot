@@ -7,7 +7,7 @@ trained-on obstacle cells with the obstacle placed about a non-goal target, ever
 writes ``report.md`` and ``report.json`` to ``--out``. Metrics are the sweeps' fractions (``success``, ``collision``,
 ``wrong``), shown in %; a cell's value is the mean over the seeds; a task's the mean over its users.
 
-    python reports/report_grid_vision.py --results ../results --out ../results/sim/reports/grid_vision
+    python reports/report_grid_vision.py --results ../results --out ../results/cursor_sim/reports/grid_vision
 """
 
 import argparse

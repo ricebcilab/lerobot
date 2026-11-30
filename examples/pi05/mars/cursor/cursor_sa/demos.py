@@ -255,12 +255,13 @@ class DemoSampler:
     With `store` = (SceneDataset, rows [B], source) the scene tokens stay on disk: every batch gathers its demos' rows
     (`SceneDataset.gather`) into a host buffer and puts them in obs["scene"][source], the same values the layouts'
     `scene` would give; `layouts.scene` is not read. With `reduction` = (mean, basis) the gathered batch is reduced on
-    the device (`LearnedTaskModule.reduce`). A frame table held in RAM while `device` is CUDA is gathered the same way.
+    the device (`LearnedTaskModule.reduce`). A frame table held in RAM while `device` is CUDA is gathered the same way,
+    and so are the layouts' scene arrays with `scene_device` "cpu" (float16 tokens too large for the device).
     On CUDA the host buffer is pinned (one per source, allocated for the largest batch seen) and copied to the device
     without blocking (`_staged`)."""
 
     def __init__(self, layouts, actions, lengths, horizon, hist, device, frames=None, jitter=0.0, jitter_steps=4,
-                 store=None, reduction=None):
+                 store=None, reduction=None, scene_device=None):
         if jitter < 0 or jitter_steps < 1:
             raise ValueError(f"need jitter >= 0 and jitter_steps >= 1, got {jitter} and {jitter_steps}")
         if reduction is not None and store is None:
@@ -286,7 +287,7 @@ class DemoSampler:
         self.reduction = None if reduction is None else tuple(torch.as_tensor(t, device=device) for t in reduction)
         self._staging = {}   # per source: the pinned gather buffer and the event of its last copy to the device
         self.scene = (None if layouts.scene is None or store is not None
-                      else {k: torch.as_tensor(v, device=device) for k, v in layouts.scene.items()})
+                      else {k: torch.as_tensor(v, device=scene_device or device) for k, v in layouts.scene.items()})
         if frames and len({stride for _, _, stride in frames.values()}) > 1:
             raise ValueError(f"frame sources need one stride, got {({n: f[2] for n, f in frames.items()})}")
         self.stride = next(iter(frames.values()))[2] if frames else None
@@ -309,7 +310,9 @@ class DemoSampler:
         obs = dict(pos=self.pos[i, k], hist=seq[:, :self.hist], targets=self.targets[i],
                    mask=self.mask[i], goal=goal, obstacles=self.obstacles[i], obstacle_mask=self.obstacle_mask[i])
         if self.scene is not None:
-            obs["scene"] = {name: v[i] for name, v in self.scene.items()}
+            obs["scene"] = {name: self._staged(name, n, v.shape[1:], lambda out, v=v: torch.index_select(v, 0, i.cpu(), out=out))
+                            if v.device.type == "cpu" and self.device.type == "cuda" else v[i].to(i.device)
+                            for name, v in self.scene.items()}
         if self.store is not None:
             obs.setdefault("scene", {})[self.store[2]] = self._gathered(i)
         for name, (tokens, start) in self.frames.items():

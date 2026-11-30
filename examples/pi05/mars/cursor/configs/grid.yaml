@@ -1,18 +1,28 @@
-# Figure 3d: users {U1 ... U4} x tasks {T1 ... T5} at noise 1.0 (2026-11-25, grid_vision.yaml and grid_ft.yaml in one;
-# its runs are results/cursor_sim/sweeps/grid_s<k>, merged from theirs). The arms, on the same trials per cell:
+# Figure 2b: users {U1 ... U4} x tasks {T1 ... T5} at noise 1.0 (2026-11-25, grid_vision.yaml and grid_ft.yaml in one;
+# its runs are results/cursor_sim/sweeps/grid_s<k>, merged from theirs; the fine-tuned arms rerun on 2026-11-26 and
+# again on 2026-11-28 on the policies below, the other arms kept: run_sweep.py --rerun-from). The arms, on the same
+# trials per cell:
 #   teleop                   the expert alone through the user's readout
 #   ft_flow_control, ft_frs  flow control and FRS on each obstacle task's fine-tuned policy (T1 the frozen policy), each
-#                            tuned on its paper's one knob (tau at lambda 1; the pinned prefix at the full reversal)
+#                            tuned on its paper's one knob (tau at lambda 1; the pinned prefix at the full reversal).
+#                            The fine-tune (train_policy.py --token_source vlm_image --scene_from <the task's module>
+#                            --bf16 --scene_geometry relative, 40000 steps, the best goal-given step kept) sees the scene
+#                            as the task module does: pi0.5's vision tokens of a picture through the module's own
+#                            rank-256 reduction, each patch placed by its offset from the cursor in the module's units,
+#                            in place of the obstacle geometry, and trains on the module's 300 demonstrations and its 32
+#                            rigid copies of each (the targets' tokens kept)
 #   mars_task, mars          the vision task module (vlm_image tokens, relative geometry, 32 rigid copies per
 #                            demonstration, rank 256; cursor_sim/task_<task>_n300_s0_with_<user>_vlm_image_rel_rigid_r256),
 #                            trained with the grid's user in the loop (T2 with U1, T3 with U2, T4 with U3, T5 with U4);
 #                            mars adds the user module. On T1 there is no task module: mars_task is FRS, mars is MARS-U.
-#   ft_mars_user             the task's fine-tuned policy (300 demonstrations, as many as the task module's) steered
-#                            through each user's module refitted on it (cursor_sim/user_<user>_expert_n100_s0_on_<task>_ft_n300)
+#   ft_mars_user             the task's fine-tuned policy (above) steered through each user's module refitted on it
+#                            (cursor_sim/user_<user>_expert_n100_s0_on_<task>_ft_n300, the grid user module's recipe; the
+#                            policy's scene tokens attached to the refit's layouts: train_adapter.py's policy_scene)
 # Every MARS arm tuned over the reversal depth x the pinned prefix (16 = the whole chunk). Seeds: the modules' and the
 # fine-tuned policies' training seed (_s0 tuned; seeds 1-4 at seed 0's settings):
 #   python run_sweep.py --sweep grid --cells U1xT1 ... --out grid_s0_parts/<part>; --merge ... --out grid_s0
-#   python run_sweep.py --sweep grid --module-seed 1 --fixed-settings ../results/sim/sweeps/grid_s0/settings.yaml --out grid_s1
+#   python run_sweep.py --sweep grid --module-seed 1 --fixed-settings ../results/cursor_sim/sweeps/grid_s0/settings.yaml --out grid_s1
+#   python run_sweep.py --sweep grid --rerun-from grid_s0 --rerun ft_flow_control ft_frs ft_mars_user --cells U1xT2 ... --out <part>
 name: grid
 agent: expert
 arm: condition_grid.yaml

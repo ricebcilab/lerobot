@@ -93,6 +93,8 @@ def test_reversal_through_the_policy_matches_the_cursor(exact, ranks, converter)
     """MARS-U's reversal through a policy's field (the coupling acting at every step), cursor against core."""
     torch.manual_seed(0)
     policy = FlowPolicy().eval()
+    # the full forward at every flow step, as the reference's (the cache: test_cursor_flow)
+    policy.context = lambda obs: None
     old = _reference(3, scale=0.01, **ranks)  # small enough for ten Euler steps to stay finite
     new = _twin(old, converter)
     g = torch.Generator().manual_seed(4)

@@ -85,6 +85,18 @@ class Block(nn.Module):
         x = x + self.proj(att.transpose(1, 2).reshape(B, L, D))
         return x + self.ff(self.norm2(x))
 
+    def attend(self, x, before, allow):
+        """``forward`` for tokens ``x`` that read the keys and values ``before`` (a (k, v) pair of earlier tokens at
+        this block, or None) ahead of their own; also gives their own (k, v)."""
+        B, L, D = x.shape
+        q, k, v = self.qkv(self.norm1(x)).view(B, L, 3, self.heads, -1).permute(2, 0, 3, 1, 4)
+        keys, values = (
+            (k, v) if before is None else (torch.cat([before[0], k], 2), torch.cat([before[1], v], 2))
+        )
+        att = F.scaled_dot_product_attention(q, keys, values, attn_mask=allow)
+        x = x + self.proj(att.transpose(1, 2).reshape(B, L, D))
+        return x + self.ff(self.norm2(x)), (k, v)
+
 
 class FlowPolicy(nn.Module):
     """Observations are dicts of tensors:
@@ -95,7 +107,17 @@ class FlowPolicy(nn.Module):
         goal     [B, N]     True for the goal target
         obstacles      [B, K, 3]  disc centers and radii   (read only with obstacle_tokens)
         obstacle_mask  [B, K]     True for real discs
+        scene          {scene_source: [B, scene_tokens, scene_dim or scene_rank]}  a picture's tokens (read only with
+                       a scene_source: the task module's vision tokens, see below)
     Action chunks are [B, horizon, 2] per-step displacements in screen units.
+
+    With ``scene_source`` (e.g. ``"vlm_image"``) the policy reads the scene as the steering task module does
+    (``LearnedTaskModule``): one token per image patch, its features reduced to ``scene_rank`` by a fixed linear map
+    (``set_reduction``; full-width tokens are reduced here, reduced ones taken as they are) and placed at its patch's
+    centre on the screen, given as the obstacle tokens' geometry (centre, offset from the cursor, half width).
+    ``scene_geometry="relative"`` gives each patch the task module's relative token geometry instead
+    (``LearnedTaskModule``, ``token_geometry="relative"``): its centre's offset from the cursor, its half width and the
+    offset's length, in units of ``scene_scale`` screen units (the module's ``scale``), and no absolute centre.
     """
 
     def __init__(
@@ -109,15 +131,40 @@ class FlowPolicy(nn.Module):
         mode="flow",
         action_scale=0.01,
         obstacle_tokens=False,
+        scene_source=None,
+        scene_dim=2048,
+        scene_rank=None,
+        scene_tokens=256,
+        image_size=224,
+        scene_geometry=None,
+        scene_scale=0.2,
     ):
         super().__init__()
         assert mode in ("flow", "regress")
+        if scene_geometry not in (None, "relative"):
+            raise ValueError(f"scene_geometry must be None or 'relative', got {scene_geometry!r}")
         self.config = dict(
             horizon=horizon, hist=hist, d_model=d_model, layers=layers, heads=heads, d_ff=d_ff, mode=mode
         )
         if obstacle_tokens:  # only then, so a policy without them saves the config it always did
             self.config["obstacle_tokens"] = True
+        if scene_source is not None:  # likewise
+            grid = round(scene_tokens**0.5)
+            if grid * grid != scene_tokens:
+                raise ValueError(f"scene tokens are placed on a square patch grid, got {scene_tokens} tokens")
+            self.config |= dict(
+                scene_source=scene_source,
+                scene_dim=scene_dim,
+                scene_rank=scene_rank,
+                scene_tokens=scene_tokens,
+                image_size=image_size,
+            )
+            if scene_geometry is not None:  # only then, so a policy without it saves the config it always did
+                self.config |= dict(scene_geometry=scene_geometry, scene_scale=scene_scale)
         self.horizon, self.hist, self.mode, self.obstacle_tokens = horizon, hist, mode, obstacle_tokens
+        self.scene_source, self.scene_dim, self.scene_rank = scene_source, scene_dim, scene_rank
+        self.scene_tokens, self.image_size = scene_tokens, image_size
+        self.scene_geometry, self.scene_scale = scene_geometry, scene_scale
         self.register_buffer("action_scale", torch.tensor(float(action_scale)))
         d = d_model
         self.cursor_in = mlp(2 + 2 * hist, d)
@@ -132,17 +179,64 @@ class FlowPolicy(nn.Module):
         if obstacle_tokens:  # their own input layer and type embedding: type_emb keeps its 3 rows
             self.obstacle_in = mlp(5, d)
             self.obstacle_emb = nn.Parameter(0.02 * torch.randn(d))
+        # likewise, after everything above, so the other weights do not depend on it
+        if scene_source is not None:
+            self.scene_in = nn.Linear(scene_rank or scene_dim, d)
+            self.scene_geom_in = mlp(4 if scene_geometry == "relative" else 5, d)
+            self.scene_emb = nn.Parameter(0.02 * torch.randn(d))
+            # patch k = (row, col) = divmod(k, grid): x to the right (col), y down (row), as the task module's
+            rows, cols = torch.meshgrid(torch.arange(grid), torch.arange(grid), indexing="ij")
+            centres = torch.stack([(cols.flatten() + 0.5) / grid, (rows.flatten() + 0.5) / grid], -1)
+            self.register_buffer("scene_centres", centres, persistent=False)
+            self.scene_half = 0.5 / grid
+            if scene_rank is not None:  # zeros until set_reduction; persistent, so a checkpoint carries them
+                self.register_buffer("scene_mean", torch.zeros(scene_dim))
+                self.register_buffer("scene_basis", torch.zeros(scene_dim, scene_rank))
 
-    def forward(self, obs, x=None, t=None):
-        """Flow mode: velocity v_theta(x_t, t | obs) for a normalized chunk x at
-        flow time t [B]. Regress mode: the normalized chunk (x and t unused)."""
+    def set_reduction(self, mean, basis):
+        """Set the fixed linear token reduction, ``mean`` (scene_dim,) and ``basis`` (scene_dim, scene_rank): the task
+        module's (``LearnedTaskModule.set_reduction``), so both read the same features."""
+        if self.scene_rank is None:
+            raise ValueError("set_reduction needs a policy built with scene_rank")
+        with torch.no_grad():
+            self.scene_mean.copy_(torch.as_tensor(mean).reshape(self.scene_mean.shape))
+            self.scene_basis.copy_(torch.as_tensor(basis).reshape(self.scene_basis.shape))
+
+    def scene_context(self, obs, pos):
+        """The scene tokens [B, scene_tokens, d] (``pos`` the cursor in the policy's [-1, 1] units)."""
+        x = (obs.get("scene") or {}).get(self.scene_source)
+        if x is None:
+            raise ValueError(
+                f"a policy with scene_source {self.scene_source!r} needs obs['scene'][{self.scene_source!r}]"
+            )
+        if self.scene_rank is not None and x.shape[-1] == self.scene_dim:
+            # LearnedTaskModule.reduce
+            x = ((x.float() - self.scene_mean) @ self.scene_basis).to(torch.float16)
+        elif x.shape[-1] != (self.scene_rank or self.scene_dim):
+            raise ValueError(
+                f"scene tokens of width {self.scene_dim} or {self.scene_rank} expected, got {x.shape[-1]}"
+            )
+        # LearnedTaskModule.tokens, relative geometry, in screen units / scale
+        if self.scene_geometry == "relative":
+            rel = (self.scene_centres[None] - (pos[:, None] + 1) / 2) / self.scene_scale
+            half = torch.full_like(rel[..., :1], self.scene_half / self.scene_scale)
+            geom = self.scene_geom_in(torch.cat([rel, half, rel.norm(dim=-1, keepdim=True)], -1))
+            return self.scene_in(x.float()) + geom + self.scene_emb
+        c = (2 * self.scene_centres - 1)[None].expand(len(pos), -1, -1)
+        half = torch.full_like(c[..., :1], 2 * self.scene_half)
+        geom = self.scene_geom_in(torch.cat([c, c - pos[:, None], half], -1))
+        return self.scene_in(x.float()) + geom + self.scene_emb
+
+    def context_tokens(self, obs):
+        """(the cursor in [-1, 1] units [B, 2], the context tokens [B, n, d], their key mask [B, n]): the cursor, the
+        targets, then the obstacles or the scene."""
         pos = 2 * obs["pos"] - 1
         cursor = self.cursor_in(torch.cat([pos, (obs["hist"] / self.action_scale).flatten(1)], -1))
         tgt = 2 * obs["targets"] - 1
         feats = torch.cat([tgt, tgt - pos[:, None], obs["goal"][..., None].float()], -1)
         targets = self.target_in(feats)
 
-        B, H = len(pos), self.horizon
+        B = len(pos)
         ones = torch.ones(B, 1, dtype=torch.bool, device=pos.device)
         context, keys = [cursor[:, None] + self.type_emb[0], targets + self.type_emb[1]], [ones, obs["mask"]]
         obstacles = obs.get("obstacles") if self.obstacle_tokens else None
@@ -153,21 +247,61 @@ class FlowPolicy(nn.Module):
                 + self.obstacle_emb
             )
             keys.append(obs["obstacle_mask"])
+        if self.scene_source is not None:
+            scene = self.scene_context(obs, pos)
+            context.append(scene)
+            keys.append(torch.ones(B, scene.shape[1], dtype=torch.bool, device=pos.device))
+        return pos, torch.cat(context, 1), torch.cat(keys, 1)
+
+    def action_tokens(self, x, t, batch, device):
+        """The action tokens [batch, horizon, d]: the chunk x_t at flow time t (flow mode), or empty slots (regress)."""
         if self.mode == "flow":
             temb = self.time_in(time_embedding(t, self.step_emb.shape[1]))
-            act = self.action_time(torch.cat([self.action_in(x), temb[:, None].expand(B, H, -1)], -1))
+            act = self.action_time(
+                torch.cat([self.action_in(x), temb[:, None].expand(batch, self.horizon, -1)], -1)
+            )
         else:
-            act = torch.zeros(B, H, self.step_emb.shape[1], device=pos.device)
-        tokens = torch.cat(context + [act + self.step_emb + self.type_emb[2]], 1)
+            act = torch.zeros(batch, self.horizon, self.step_emb.shape[1], device=device)
+        return act + self.step_emb + self.type_emb[2]
+
+    def forward(self, obs, x=None, t=None, context=None):
+        """Flow mode: velocity v_theta(x_t, t | obs) for a normalized chunk x at
+        flow time t [B]. Regress mode: the normalized chunk (x and t unused). ``context`` (``self.context(obs)``) runs
+        only the action tokens against the context's keys and values: the same velocity."""
+        if context is not None:
+            B, H = len(x), self.horizon
+            keys = torch.cat([context["keys"], torch.ones(B, H, dtype=torch.bool, device=x.device)], 1)
+            allow = keys[:, None, None, :].expand(B, 1, H, keys.shape[1])
+            tokens = self.action_tokens(x, t, B, x.device)
+            for block, before in zip(self.blocks, context["kv"], strict=True):
+                tokens, _ = block.attend(tokens, before, allow)
+            return self.out(tokens)
+        pos, context, keys = self.context_tokens(obs)
+        B, H = len(pos), self.horizon
+        tokens = torch.cat([context, self.action_tokens(x, t, B, pos.device)], 1)
 
         L = tokens.shape[1]
         n_ctx = L - H
-        keys = torch.cat(keys + [ones.expand(B, H)], 1)
+        keys = torch.cat([keys, torch.ones(B, H, dtype=torch.bool, device=pos.device)], 1)
         allow = keys[:, None, None, :].expand(B, 1, L, L).clone()
         allow[:, :, :n_ctx, n_ctx:] = False
         for block in self.blocks:
             tokens = block(tokens, allow)
         return self.out(tokens[:, n_ctx:])
+
+    @torch.no_grad()
+    def context(self, obs):
+        """The context's keys and values at every block, for ``forward(obs, x, t, context=...)``: the context tokens never
+        read the action tokens, so the flow steps of one observation (``sample_chunk``, ``CursorFlowPolicy.velocity_field``)
+        share them and run only the action tokens. Without gradient: a field's gradients reach x and t, not the weights."""
+        pos, tokens, keys = self.context_tokens(obs)
+        n = tokens.shape[1]
+        allow = keys[:, None, None, :].expand(len(pos), 1, n, n)
+        kv = []
+        for block in self.blocks:
+            tokens, pair = block.attend(tokens, None, allow)
+            kv.append(pair)
+        return dict(keys=keys, kv=kv)
 
     def loss(self, obs, chunk):
         a = chunk / self.action_scale
@@ -214,11 +348,12 @@ class FlowPolicy(nn.Module):
         on its velocity. ``velocity(x, t)`` takes a float or a (B,) time."""
         if noise is None:
             noise = torch.randn(len(obs["pos"]), self.horizon, 2, device=obs["pos"].device)
+        context = self.context(obs)  # once for every step of the chunk
 
         def velocity(x, t):
             if not torch.is_tensor(t):
                 t = torch.full((len(x),), float(t), device=x.device)
-            return self(obs, x, t)
+            return self(obs, x, t, context=context)
 
         if noise_fn is not None:
             noise = noise_fn(velocity, noise)
@@ -267,6 +402,13 @@ class CursorFlowPolicy(PreTrainedPolicy):
                 mode=config.mode,
                 action_scale=config.action_scale,
                 obstacle_tokens=config.obstacle_tokens,
+                scene_source=config.scene_source,
+                scene_dim=config.scene_dim,
+                scene_rank=config.scene_rank,
+                scene_tokens=config.scene_tokens,
+                image_size=config.image_size,
+                scene_geometry=config.scene_geometry,
+                scene_scale=config.scene_scale,
             )
         self.model = model
         self._action_queue: deque = deque()
@@ -286,6 +428,13 @@ class CursorFlowPolicy(PreTrainedPolicy):
             mode=model.mode,
             action_scale=float(model.action_scale),
             obstacle_tokens=model.obstacle_tokens,
+            scene_source=model.scene_source,
+            scene_dim=model.scene_dim,
+            scene_rank=model.scene_rank,
+            scene_tokens=model.scene_tokens,
+            image_size=model.image_size,
+            scene_geometry=model.scene_geometry,
+            scene_scale=model.scene_scale,
             device=str(model.action_scale.device),
         )
         return cls(config, model=model)
@@ -315,7 +464,7 @@ class CursorFlowPolicy(PreTrainedPolicy):
 
     def observation(self, batch: dict) -> dict:
         """`FlowPolicy`'s observation in ``batch``: every key with its ``observation.`` prefix stripped (an
-        ``observation.scene_tokens`` is the caller's to place: the model reads no scene), and a single unbatched
+        ``observation.scene`` is read by a policy built with a scene_source), and a single unbatched
         trial (``pos`` of shape (2,)) given a batch of one, every tensor unsqueezed."""
         return batched_trial({k.removeprefix(OBS_PREFIX): v for k, v in batch.items()})
 
@@ -343,12 +492,15 @@ class CursorFlowPolicy(PreTrainedPolicy):
 
     def velocity_field(self, batch: dict[str, Tensor]) -> Callable[[Tensor, Tensor | float], Tensor]:
         """The flow field for the batch's observation, ``velocity(x_t, t)`` on normalized chunks (B, H, 2) at a
-        (B,) time or a float one (inversion and the adapter trainers'), in the caller's grad mode."""
-        obs = self.observation(batch)
+        (B,) time or a float one (inversion and the adapter trainers'), in the caller's grad mode for x and t (the
+        observation's context is computed once, at the first call, without gradient: ``FlowPolicy.context``)."""
+        obs, made = self.observation(batch), {}
 
         def velocity(x: Tensor, t: Tensor | float) -> Tensor:
             if not torch.is_tensor(t):
                 t = torch.full((len(x),), float(t), device=x.device)
-            return self.model(obs, x, t)
+            if "context" not in made:
+                made["context"] = self.model.context(obs)
+            return self.model(obs, x, t, context=made["context"])
 
         return velocity

@@ -8,32 +8,34 @@ cursor grid with success against the time spent demonstrating a task, the LIBERO
 Writes figures/fig1_method, fig2_sim, fig3_libero, fig4_study (.pdf and .png; 7.0 in wide, 300 dpi, Type 42 fonts) and
 figures/stats.json, the numbers the captions quote (one entry per figure, so --only keeps the rest).
 
-Names: MARS is MARS with both modules (user and task; MARS-UT in Figure 2, beside its ablations), MARS-U the user
-module alone, MARS-T the task module alone. The notation is the Method's: the command x_1 = f(a_1), the noise a_0, the
-policy's field v_theta, the user module M_U, the task module M_T, b_T.
+Names: MARS is MARS with both modules (user and task), MARS-U the user module alone, MARS-T the task module alone
+(Figure 2's legend names the method only; which policy it steers is the caption's). The notation is the Method's: the command x_1 = f(a_1), the noise a_0, the
+policy's field v_theta, the user module U_phi, the task module T_psi, b_psi (a subscript names a network's parameters).
 
 Reads (results/ is git-ignored, so these are local):
-    fig1  nothing (panel a's reaches come from the readout's rule; panel b's flows are exact flow-matching fields of
-          made-up 1-D mixtures; panel c's densities are made up)
+    fig1  its pictograms and panel b's drawing, figures/assets/ (panel a's reaches come from the readout's rule; panel b is
+          the SVG fig1b_architecture.svg, drawn shape by shape; panel c's densities are made up)
     fig2  the grid's five training seeds: results/cursor_sim/sweeps/grid_s<k>/test.json (configs/grid.yaml; seed 0 tuned, seeds
           1-4 tested at seed 0's settings: teleop, flow control and FRS on each task's fine-tuned policy, the vision task
           module alone and with the user module, and the fine-tuned policy with the user module refitted on it), and seed
           0's checkpoints for one cell's rollouts (the vision module's scene tokens through checkpoints/scene/fig3); for
           panel c's curve the demonstration-time runs, results/cursor_sim/sweeps/demo_time_s<k>/test.json (configs/grid_demo_time.yaml:
-          the vision module, Fine-tuned + MARS-U, flow control and FRS on the fine-tuned policies, each per budget; on the
+          the vision module, and MARS-U, flow control and FRS on the fine-tuned policies, each per budget; on the
           grid's trials), and the fine-tuned policies' training logs (checkpoints/policies/demo_time/: each budget's
           demonstration count and training length)
     fig3  the LIBERO study's users: results/libero_sim/replication/users/<user>/test/<arm>/<run>/trial_*.npz and the trial
           videos beside them (users.sh: MARS, FRS at MARS's setting without the module, flow control, FRS; ffmpeg reads one frame)
-    fig4  the cursor user study's sessions: results/cursor_study/p<k>/study_T<t>_U<k>_s<visit>/ and the T1 sessions recorded
-          with the earlier short protocols, results/cursor_study_short/p<k>/study_short_U<k>_s<visit>_T1/
+    fig4  the cursor user study's sessions: results/cursor_study/p<k>/study_T<t>_U<k>_s<visit>/ and, beside them, the T1
+          sessions recorded with the earlier short protocols, results/cursor_study/p<k>/study_short_U<k>_s<visit>_T1/
 """
 
 import argparse
 import json
+import re
 import shutil
 import subprocess  # nosec B404
 import sys
+import xml.etree.ElementTree as ET  # nosec B405: reads the figure's own SVG
 import zlib
 from pathlib import Path
 
@@ -48,7 +50,8 @@ import torch
 import yaml
 from matplotlib.colors import to_rgb
 from matplotlib.legend_handler import HandlerTuple
-from matplotlib.patches import Circle, Ellipse, FancyArrowPatch, Polygon, Rectangle
+from matplotlib.patches import Circle, Ellipse, FancyArrowPatch, FancyBboxPatch, PathPatch, Polygon, Rectangle
+from matplotlib.path import Path as MPath
 from scipy import stats as sps
 
 from analyze_results import find_runs, load_trials
@@ -72,10 +75,11 @@ OUTCOMES = ("hit", "wrong_target", "timeout")
 OUTCOME_LABEL = {"hit": "Success", "wrong_target": "Wrong target", "collision": "Collision", "timeout": "Timeout"}
 OUTCOME_GRAY = {"hit": "#1f1f1e", "collision": "#1f1f1e", "wrong_target": "#767571", "timeout": "#aeaca4"}  # ordinal ramp
 GRID_METHODS = ["teleop", "ft_flow_control", "ft_frs", "mars_task", "ft_mars_user", "mars"]
-GRID_LABEL = {"teleop": "Teleop", "ft_flow_control": "Fine-tuned + flow control", "ft_frs": "Fine-tuned + FRS",
-              "mars_user": f"{MARS}-U", "mars_task": f"{MARS}-T", "mars": f"{MARS}-UT",
-              "ft_mars_user": f"Fine-tuned + {MARS}-U"}  # MARS-UT: both modules; the fine-tuned arms play each paper's
-# baseline on the policy fine-tuned on the task's demonstrations (on T1, with nothing to fine-tune on, the frozen policy)
+GRID_LABEL = {"teleop": "Teleop", "ft_flow_control": ARM_LABEL["flow_control"], "ft_frs": ARM_LABEL["frs"],
+              "mars_user": f"{MARS}-U", "mars_task": f"{MARS}-T", "mars": MARS,
+              "ft_mars_user": f"{MARS}-U"}  # the legend names the method only. MARS: both modules. The ft_ arms (flow
+# control, FRS and MARS-U, none with a task module) play on the policy fine-tuned on the task's demonstrations (on T1,
+# with nothing to fine-tune on, the frozen policy), which the caption says, not the legend
 GRID_COLOR = {"teleop": "#008300", "ft_flow_control": "#e87ba4", "ft_frs": "#e69f00", "mars_task": "#8a63d2", "mars_user": "#6da7ec",
               "ft_mars_user": "#2e7da0", "mars": ARM_COLOR[MARS_KEY]}  # one palette with Figures 1 and 2: MARS a
 # royal blue, MARS-U a sky blue, the fine-tuned arm a cerulean, MARS-T a lighter purple; every pair of the family is 15 or more
@@ -187,12 +191,12 @@ def arrow(ax, pos, cmd, color, ls="-", scale=0.14):
 SCHEMATIC_X = np.linspace(-3.2, 3.2, 800)  # the schematic's axis: actions, or noise, in made-up units
 PANEL_EDGE, CALLOUT_EDGE, CALLOUT_FILL = "#b9b7af", "#cfcdc5", "#f6f5f1"
 DENSITY_FILL, READOUT_FILL = "#dedcd5", "#efdde5"  # the policy's density; the user readout's commands (a tint of SERVED)
-BAND_HATCH, BAND_FILL = "#a5a49e", "#efeee9"  # the actions that hit the obstacle
 OBSTACLE_STYLE = dict(facecolor="#8f8d86", edgecolor="#5f5e5a", lw=0.6)  # the scenes' obstacles: darker than the other targets
 SCHEMATIC_TITLES = {"readout": "user commands  $x$", "noise": "noise  $a_0 \\sim \\mathcal{N}(0, I)$",
                     "policy": "robot actions  $a$"}
-SCHEMATIC_VARS = {"readout": "x", "noise": "a_0", "policy": "a"}  # each panel's variable, at its baseline's right end
-TASK_COLOR = GRID_COLOR["mars_task"]  # the task flow (Figure 1b's lines, 1c's density); the user flow is the served colour
+SCHEMATIC_VARS = {"readout": "x", "noise": None, "policy": "a"}  # each panel's variable, at its baseline's right end (none
+# on the noise panel, whose title names it: beside FRS's marker it read as that marker's label)
+TASK_COLOR = GRID_COLOR["mars_task"]  # the task module (Figure 1b's block, 1c's density); the user module is the served colour
 TASK_FILL = "#e7e0f6"  # a tint of TASK_COLOR
 INTENT_DASH = (0, (2.5, 1.5))  # the user's intent density
 EMPHASIS = dict(color=ARM_COLOR[MARS_KEY], fontweight="bold")
@@ -231,12 +235,13 @@ def callout(fig, x, y, lines, size=None, pad=0.045):
 
 
 def density_axes(fig, x, y, w, h, top, var):
-    """A density plot at (x, y, w, h) inches: a baseline, no ticks, the variable at the baseline's right end."""
+    """A density plot at (x, y, w, h) inches: a baseline, no ticks, the variable (if any) at the baseline's right end."""
     ax = fig.add_axes([*inches(fig, x, y), *inches(fig, w, h)])
     ax.set_axis_off()
     ax.set(xlim=(SCHEMATIC_X[0], SCHEMATIC_X[-1]), ylim=(-0.04 * top, top))
     ax.axhline(0, color=INK_2, lw=0.6, zorder=1)
-    ax.text(SCHEMATIC_X[-1], -0.02 * top, f"${var}$", fontsize=FS_TICK, color=INK_2, ha="right", va="top")
+    if var:
+        ax.text(SCHEMATIC_X[-1], -0.02 * top, f"${var}$", fontsize=FS_TICK, color=INK_2, ha="right", va="top")
     return ax
 
 
@@ -252,13 +257,6 @@ def on_density(ax, x, y, marker, color, hollow=False):
     h = float(np.interp(x, SCHEMATIC_X, y))
     ax.plot(x, h, marker, color=color, mfc="white" if hollow else color, mew=1.0, ms=4.6, zorder=6, clip_on=False)
     return h
-
-
-def obstacle_band(ax, lo, hi, above=False):
-    """The actions that hit the obstacle: a hatched band, drawn over the densities with `above`."""
-    top = 0.97 * ax.get_ylim()[1]
-    ax.axvspan(lo, hi, ymax=0.97, color=BAND_FILL, lw=0, zorder=0)
-    ax.add_patch(Rectangle((lo, 0), hi - lo, top, facecolor="none", edgecolor=BAND_HATCH, lw=0, hatch="//////", zorder=4 if above else 1))
 
 
 def intent_and_command(ax, pol, readout, u, uh, intent=None):
@@ -294,8 +292,9 @@ def schematic(fig, x0, y0, spec):
     """The method as FRS's Figure 1 draws it, with made-up 1-D densities, (x0, y0) inches the bottom left of the block's
     lower panel: the user readout (top left) -> flow reversal -> noise (right) -> flow matching -> policy actions (bottom left),
     each flow a straight arrow with its equation above and its name below, MARS's net effect a dashed bracket on the left,
-    one callout per panel. spec: draw and callouts per panel, top (each density plot's height in density units), eq and
-    notes per flow, and optionally gap (between the panels, wide enough for the equations) and noise_w."""
+    one callout per panel. spec: draw and callouts per panel, top (each density plot's height in density units), eq (a
+    line of styled pieces) and notes per flow, and optionally gap (between the panels, wide enough for the equations) and
+    noise_w. Returns the block's right edge and the height of its centre line, in inches."""
     pw, ph, rows_gap, band = 1.72, 0.95, 0.12, 0.34  # an action panel; between the rows; the callout band at a panel's top
     gap, nw = spec.get("gap", 1.17), spec.get("noise_w", 1.3)
     ax0 = x0 + 0.33                                  # room on the left for the bracket
@@ -315,7 +314,7 @@ def schematic(fig, x0, y0, spec):
     for (p0, p1), eq, notes in ((((xa, ry), (xb, ry)), *spec["flows"][0]), (((xb, by), (xa, by)), *spec["flows"][1])):
         fig.patches.append(FancyArrowPatch(inches(fig, *p0), inches(fig, *p1), transform=fig.transFigure, arrowstyle="-|>",
                                            mutation_scale=7, color=INK_2, lw=0.9, shrinkA=0, shrinkB=0))
-        rich_text(fig, (xa + xb) / 2, p0[1] + 0.055, [(eq, {})], FS_TEXT, va="bottom")
+        rich_text(fig, (xa + xb) / 2, p0[1] + 0.105, eq, FS_TEXT)
         for i, note in enumerate(notes):
             rich_text(fig, (xa + xb) / 2, p0[1] - 0.05 - 1.3 * FS_TEXT / 72 * i, [note], FS_TEXT, va="top")
     # the net effect: the user readout -> policy actions
@@ -325,17 +324,17 @@ def schematic(fig, x0, y0, spec):
     fig.patches.append(FancyArrowPatch(inches(fig, bx, by), inches(fig, ax0 - 0.02, by), transform=fig.transFigure, arrowstyle="-|>",
                                        mutation_scale=6, color=mars, lw=1.0, ls=dash, shrinkA=0, shrinkB=0))
     fig.text(*inches(fig, bx - 0.05, (ry + by) / 2), MARS, rotation=90, ha="right", va="center", fontsize=FS_TITLE, color=mars, fontweight="bold")
+    return nx + nw, (ry + by) / 2
 
 
 def pipeline_schematic():
-    """Figure 1c, the whole method on made-up 1-D densities: the policy's two modes, the one the user means running through
-    the task's constraint (the hatched band of actions); the user's intent a_1 clear of it, and the command x_1 = f(a_1) off
-    the policy's support. MARS reverses x_1 through M_U(M_T v + b_T) into the bulk of the noise, and the task's flow
-    M_T v + b_T, whose mode the task module moved clear of the constraint, generates the intended action there. FRS
-    (M_U = M_T = I, b_T = 0) reverses through the policy's own field into the noise's tail and comes back near the command,
-    off the policy's support."""
+    """Figure 1c, the whole method on made-up 1-D densities: the policy's two modes; the user's intent a_1 beside them, where
+    the policy has no behaviour, and the command x_1 = f(a_1) further off the policy's support. MARS reverses x_1 through
+    U_phi(T_psi v + b_psi) into the bulk of the noise, and the task's flow T_psi v + b_psi, whose right mode the task module
+    moved to where the intent lies (a skill the policy lacks), generates the intended action there. FRS
+    (U_phi = T_psi = I, b_psi = 0) reverses through the policy's own field into the noise's tail and comes back near the
+    command, off the policy's support."""
     X, mars, frs = SCHEMATIC_X, ARM_COLOR[MARS_KEY], ARM_COLOR["frs"]
-    lo, hi = -0.85, 0.05
     pol = 0.45 * sps.norm.pdf(X, -2.0, 0.36) + 0.55 * sps.norm.pdf(X, -0.4, 0.34)
     task = 0.45 * sps.norm.pdf(X, -2.0, 0.36) + 0.55 * sps.norm.pdf(X, 0.75, 0.3)
     intent = 0.36 * sps.norm.pdf(X, 0.75, 0.3)
@@ -343,34 +342,32 @@ def pipeline_schematic():
 
     def readout_panel(ax):
         intent_and_command(ax, pol, readout, 0.75, 2.4, intent)
-        obstacle_band(ax, lo, hi, above=True)
 
     def policy_panel(ax):
-        obstacle_band(ax, lo, hi)
         density(ax, pol, DENSITY_FILL)
         density(ax, task, TASK_FILL, edge=TASK_COLOR, lw=0.9)
         ax.fill_between(X, 0, np.minimum(pol, task), color=DENSITY_FILL, lw=0, zorder=2.2)   # where the two agree, the policy's
         h = on_density(ax, 0.75, task, "o", mars)
         on_density(ax, 2.4, task, "o", frs, hollow=True)
         ax.text(0.95, h, "$\\hat a_1$", fontsize=FS_TEXT, color=mars, ha="left", va="center")
-        ax.text((lo + hi) / 2, -0.028, "task constraint", fontsize=FS_TEXT, color=INK_2, ha="center", va="top")
 
+    user, task_ink = dict(color=SERVED), dict(color=TASK_COLOR)  # the modules' colours, as panel b gives them
+    task_flow = [("$T_\\psi$", task_ink), ("$\\, v_\\theta +$", {}), ("$b_\\psi$", task_ink)]
     return dict(
-        gap=1.5, noise_w=1.45,
+        gap=1.5, noise_w=1.7,
         draw={"readout": readout_panel, "noise": lambda ax: noise_panel(ax, 0.78, 2.75, frs), "policy": policy_panel},
         top={"readout": 0.84, "noise": 0.46, "policy": 0.8},
         callouts={"readout": READOUT_CALLOUT,
-                  "noise": [[("… ", {}), ("$M_U$", dict(color=SERVED)), (" and ", {}), ("$M_T, b_T$", dict(color=TASK_COLOR)), (" steer the", {})],
-                            [("reversal into ", {}), ("typical noise", EMPHASIS), (" …", {})]],
-                  "policy": [[("… which the task's flow maps to an", {})], [("action meeting the ", {}), ("task constraint", EMPHASIS), (".", {})]]},
-        flows=[("$\\hat a_0 = x_1 - \\int_0^1 M_U (M_T\\, v_\\theta + b_T)\\, dt$",
-                [("flow reversal", FLOW_NAME), ("FRS: $M_U = M_T = I,\\ b_T = 0$", dict(color=frs))]),
-               ("$\\hat a_1 = \\hat a_0 + \\int_0^1 (M_T\\, v_\\theta + b_T)\\, dt$", [("flow matching", FLOW_NAME)])])
+                  "noise": [[("… ", {}), ("$U_\\phi$", user), (" takes it back along the task's", {})],
+                            [("flow ", {}), ("$T_\\psi, b_\\psi$", task_ink), (", to ", {}), ("typical noise", EMPHASIS), (" …", {})]],
+                  "policy": [[("… which the task's flow maps to a", {})], [("new skill", EMPHASIS), (" the frozen policy lacks.", {})]]},
+        flows=[([("$\\hat a_0 = x_1 - \\int_0^1\\,$", {}), ("$U_\\phi$", user), ("$($", {}), *task_flow, ("$)\\, dt$", {})],
+                [("flow reversal", FLOW_NAME), ("FRS: $U_\\phi = T_\\psi = I,\\ b_\\psi = 0$", dict(color=frs))]),
+               ([("$\\hat a_1 = \\hat a_0 + \\int_0^1\\,($", {}), *task_flow, ("$)\\, dt$", {})], [("flow matching", FLOW_NAME)])])
 
 
 def method_legend(entries):
     """Legend handles and labels for the schematic's and the scenes' marks, by name, in the given order."""
-    hatch = Rectangle((0, 0), 1, 1, facecolor=BAND_FILL, edgecolor=BAND_HATCH, lw=0, hatch="//////")
     disc = lambda face, edge, mew=0.8: plt.Line2D([], [], ls="none", marker="o", ms=6.5, mfc=face, mec=edge, mew=mew)
     marks = {"intent": (plt.Line2D([], [], color=INK, lw=0.9), "intent $u$"),
              "command": (plt.Line2D([], [], color=SERVED, lw=0.9), "command $\\hat u$"),
@@ -383,142 +380,98 @@ def method_legend(entries):
              "start": (plt.Line2D([], [], ls="none", color=INK, marker="o", ms=4.2), "start"),
              "cursor": (plt.Line2D([], [], ls="none", color=INK, marker="o", ms=2.6), "cursor"),
              "target": (disc("#fbe3a1", INK, 1.0), "target"),
-             "other": (disc("#ecebe6", "#c9c8c1"), "other targets"),
-             "obstacle": ((hatch, disc(OBSTACLE_STYLE["facecolor"], OBSTACLE_STYLE["edgecolor"], 0.6)), "task constraint"),
-             "constraint": (hatch, "task constraint")}
+             "other": (disc("#ecebe6", "#c9c8c1"), "other targets")}
     return [marks[e][0] for e in entries], [marks[e][1] for e in entries]
 
 
-# ================================================================ Figure 1b: the main insight as flow lines
+# ================================================================ Figure 1b: the architecture, drawn from an SVG
 
 
-FLOW_T = np.linspace(0, 1, 401)  # the flow time, noise at 0 and actions at 1, as the Method writes it
-MODE_SD = 0.22
-POLICY_MODES = (-1.3, 1.3)   # the policy's two behaviours (two objects, say), in made-up action units
-TASK_MODES = (-1.3, 2.2)     # the task's demonstrations: the right behaviour moved clear of the constraint
-CONSTRAINT = (0.8, 1.8)      # the actions the task rules out (the policy's right behaviour)
-USER_F = (0.35, 2.2)         # the interface, f(a) = 0.35 a + 2.2: commands compressed and shifted above both behaviours
-FLOW_NOISES = sps.norm.ppf(np.linspace(0.04, 0.96, 12))  # the drawn lines' noises, evenly spaced in probability (none at
-# the median, whose line would balance between the two behaviours)
-MARS_NOISE = {"user": sps.norm.ppf(0.25), "task": sps.norm.ppf(0.75)}  # each panel's MARS example: the left behaviour meant
-# through the interface (left), the right one under the task's constraint (right)
-FLOW_A = (-2.35, 3.15)       # the drawn action range
+SVG_STYLE = ("fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-linecap", "stroke-linejoin", "opacity",
+             "font-size", "font-weight", "font-style", "text-anchor")  # the presentation attributes a group passes down
+SVG_NUMBER = r"-?\d*\.?\d+(?:e-?\d+)?"
 
 
-def gmm_velocity(a, t, modes, sd=MODE_SD):
-    """The flow-matching field that carries noise N(0, 1) to an equal mixture of N(m, sd^2) along the straight paths
-    a_t = t a_1 + (1 - t) a_0: E[a_1 - a_0 | a_t = a], in closed form (a Gaussian posterior per mode, weighted by the
-    mode's likelihood of a_t)."""
-    a = np.asarray(a, float)[..., None]
-    m = np.asarray(modes, float)
-    var = t ** 2 * sd ** 2 + (1 - t) ** 2
-    logw = -0.5 * (a - t * m) ** 2 / var
-    w = np.exp(logw - logw.max(-1, keepdims=True))
-    w /= w.sum(-1, keepdims=True)
-    return (w * (m + (t * sd ** 2 - (1 - t)) * (a - t * m) / var)).sum(-1)
+def svg_path(d):
+    """A matplotlib path from SVG path data with the absolute commands M, L, Q, C and Z."""
+    verts, codes = [], []
+    for cmd, args in re.findall(r"([MLQCZ])([^MLQCZ]*)", d):
+        pts = np.array(re.findall(SVG_NUMBER, args), float).reshape(-1, 2)
+        if cmd == "Z":
+            verts.append(verts[-1])
+            codes.append(MPath.CLOSEPOLY)
+            continue
+        step = {"M": 1, "L": 1, "Q": 2, "C": 3}[cmd]
+        assert len(pts) and len(pts) % step == 0, (cmd, args)
+        for i, pt in enumerate(pts):
+            verts.append(pt)
+            codes.append(MPath.MOVETO if cmd == "M" and i == 0 else {1: MPath.LINETO, 2: MPath.CURVE3, 3: MPath.CURVE4}[step])
+    return MPath(np.array(verts), codes)
 
 
-def flow_lines(a0, modes):
-    """The paths a_t of the noises a0 under gmm_velocity, [len(FLOW_T), len(a0)] (Euler on FLOW_T)."""
-    a = np.array(a0, float, ndmin=1)
-    out = [a.copy()]
-    for t0, t1 in zip(FLOW_T[:-1], FLOW_T[1:]):
-        a = a + (t1 - t0) * gmm_velocity(a, t0, modes)
-        out.append(a.copy())
-    return np.array(out)
+def draw_svg(fig, path, x0, y0):
+    """Draw a hand-authored SVG as vector shapes, (x0, y0) inches its bottom left and one SVG unit a point (1/72 in), so
+    its lettering is the figure's own. It knows what Figure 1b's file uses: g (inherited presentation attributes,
+    translate and scale), rect (with rx), circle, polygon, path, image (a file beside the SVG) and text, in document
+    order. A text or tspan carrying data-tex is typeset from that string; anything else in the file raises."""
+    root = ET.parse(path).getroot()  # nosec B314: the figure's own asset
+    w, h = (float(v) for v in root.get("viewBox").split()[2:])
+    ax = fig.add_axes([*inches(fig, x0, y0), *inches(fig, w / 72, h / 72)])
+    ax.set_axis_off()
+    order = iter(np.arange(2, 12, 0.01))
+
+    def shape(st, s):  # a patch's keywords from the SVG's presentation attributes
+        lw = float(st.get("stroke-width", 1)) * s if st.get("stroke", "none") != "none" else 0.0
+        dash = st.get("stroke-dasharray")
+        return dict(facecolor=st.get("fill", "black"), edgecolor=st.get("stroke", "none"), lw=lw, zorder=next(order),
+                    alpha=float(st["opacity"]) if "opacity" in st else None, capstyle=st.get("stroke-linecap", "butt"),
+                    joinstyle=st.get("stroke-linejoin", "miter"),  # matplotlib scales a dash pattern by the line width
+                    ls=(0, [float(v) * s / lw for v in dash.split()]) if dash and lw else "-")
+
+    def walk(el, st, s, tx, ty):
+        tag = el.tag.split("}")[-1]
+        st = {**st, **{k: v for k, v in el.attrib.items() if k in SVG_STYLE}}
+        num = lambda k, default=0.0: float(el.get(k, default))  # noqa: E731
+        px, py = (lambda x: tx + s * x), (lambda y: ty + s * y)  # noqa: E731
+        if tag in ("svg", "g"):
+            m = re.fullmatch(rf"translate\(({SVG_NUMBER})[ ,]+({SVG_NUMBER})\)(?: scale\(({SVG_NUMBER})\))?", el.get("transform", "translate(0 0)"))
+            assert m, el.get("transform")
+            k = float(m.group(3) or 1)
+            for child in el:
+                walk(child, st, s * k, tx + s * float(m.group(1)), ty + s * float(m.group(2)))
+        elif tag == "rect":
+            xy, size = (px(num("x")), py(num("y"))), (s * num("width"), s * num("height"))
+            box = dict(boxstyle=f"round,pad=0,rounding_size={s * num('rx')}") if el.get("rx") else dict(boxstyle="square,pad=0")
+            ax.add_patch(FancyBboxPatch(xy, *size, **box, **shape(st, s)))
+        elif tag == "circle":
+            ax.add_patch(Circle((px(num("cx")), py(num("cy"))), s * num("r"), **shape(st, s)))
+        elif tag in ("polygon", "path"):
+            p = svg_path(el.get("d") if tag == "path" else "M" + el.get("points") + "Z")
+            ax.add_patch(PathPatch(MPath(p.vertices * s + [tx, ty], p.codes), **shape(st, s)))
+        elif tag == "image":
+            x, y = px(num("x")), py(num("y"))
+            ax.imshow(plt.imread(Path(path).parent / el.get("href")), extent=(x, x + s * num("width"), y + s * num("height"), y),
+                      interpolation="antialiased", aspect="auto", zorder=next(order))
+        elif tag == "text":
+            def piece(e, text):  # (string, text keywords) of the text itself or one of its tspans
+                own = {**st, **{k: v for k, v in e.attrib.items() if k in SVG_STYLE}}
+                return (e.get("data-tex") or text, dict(color=own.get("fill", INK), fontweight=own.get("font-weight", "normal"),
+                                                        fontstyle="normal" if e.get("data-tex") else own.get("font-style", "normal")))
+            pieces = [piece(t, t.text) for t in el] or [piece(el, el.text)]
+            rich_text(fig, x0 + px(num("x")) / 72, y0 + (h - py(num("y"))) / 72, pieces, float(st.get("font-size", FS_TEXT)) * s,
+                      ha={"start": "left", "middle": "center", "end": "right"}[st.get("text-anchor", "start")])
+        else:
+            raise ValueError(f"{path}: draw_svg does not know <{tag}>")
+
+    walk(root, {}, 1.0, 0.0, 0.0)
+    ax.set(xlim=(0, w), ylim=(h, 0))  # SVG's y runs down
+    return ax, w / 72, h / 72
 
 
-def user_lines(a0):
-    """The user's flow as the module is trained on it: from each noise a_0 the straight path to the command its action
-    gives, x_t = (1 - t) a_0 + t f(mu_theta(a_0))."""
-    a1 = flow_lines(a0, POLICY_MODES)[-1]
-    x1 = USER_F[0] * a1 + USER_F[1]
-    return (1 - FLOW_T[:, None]) * np.array(a0, float, ndmin=1) + FLOW_T[:, None] * x1
-
-
-def edge_density(ax, centers, sd, t, side, color, fill, width=0.13):
-    """A density of actions drawn sideways at flow time t (t = 1: to the right, t = 0: to the left), its peak `width` wide."""
-    y = np.linspace(*FLOW_A, 400)
-    d = sum(sps.norm.pdf(y, c, s) for c, s in zip(centers, sd))
-    d = width * d / d.max()
-    x = t + side * d
-    ax.fill_betweenx(y, t, x, color=fill, lw=0, zorder=1, clip_on=False)
-    ax.plot(np.where(d > 2e-3 * width, x, np.nan), y, color=color, lw=0.7, zorder=1.5, clip_on=False)
-
-
-def along(ax, path, color, ls="-", lw=1.4, toward=0.5, backward=False):
-    """A highlighted path over FLOW_T with an arrowhead at flow time `toward`, pointing backward in time if asked."""
-    ax.plot(FLOW_T, path, color=color, lw=lw, ls=ls, zorder=5, solid_capstyle="round", dash_capstyle="round")
-    i = int(toward * (len(FLOW_T) - 1))
-    j = i - 8 if backward else i + 8
-    ax.annotate("", xy=(FLOW_T[j], path[j]), xytext=(FLOW_T[i], path[i]), zorder=6,
-                arrowprops=dict(arrowstyle="-|>", color=color, lw=0.8, mutation_scale=9, shrinkA=0, shrinkB=0))
-
-
-def flow_axes(fig, rect, title):
-    ax = fig.add_axes(rect)
-    ax.set(xlim=(-0.16, 1.16), ylim=FLOW_A, xticks=[0, 1], yticks=[])
-    ax.set_xticklabels(["0\nnoise", "1\naction"], fontsize=FS_TICK, linespacing=1.0)
-    ax.spines["left"].set_visible(False)
-    ax.spines["bottom"].set_bounds(0, 1)
-    ax.tick_params(axis="x", pad=1.5)
-    ax.set_xlabel("flow time  $t$", fontsize=FS_LABEL, labelpad=1)
-    rich_text(fig, (rect[0] + rect[2] / 2) * fig.get_figwidth(), (rect[1] + rect[3]) * fig.get_figheight() + 0.06, title, FS_TITLE, va="bottom")
-    return ax
-
-
-def user_flow_panel(fig, rect):
-    """Figure 1b, left: the policy's flow (grey) from the noise into its two behaviours, and the user's flow (pink), which
-    joins the same noises to the commands their actions give, the policy's velocity reshaped by M_U. MARS takes the command
-    back along the user's flow to the noise of the meant action, then forward along the policy's flow to that action."""
-    mars = ARM_COLOR[MARS_KEY]
-    ax = flow_axes(fig, rect, [("user flow  ", dict(color=SERVED, fontweight="bold")), ("$v_U = M_U\\, v_\\theta$", dict(color=SERVED))])
-    grey, pink = flow_lines(FLOW_NOISES, POLICY_MODES), user_lines(FLOW_NOISES)
-    ax.plot(FLOW_T, grey, color="#b4b2ab", lw=0.6, zorder=2)
-    ax.plot(FLOW_T, pink, color=SERVED, lw=0.6, alpha=0.55, zorder=3)
-    edge_density(ax, [0], [1], 0, -1, INK_2, DENSITY_FILL)
-    edge_density(ax, POLICY_MODES, [MODE_SD] * 2, 1, 1, INK_2, DENSITY_FILL)
-    edge_density(ax, [USER_F[0] * m + USER_F[1] for m in POLICY_MODES], [USER_F[0] * MODE_SD] * 2, 1, 1, SERVED, READOUT_FILL, width=0.1)
-    a0 = MARS_NOISE["user"]
-    back, fwd = user_lines([a0])[:, 0], flow_lines([a0], POLICY_MODES)[:, 0]
-    along(ax, back, mars, ls=(0, (2.2, 1.4)), toward=0.55, backward=True)
-    along(ax, fwd, mars, toward=0.45)
-    ax.plot(1, back[-1], "v", color=SERVED, ms=4.8, zorder=7, clip_on=False)
-    ax.plot([0, 1], [a0, fwd[-1]], "o", color=mars, ms=3.8, zorder=7, clip_on=False)
-    ax.text(0.97, back[-1] + 0.12, "$x_1$", fontsize=FS_TEXT, color=SERVED, ha="right", va="bottom")
-    ax.text(-0.03, a0 - 0.12, "$\\hat a_0$", fontsize=FS_TEXT, color=mars, ha="right", va="top")
-    ax.text(1.03, fwd[-1] - 0.12, "$\\hat a_1$", fontsize=FS_TEXT, color=mars, ha="left", va="top")
-    ax.text(0.5, -2.1, "policy flow  $v_\\theta$", fontsize=FS_TEXT, color=INK_2, ha="center", va="center")
-    return ax
-
-
-def task_flow_panel(fig, rect):
-    """Figure 1b, right: the policy's flow (grey) and the task's (purple), the policy's velocity reshaped by M_T and shifted
-    by b_T, which carries the same noises to the task's behaviours: the left one kept, the right one moved clear of the
-    actions the task rules out. MARS generates along the task's flow; the policy's own flow ends in the constraint."""
-    mars = ARM_COLOR[MARS_KEY]
-    ax = flow_axes(fig, rect, [("task flow  ", dict(color=TASK_COLOR, fontweight="bold")),
-                               ("$v_T = M_T\\, v_\\theta + b_T$", dict(color=TASK_COLOR))])
-    grey, purple = flow_lines(FLOW_NOISES, POLICY_MODES), flow_lines(FLOW_NOISES, TASK_MODES)
-    ax.plot(FLOW_T, grey, color="#b4b2ab", lw=0.6, zorder=2)
-    ax.plot(FLOW_T, purple, color=TASK_COLOR, lw=0.6, alpha=0.6, zorder=3)
-    edge_density(ax, [0], [1], 0, -1, INK_2, DENSITY_FILL)
-    edge_density(ax, POLICY_MODES, [MODE_SD] * 2, 1, 1, INK_2, DENSITY_FILL)
-    edge_density(ax, TASK_MODES[1:], [MODE_SD], 1, 1, TASK_COLOR, TASK_FILL)
-    lo, hi = CONSTRAINT
-    ax.add_patch(Rectangle((0.9, lo), 0.1, hi - lo, facecolor=BAND_FILL, edgecolor=BAND_HATCH, lw=0, hatch="//////", zorder=4))
-    ax.text(0.86, (lo + hi) / 2, "task\nconstraint", fontsize=FS_TEXT, color=INK_2, ha="right", va="center", linespacing=1.0, zorder=6,
-            bbox=dict(boxstyle="square,pad=0.08", facecolor="white", edgecolor="none", alpha=0.85))
-    a0 = MARS_NOISE["task"]
-    own, task = flow_lines([a0], POLICY_MODES)[:, 0], flow_lines([a0], TASK_MODES)[:, 0]
-    ax.plot(FLOW_T, own, color=INK_2, lw=0.9, ls=(0, (2.2, 1.4)), zorder=4.5)
-    ax.plot(1, own[-1], "x", color=INK, ms=4, mew=1.1, zorder=7, clip_on=False)
-    along(ax, task, mars, toward=0.5)
-    ax.plot([0, 1], [a0, task[-1]], "o", color=mars, ms=3.8, zorder=7, clip_on=False)
-    ax.text(-0.03, a0 + 0.12, "$\\hat a_0$", fontsize=FS_TEXT, color=mars, ha="right", va="bottom")
-    ax.text(1.03, task[-1] + 0.1, "$\\hat a_1$", fontsize=FS_TEXT, color=mars, ha="left", va="bottom")
-    ax.text(0.5, -2.1, "policy flow  $v_\\theta$", fontsize=FS_TEXT, color=INK_2, ha="center", va="center")
-    return ax
+ARCH_SVG = FIG_DIR / "assets" / "fig1b_architecture.svg"  # Figure 1b's source: the frozen flow policy as the pi0.5 paper draws
+# one (a VLM backbone and an action expert with their token rows, noise below the expert and the action above), MARS's
+# task and user module on the expert, and the two passes as lanes with a token wherever a pass runs through a block
+ARCH_W, ARCH_H = 316 / 72, 157 / 72  # in: that file's viewBox, in points
 
 
 # ================================================================ Figure 1: the method
@@ -617,34 +570,33 @@ def build_fig1(out):
     fig = plt.figure(figsize=(FULL_W, FIG1_H))
     # a: where distorted commands come from
     inputs_panel(fig, 0.1, FIG1_H - 0.5)
-    # b: the main insight, the user's and the task's flows as reshapings of the policy's
-    w, h, bottom = 1.8, 1.4, 2.98
-    user_flow_panel(fig, [*inches(fig, 2.78, bottom), *inches(fig, w, h)])
-    task_flow_panel(fig, [*inches(fig, 2.78 + w + 0.5, bottom), *inches(fig, w, h)])
+    # b: the architecture, where the two modules sit in a flow policy and what each reads
+    draw_svg(fig, ARCH_SVG, FULL_W - ARCH_W - 0.03, FIG1_H - ARCH_H - 0.1)
     # c: the method end to end, a schematic with made-up densities
-    schematic(fig, 0.05, 0.22, pipeline_schematic())
-    handles, labels = method_legend(["policy", "task", "intent_density", "readout", "constraint", "mars", "frs"])
-    fig.legend(handles, labels, loc="center left", bbox_to_anchor=inches(fig, 5.35, 1.3), ncol=1, fontsize=FS_LEGEND,
+    right, centre = schematic(fig, 0.05, 0.22, pipeline_schematic())
+    handles, labels = method_legend(["policy", "task", "intent_density", "readout", "mars", "frs"])
+    fig.legend(handles, labels, loc="center left", bbox_to_anchor=inches(fig, right + 0.2, centre), ncol=1, fontsize=FS_LEGEND,
                handlelength=1.6, handletextpad=0.5, borderaxespad=0, labelspacing=0.55,
                handler_map={tuple: HandlerTuple(ndivide=None, pad=0.4)})
     for x, y, letter in ((0.005, 0.995, "a"), (2.45 / FULL_W, 0.995, "b"), (0.005, 2.62 / FIG1_H, "c")):
         panel_label(fig, x, y, letter)
     png = save(fig, out, "fig1_method")
     write_stats(out, "fig1", dict(inputs=[label for label, _, _ in FIG1_INPUTS],
-                                  schematic="panel a's reaches are illustrations; panel b's flows are exact flow-matching fields "
-                                            "of made-up 1-D mixtures (the user's flow the straight paths the module is trained "
-                                            "on); panel c's densities are made up",
-                                  interface=f"panel b: f(a) = {USER_F[0]} a + {USER_F[1]}"))
+                                  schematic="panel a's reaches are illustrations; panel b draws the architecture from "
+                                            f"assets/{ARCH_SVG.name} (the frozen flow policy as the pi0.5 paper draws one, the two "
+                                            "modules on its action expert, the two passes through them); panel c's densities are "
+                                            "made up"))
     return png
 
 
 # ================================================================ Figure 4: the cursor user study
 
 
-STUDY_DIRS = ("cursor_study_short", "cursor_study")  # under results/: the sessions recorded with the short protocols
-# (study_short_U<k>, T1 under condition_study.yaml, 2026-11-24/25) and the study's (study_T<t>_U<k>, condition_grid.yaml)
+STUDY_DIRS = ("cursor_study",)  # under results/: the study's sessions (study_T<t>_U<k>, condition_grid.yaml) and those
+# recorded with the short protocols (study_short_U<k>, T1 under condition_study.yaml, 2026-11-24/25), told by protocol
 STUDY_GROUPS = tuple(((t,), t) for t in ("T1", "T2", "T3", "T4", "T5"))  # panel a's groups, as Figure 2b's tasks
 CURVE_GROUPS = ((("T1",), "T1", "-"), (("T2", "T3", "T4", "T5"), "T2–T5", (0, (3, 1.6))))  # panel b's
+FIG4_H = 1.95  # in: both panels 1.25 high over their tick labels and the legend (2.75 before the paper's page budget)
 
 
 def study_sessions(results):
@@ -682,10 +634,10 @@ def build_fig4(out, results):
     if not sessions:
         raise FileNotFoundError(f"no study sessions under {results}/cursor_study*")
     slots = [(tasks, label, group_rates(sessions, tasks)) for tasks, label in STUDY_GROUPS]
-    fig = plt.figure(figsize=(FULL_W, 2.75))
+    fig = plt.figure(figsize=(FULL_W, FIG4_H))
     # a: success per arm and task, as Figure 2b, the session as the unit (a dot each, joined across the arms); each task
     # keeps its slot, an empty one marked as such
-    ax = fig.add_axes([*inches(fig, 0.45, 0.72), *inches(fig, 4.2, 1.8)])
+    ax = fig.add_axes([*inches(fig, 0.45, 0.52), *inches(fig, 4.2, 1.25)])
     width = 0.85 / len(ARMS)
     stats = {}
     for i, (_, label, rates) in enumerate(slots):
@@ -715,7 +667,7 @@ def build_fig4(out, results):
     ax.tick_params(axis="x", length=0, pad=2)
     ax.set_ylabel("Success (%)", labelpad=1)
     # b: the share of trials successful by each time, the mean of the sessions' curves; T1 solid, T2-T5 dashed
-    ax = fig.add_axes([*inches(fig, 5.35, 0.72), *inches(fig, 1.6, 1.8)])
+    ax = fig.add_axes([*inches(fig, 5.35, 0.52), *inches(fig, 1.6, 1.25)])
     curves = {}
     limit = 0.0
     groups = [(tasks, label, dash, rates) for tasks, label, dash in CURVE_GROUPS if (rates := group_rates(sessions, tasks))]
@@ -732,12 +684,12 @@ def build_fig4(out, results):
             ax.step(t, c, where="post", color=ARM_COLOR[arm], lw=1.2, ls=dash, zorder=3 + (arm == MARS_KEY))
     ax.set(xlim=(0, limit), ylim=(0, 100), yticks=range(0, 101, 25))
     ax.set_xlabel("Time since trial start (s)", labelpad=1)
-    ax.set_ylabel("Trials successful by then (%)", labelpad=1)
+    ax.set_ylabel("Successful by then (%)", labelpad=1)
     if len(groups) > 1:
         styles = [plt.Line2D([], [], color=INK_2, lw=1.0, ls=dash) for _, _, dash, _ in groups]
         ax.legend(styles, [label for _, label, _, _ in groups], loc="upper left", fontsize=FS_LEGEND, handlelength=1.8, borderaxespad=0.2)
     handles = [Rectangle((0, 0), 1, 1, facecolor=ARM_COLOR[a], lw=0) for a in ARMS]
-    fig.legend(handles, [ARM_LABEL[a] for a in ARMS], loc="center", bbox_to_anchor=(0.5, 0.11 / 2.75), ncol=len(ARMS),
+    fig.legend(handles, [ARM_LABEL[a] for a in ARMS], loc="center", bbox_to_anchor=(0.5, 0.1 / FIG4_H), ncol=len(ARMS),
                fontsize=FS_LEGEND, handlelength=1.2, handleheight=0.9, columnspacing=1.6, handletextpad=0.6, borderaxespad=0)
     for x, letter in ((0.005, "a"), (4.85 / FULL_W, "b")):
         panel_label(fig, x, 0.995, letter)
@@ -748,9 +700,9 @@ def build_fig4(out, results):
                                                     for k, r in rates.items()} for _, label, rates in slots if rates},
         success_by_s=curves,
         note="the session is the unit (a participant playing several user profiles counts once per profile); the sessions "
-             "in cursor_study_short played T1 under condition_study.yaml (step gain mode, 40 ms replans), those in "
-             "cursor_study every task under condition_grid.yaml (time gain mode, 80 ms); 95% t CIs over the sessions; panel b "
-             "the mean of the sessions' cumulative success curves"))
+             "of the study_short_U<k> protocols played T1 under condition_study.yaml (step gain mode, 40 ms replans), those "
+             "of the study_T<t>_U<k> protocols every task under condition_grid.yaml (time gain mode, 80 ms); 95% t CIs over "
+             "the sessions; panel b the mean of the sessions' cumulative success curves"))
     return png
 
 
@@ -761,8 +713,9 @@ LIBERO_RUNS = Path("libero_sim") / "replication" / "users"  # under results/: <u
 LIBERO_USERS = {"rotation": "U1\nrotation 60°", "lowdof": "U2\nno vertical", "lag": "U3\nlag + turn"}  # the users, as
 # libero/configs/study_object_<user>.yaml name them: a fixed 3-D rotation of 60 degrees, the command's vertical component
 # dropped, a lag-and-turn field
-LIBERO_ARMS = ("fc", "frs", "frs_shallow", "mars")  # drawing order; the ablation, FRS at MARS's depth and prefix without the
-# module, beside MARS
+LIBERO_ARMS = ("fc", "frs", "mars")  # drawing order. The ablation "frs_shallow" (FRS at MARS's depth and prefix without the
+# module) is left out of the extended abstract's figure; put it back before "mars" to draw it beside MARS (its label and
+# colour are kept below, and fig3_libero_ablation.pdf is that figure)
 LIBERO_LABEL = {"fc": "Flow control", "frs": "FRS", "frs_shallow": f"FRS at {MARS}'s setting, no module", "mars": MARS}
 LIBERO_COLOR = {"fc": ARM_COLOR["flow_control"], "frs": ARM_COLOR["frs"], "frs_shallow": "#a39e93", "mars": ARM_COLOR[MARS_KEY]}
 LIBERO_EXAMPLES = ("3d9c5dda", "d27c18ea", "4832be44", "9eb1e0a4")  # panel c's resets (pair ids' first 8 characters), the
@@ -775,7 +728,8 @@ LIBERO_TARGETS = {8: ("akita_black_bowl_1", "plate_1"), 6: ("cream_cheese_1", "a
 LIBERO_TASK = {1: "bowl on the stove", 4: "bowl on the cabinet", 5: "plate to the stove", 6: "cheese in the bowl",
                7: "turn on the stove", 8: "bowl on the plate"}  # panel c's titles
 LIBERO_BOX = ((-0.47, 0.16), (-0.3, 0.27), (0.88, 1.2))  # panel c's extent (m): x, y, z
-FIG3_H = 3.05
+FIG3_H = 2.3  # in (3.05 before the paper's page budget): the scene 1.55 square, the bars 1.45 high, panel c's rows 0.86 apart
+LIBERO_ZOOM = 1.5  # panel c's 3-D zoom: its axes are wider than tall, and the drawing is fitted to the shorter side
 
 
 def libero_data(results):
@@ -849,8 +803,7 @@ def draw_libero_bars(ax, L):
 def draw_libero_paths(ax, L, pid, user="rotation"):
     """One shared reset in 3-D, seen as panel a's frame shows the scene (the robot at the back; that frame is mirrored
     left to right against the simulator's y, so y is drawn negated to match it): the table, the objects where they start
-    (the task's object and its destination as the scenes' target, named), and each arm's gripper path with its shadow on
-    the table, MARS on top."""
+    (the task's object and its destination as the scenes' target, named), and each arm's gripper path, MARS on top."""
     by_arm = {arm: next(t for t in L[user][arm] if t["pair_id"].startswith(pid)) for arm in LIBERO_ARMS}
     first = by_arm["mars"]
     names = [str(n) for n in first["object_names"]]
@@ -869,27 +822,33 @@ def draw_libero_paths(ax, L, pid, user="rotation"):
     for arm in LIBERO_ARMS:
         e = by_arm[arm]["eef_pos"]
         mars = arm == "mars"
-        ax.plot(e[:, 0], -e[:, 1], np.full(len(e), table), color=LIBERO_COLOR[arm], lw=0.5, alpha=0.3, zorder=1)
         ax.plot(e[:, 0], -e[:, 1], e[:, 2], color=LIBERO_COLOR[arm], lw=1.3 if mars else 0.8, alpha=1 if mars else 0.85,
                 zorder=5 if mars else 3)
     e = first["eef_pos"]
     ax.scatter([e[0, 0]], [-e[0, 1]], [e[0, 2]], s=9, c=[INK], depthshade=False, zorder=6)
     ax.set(xlim=(x0, x1), ylim=(-y1, -y0), zlim=(z0, z1))
-    ax.set_box_aspect((x1 - x0, y1 - y0, z1 - z0), zoom=1.25)
+    ax.set_box_aspect((x1 - x0, y1 - y0, z1 - z0), zoom=LIBERO_ZOOM)
     ax.view_init(elev=38, azim=0)
     ax.set_axis_off()
-    ax.text2D(0.5, 0.0, LIBERO_TASK.get(first["task_id"], first["task_description"]), transform=ax.transAxes, fontsize=FS_TICK,
-              color=INK, ha="center", va="top")   # under the table
-    paths = [np.c_[t["eef_pos"][:, 0], -t["eef_pos"][:, 1], z] for t in by_arm.values() for z in (t["eef_pos"][:, 2], np.full(len(t["eef_pos"]), table))]
-    place_labels(ax, [(np.array([pos[n][0], -pos[n][1], table]), LIBERO_OBJECTS.get(n, n)) for n in targets], np.concatenate(paths))
+    ax.apply_aspect()   # a 3-D axes is shrunk to a square when drawn: take that position now, for the title and the names
+    title = ax.text2D(0.5, -0.05, LIBERO_TASK.get(first["task_id"], first["task_description"]), transform=ax.transAxes,
+                      fontsize=FS_TICK, color=INK, ha="center", va="top")   # under the table
+    paths = [np.c_[t["eef_pos"][:, 0], -t["eef_pos"][:, 1], t["eef_pos"][:, 2]] for t in by_arm.values()]
+    on_table = lambda n: np.array([pos[n][0], -pos[n][1], table])  # noqa: E731
+    place_labels(ax, [(on_table(n), LIBERO_OBJECTS.get(n, n)) for n in targets], np.concatenate(paths),
+                 avoid=[title.get_window_extent(ax.figure.canvas.get_renderer()).extents],
+                 others=[on_table(n) for n in pos if n not in targets])
     return dict(task=first["task_id"], init_state=first["init_state_id"], success={arm: bool(t["success"]) for arm, t in by_arm.items()})
 
 
-def place_labels(ax, marks, points, gap=0.065):
+def place_labels(ax, marks, points, gap=0.065, avoid=(), others=()):
     """Name each mark ((x, y, z), text) of a 3-D axes beside it, on whichever of eight sides covers the fewest of `points`
-    ([N, 3], the drawn paths) and the other marks and names, as figure text (drawn over every panel). gap: inches."""
+    ([N, 3], the drawn paths) and the other marks and names, as figure text (drawn over every panel). gap: inches;
+    avoid: boxes (x0, y0, x1, y1) in display units that no name may cover (the panel's title); others: the places
+    (x, y, z) of marks without a name, which no name may cover either."""
     from mpl_toolkits.mplot3d import proj3d
     fig = ax.figure
+    ax.apply_aspect()   # the marks' places on the page are those of the drawn (square) axes, not of the rectangle asked for
     r = fig.canvas.get_renderer()
     proj = ax.get_proj()
     screen = lambda xyz: ax.transData.transform(np.c_[proj3d.proj_transform(*np.asarray(xyz, float).T, proj)[:2]])  # noqa: E731
@@ -898,7 +857,10 @@ def place_labels(ax, marks, points, gap=0.065):
     g = gap * fig.dpi
     sides = [((1, 0), "left", "center"), ((-1, 0), "right", "center"), ((0, 1), "center", "bottom"), ((0, -1), "center", "top"),
              ((0.8, 0.8), "left", "bottom"), ((-0.8, 0.8), "right", "bottom"), ((0.8, -0.8), "left", "top"), ((-0.8, -0.8), "right", "top")]
-    taken = [(a[0] - g, a[1] - g, a[0] + g, a[1] + g) for a in anchors]   # the marks themselves
+    taken = [(a[0] - g, a[1] - g, a[0] + g, a[1] + g) for a in anchors] + [tuple(b) for b in avoid]   # the marks themselves
+    if len(others):
+        h = 0.04 * fig.dpi   # an unnamed mark's half-width
+        taken += [(o[0] - h, o[1] - h, o[0] + h, o[1] + h) for o in screen(others)]
     for (_, text), a in zip(marks, anchors):
         probe = fig.text(0, 0, text, fontsize=FS_TICK)
         bb = probe.get_window_extent(r)
@@ -926,30 +888,31 @@ def build_fig3(out, results):
     fig = plt.figure(figsize=(FULL_W, FIG3_H))
     # a: the scene, the first frame of panel c's first MARS trial
     first = next(t for t in L["rotation"]["mars"] if t["pair_id"].startswith(LIBERO_EXAMPLES[0]))
-    ax = fig.add_axes([*inches(fig, 0.1, 0.72), *inches(fig, 1.85, 1.85)])
+    ax = fig.add_axes([*inches(fig, 0.1, 0.55), *inches(fig, 1.55, 1.55)])
     ax.imshow(video_frame(first["video"]))
     ax.set(xticks=[], yticks=[])
     frame(ax)
     # b: success per user and arm, each user's glyph under its name
-    rect = [*inches(fig, 2.5, 0.78), *inches(fig, 2.05, 1.95)]
+    rect = [*inches(fig, 2.25, 0.6), *inches(fig, 2.25, 1.45)]
     ax = fig.add_axes(rect)
     stats = draw_libero_bars(ax, L)
     # c: four shared resets in 3-D, the rotation user's, two to a row
     examples = {}
     for k, pid in enumerate(LIBERO_EXAMPLES):
         r, c = divmod(k, 2)
-        ax = fig.add_axes([*inches(fig, 4.74 + c * 1.13, 1.84 - r * 1.12), *inches(fig, 1.1, 1.08)], projection="3d", computed_zorder=False)
+        ax = fig.add_axes([*inches(fig, 4.74 + c * 1.13, 1.44 - r * 0.86), *inches(fig, 1.1, 0.76)], projection="3d", computed_zorder=False)
         ax.set_facecolor("none")   # so a neighbour's labels are not covered: the left column drawn over the right
         ax.set_zorder(2 - c)
         examples[pid] = draw_libero_paths(ax, L, pid)
     handles = [plt.Line2D([], [], color=LIBERO_COLOR[a], lw=4, solid_capstyle="butt") for a in LIBERO_ARMS]
-    fig.legend(handles, [LIBERO_LABEL[a] for a in LIBERO_ARMS], loc="center", bbox_to_anchor=(0.5, 0.12 / FIG3_H), ncol=len(handles),
+    fig.legend(handles, [LIBERO_LABEL[a] for a in LIBERO_ARMS], loc="center", bbox_to_anchor=(0.5, 0.1 / FIG3_H), ncol=len(handles),
                fontsize=FS_LEGEND, handlelength=1.1, columnspacing=1.3, handletextpad=0.45, borderaxespad=0)
-    for x, letter in ((0.005, "a"), (2.08 / FULL_W, "b"), (4.72 / FULL_W, "c")):
+    for x, letter in ((0.005, "a"), (1.83 / FULL_W, "b"), (4.72 / FULL_W, "c")):
         panel_label(fig, x, 0.99, letter)
     png = save(fig, out, "fig3_libero")
     write_stats(out, "fig3", dict(
-        users={u: v.replace("\n", " ") for u, v in LIBERO_USERS.items()}, arms=LIBERO_LABEL, success=stats, examples=examples,
+        users={u: v.replace("\n", " ") for u, v in LIBERO_USERS.items()}, arms={a: LIBERO_LABEL[a] for a in LIBERO_ARMS},
+        success=stats, examples=examples,
         note="LIBERO-Goal tasks 1, 4, 5, 6, 7, 8, 10 test trials each per arm on shared resets (users.sh); success with a "
              "Wilson 95% interval over the 60 trials, a dot per task; FC at gain 1.5, each arm at its tuned setting"))
     return png
@@ -967,7 +930,8 @@ FT_ARM = "ft_mars_user"   # the policy fine-tuned on each obstacle task's 300 de
 GRID_BASELINES = ("teleop", "ft_flow_control", "ft_frs")
 N_BOOT = 4000  # bootstrap draws for the 95% CIs over the seeds, then the trials
 ROLLOUT_SEED = 7  # panel a's trials
-FIG2_H = 4.2  # in: a (the users x tasks matrix) on top, the methods' legend in one line, then b and c (positions in inches from the bottom)
+FIG2_H = 3.4  # in (4.2 before the paper's page budget): a (the users x tasks matrix) on top, the methods' legend in one line, then b and c
+# (positions in inches from the bottom)
 
 
 def grid_data(results):
@@ -1068,15 +1032,16 @@ def user_glyph(ax, spec):
     frame(ax)
 
 
-def draw_users_tasks(fig, D, shown, top, side=0.74, pitch=0.8, row_h=0.25, glyph_gap=0.06, key_gap=0.16):
+def draw_users_tasks(fig, D, shown, top, side=0.74, pitch=0.8, row_h=0.2, scene=0.6, glyph_gap=0.06, key_gap=0.16):
     """Figure 2a: the tasks as columns, each headed by its scene with a successful MARS trial (task_rollouts); the users as
-    rows, each named beside its readout's glyph; each cell MARS-UT's success (mean over the seeds), filled by what was
+    rows, each named beside its readout's glyph; each cell MARS's success (mean over the seeds), filled by what was
     trained there (the user modules on T1, each task module on one task with one user's module in the loop; the rest
     compositions never trained together); the key on the rows to the right. The block (names to key) is centred on the
-    figure; top inches its top. Returns the cells' numbers."""
+    figure; top inches its top. A scene is `scene` square, centred over its column of cells `side` wide. Returns the
+    cells' numbers."""
     users, tasks = D["users"], D["tasks"]
     names = [f"{u}  {corruption_label(D['G']['cells'][f'{u}x{tasks[0]}']['corruption'])}" for u in users]
-    key = [("", f"cells: {MARS}-UT success (%)"), ("U", "user module trained"), ("T", "task module trained"),
+    key = [("", f"cells: {MARS} success (%)"), ("U", "user module trained"), ("T", "task module trained"),
            ("", "composed at test time")]
     r = fig.canvas.get_renderer()
 
@@ -1096,16 +1061,16 @@ def draw_users_tasks(fig, D, shown, top, side=0.74, pitch=0.8, row_h=0.25, glyph
     cx = gx + glyph + 0.1                 # the first column's left edge
     kx = cx + grid_w + key_gap            # the key's left edge
     for j, t in enumerate(tasks):
-        ax = fig.add_axes([*inches(fig, cx + j * pitch, top - side), *inches(fig, side, side)])
+        ax = fig.add_axes([*inches(fig, cx + j * pitch + (side - scene) / 2, top - scene), *inches(fig, scene, scene)])
         s = shown[t]
         draw_scene(ax, s["layouts"], s["task"], obstacle_style=OBSTACLE_STYLE)
         if s["path"] is not None:
             ax.plot(s["path"][:, 0], s["path"][:, 1], color=GRID_COLOR["mars"], lw=1.0, zorder=3)
-        ax.text(0.04, 0.96, t, transform=ax.transAxes, fontsize=FS_TEXT, color=INK, ha="left", va="top", zorder=5,
-                bbox=dict(boxstyle="square,pad=0.12", facecolor="white", edgecolor="none"))
+        fig.text(*inches(fig, cx + j * pitch + (side - scene) / 2 - 0.03, top - 0.01), t, fontsize=FS_TEXT, color=INK,
+                 ha="right", va="top")   # beside the scene's top left corner, in the gap between the columns
         frame(ax)
     values = {}
-    row_y = [top - side - 0.08 - (i + 1) * row_h for i in range(len(users))]   # each row's bottom
+    row_y = [top - scene - 0.06 - (i + 1) * row_h for i in range(len(users))]   # each row's bottom
     for i, (u, y) in enumerate(zip(users, row_y)):
         spec = D["G"]["cells"][f"{u}x{tasks[0]}"]["corruption"]
         fig.text(*inches(fig, gx - glyph_gap, y + row_h / 2), names[i], fontsize=FS_TICK, color=INK, ha="right", va="center")
@@ -1125,7 +1090,7 @@ def draw_users_tasks(fig, D, shown, top, side=0.74, pitch=0.8, row_h=0.25, glyph
         if i == 0:
             fig.text(*inches(fig, kx, yy), text, fontsize=FS_LEGEND, color=INK, ha="left", va="center")
             continue
-        fig.patches.append(Rectangle(inches(fig, kx, yy - 0.08), *inches(fig, 0.16, 0.16), transform=fig.transFigure,
+        fig.patches.append(Rectangle(inches(fig, kx, yy - 0.07), *inches(fig, 0.16, 0.14), transform=fig.transFigure,
                                      facecolor=CELL_FILL[kind], edgecolor=GRID, lw=0.6))
         fig.text(*inches(fig, kx + 0.08, yy), kind, fontsize=FS_TICK, color=INK_2, ha="center", va="center")
         fig.text(*inches(fig, kx + 0.22, yy), text, fontsize=FS_LEGEND, color=INK, ha="left", va="center")
@@ -1144,7 +1109,7 @@ def task_rollouts(D, device, n=8, seed=ROLLOUT_SEED):
         arm = arms["mars"]
         task = arm_task(arm)
         layouts = sample_layouts(np.random.default_rng(layout_seed), 1, (4, 4), task)
-        attach_scene(layouts, scene_sources(adapters), CHECKPOINTS / "scene" / "fig3", f"{u}x{t}",
+        attach_scene(layouts, scene_sources(adapters, policies), CHECKPOINTS / "scene" / "fig3", f"{u}x{t}",
                      lambda: SceneEncoder(SCENE_VLM_PATH, device=device))
         torch.manual_seed(seed)
         recs = run_trials(arm, layouts.tile(n), ExpertAgent(), readout_for(arm, np.random.default_rng(seed + 1), D["noise"]),
@@ -1205,17 +1170,17 @@ def build_fig2(out, results, device):
     D = grid_data(results)
     fig = plt.figure(figsize=(FULL_W, FIG2_H))
     y = lambda inch: inch / FIG2_H
-    # a: the users x tasks matrix, each task headed by its scene and a MARS trial, each cell MARS-UT's success
+    # a: the users x tasks matrix, each task headed by its scene and a MARS trial, each cell MARS's success
     shown = task_rollouts(D, device)
-    cell_values = draw_users_tasks(fig, D, shown, FIG2_H - 0.1)
+    cell_values = draw_users_tasks(fig, D, shown, FIG2_H - 0.05)
     # the methods' legend, for b and c below
     handles = [plt.Line2D([], [], color=GRID_COLOR[m], lw=4, solid_capstyle="butt") for m in D["methods"]]
-    fig.legend(handles, [GRID_LABEL[m] for m in D["methods"]], loc="center", bbox_to_anchor=(0.5, y(2.0)), ncol=len(handles),
+    fig.legend(handles, [GRID_LABEL[m] for m in D["methods"]], loc="center", bbox_to_anchor=(0.5, y(1.69)), ncol=len(handles),
                fontsize=FS_LEGEND, handlelength=1.1, columnspacing=1.3, handletextpad=0.45, borderaxespad=0)
     # b: every method on every task; c: on the obstacle tasks, the arms against the time spent demonstrating each
-    task_cis = draw_grid_bars(fig, D, (0.065, y(0.42), 4.45 / FULL_W, y(1.2)))
-    demo_time = draw_demo_time(fig, demo_time_data(results), (5.5 / FULL_W, y(0.42), 1.45 / FULL_W, y(1.2)))
-    for x, yy, letter in ((0.005, 0.995, "a"), (0.005, y(1.74), "b"), (5.0 / FULL_W, y(1.74), "c")):
+    task_cis = draw_grid_bars(fig, D, (0.065, y(0.4), 4.45 / FULL_W, y(0.95)))
+    demo_time = draw_demo_time(fig, demo_time_data(results), (5.5 / FULL_W, y(0.4), 1.45 / FULL_W, y(0.95)))
+    for x, yy, letter in ((0.005, 0.995, "a"), (0.005, y(1.5), "b"), (5.0 / FULL_W, y(1.5), "c")):
         panel_label(fig, x, yy, letter)
     png = save(fig, out, "fig2_sim")
     users, tasks, methods, seeds = D["users"], D["tasks"], D["methods"], D["seeds"]
@@ -1231,7 +1196,9 @@ def build_fig2(out, results, device):
     beyond = lambda leads: dict(cells=int(sum(v[1] > 0 for v in leads.values())), of=len(leads),
                                 level=[c for c, v in leads.items() if v[1] <= 0])
     write_stats(out, "fig2", dict(
-        names={"MARS-UT": "user + task modules (mars)", "MARS-T": "task module alone (mars_task)"},
+        names={"MARS": "user + task modules (mars)", "MARS-T": "task module alone (mars_task)",
+               "MARS-U": "user module alone, refitted on the task's fine-tuned policy (ft_mars_user)",
+               "Flow control, FRS": "on the task's fine-tuned policy on T2-T5, the frozen policy on T1 (ft_flow_control, ft_frs)"},
         seeds=seeds, seed_runs=[f"results/cursor_sim/sweeps/{SEED_RUNS[k]}" for k in seeds],
         task_module_note="the task module is the vision module: pi0.5's vision tokens of a picture of the scene (vlm_image, "
                          "relative geometry), trained on 300 demonstrations with 32 rigid copies of each, rank 256",
@@ -1273,7 +1240,7 @@ def build_fig2(out, results, device):
 DEMO_SECONDS = (30, 60, 120, 300, 600, 1200, 3600, 10800)  # the budgets, time spent demonstrating a task (s; _t<s> in names)
 DEMO_RUNS = "demo_time"  # results/cursor_sim/sweeps/demo_time_s<k> (configs/grid_demo_time.yaml), one per training seed
 DEMO_ARMS = {"ft_frs": "ft_frs_t{s}", "ft_flow_control": "ft_flow_control_t{s}", FT_ARM: "ft_mars_user_t{s}",
-             "mars": "mars_t{s}"}  # panel b's arm: its method per budget (_t<s>), in drawing order (MARS-UT on top);
+             "mars": "mars_t{s}"}  # panel b's arm: its method per budget (_t<s>), in drawing order (MARS on top);
 # colours and labels are panel b's
 DEMO_TASKS = {"T2": "disc_large", "T3": "wall_gap", "T4": "ring_goal", "T5": "ring_start"}  # the tasks' checkpoint names
 GRID_DEMOS = 300  # the grid's task modules (and panel b's fine-tuned policies): 300 demonstrations of the task
@@ -1312,9 +1279,9 @@ def mean_ci(values):
 
 
 def draw_demo_time(fig, D, rect):
-    """Panel e: each arm's success on the 16 obstacle cells against the time spent demonstrating each task (log): MARS-UT
-    with the vision task module trained on the budget, and the three arms on the policy fine-tuned on it (Fine-tuned +
-    MARS-U, flow control, FRS); the mean over the training seeds with its 95% t CI as a band, on panel b's success scale,
+    """Panel c: each arm's success on the 16 obstacle cells against the time spent demonstrating each task (log): MARS
+    with the vision task module trained on the budget, and the three arms on the policy fine-tuned on it (MARS-U, flow
+    control, FRS); the mean over the training seeds with its 95% t CI as a band, on panel b's success scale,
     and in grey the time the grid's 300 demonstrations take (panel b's task modules and fine-tuned policies; each task's
     at its mean demonstration, from the largest budget's draw). The methods' legend is the figure's. Returns the panel's
     numbers."""

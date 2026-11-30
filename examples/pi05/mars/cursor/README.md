@@ -95,7 +95,7 @@ configs/              base.yaml and condition_*.yaml (arms), study_T1_U1.yaml ..
                       training logs; none tracked; hub.py download fetches the study's and the grid's);
                       adapters/cursor_participants/ holds the user modules of calibrated visits (never uploaded)
 ../results/           IGNORED  (examples/pi05/mars/results/) cursor_study/ (the study's runs, by participant: p<N>/,
-                      sim/), cursor_study_short/ (the T1 sessions recorded with the earlier short protocols),
+                      sim/; with them the T1 sessions recorded with the earlier short protocols, study_short_U<k>_s1_T1/),
                       cursor_sim/sweeps/<name>/ (run_sweep.py), analysis/, old/ (superseded
                       results, by date; old/2026-11-23/ the October study: p1-p7, sim/study_s1, analysis/)
 ```
@@ -160,9 +160,10 @@ MARS adds the task's vision module to the user's.
 
 The T1 sessions recorded on 2026-11-24/25 (p1 with U1, p2 with U1 to U4) ran the earlier short protocols,
 `study_short_U<k>.yaml` (in git history: T1 under `condition_study.yaml`, `step` gain mode, a replan every 40 ms),
-and stay in `results/cursor_study_short/`; the figures read them beside the study's (Figure 4's notes name each
-session's folder). A multi-task long protocol (`study_long_U<k>.yaml`) was tuned but never played; its tuning, in
-`results/cursor_sim/sweeps/study_long_U<k>/`, gave the 20 protocols their settings.
+and sit beside the study's in `results/cursor_study/<participant>/` (`study_short_U<k>_s1_T1/`, told apart by their
+protocol); the figures read them with the study's. A multi-task long protocol (`study_long_U<k>.yaml`) was tuned but
+never played; its tuning (since removed) gave the 20 protocols their settings, and on 2026-11-28 the obstacle tasks'
+flow control and FRS were retuned on the relative-geometry fine-tunes (`results/cursor_sim/sweeps/study_retune/`).
 
 ```bash
 uv run --extra mars python examples/pi05/mars/cursor/run_experiment.py --protocol study --task T1 --user U1 --participant p1
@@ -326,7 +327,7 @@ every arm from it, with its method's mode and settings and its cell's user and t
 
 | Condition | Used by | What it sets |
 |---|---|---|
-| `condition_study.yaml` | the earlier short protocols (the T1 sessions in `results/cursor_study_short/`) and the tests | 4 targets, reach 0.35–0.5, 5 s per trial, speed gain by step |
+| `condition_study.yaml` | the earlier short protocols (the `study_short_U<k>` T1 sessions in `results/cursor_study/`) and the tests | 4 targets, reach 0.35–0.5, 5 s per trial, speed gain by step |
 | `condition_grid.yaml` | the grid, its sweeps and the study (`study_T<t>_U<k>.yaml`) | noise 1.0 (a sweep's noise replaces it), 4 targets, reach 0.35–0.5, 8 s per trial (T1: 5 s, set by the sweep), speed gain by time |
 
 Main parameters (`control:` and `task:` sections):

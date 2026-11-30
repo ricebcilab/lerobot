@@ -34,6 +34,8 @@ def setup(tmp_path_factory):
     root = tmp_path_factory.mktemp("modules")
     torch.manual_seed(0)
     policy = FlowPolicy().eval()
+    # the full forward at every flow step, as the trainer's (the cache: test_cursor_flow)
+    policy.context = lambda obs: None
     user = _perturb(LearnedUserModule(policy.horizon, n_dims=2, cross_step_rank=1), 1)
     task = _perturb(LearnedTaskModule(policy.horizon), 2)
     paths = (
