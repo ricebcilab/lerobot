@@ -67,6 +67,7 @@ def episode(
     trace=None,
     replay=None,
     after_step=None,
+    on_command=None,
 ):
     obs = scene.reset(spec, seed, route)
     scene.start_pick_trace()
@@ -127,8 +128,11 @@ def episode(
             if new_chunk:
                 session.chain.advance(step)
                 torch.manual_seed((spec.operator_seed + step // horizon) % 2**32)
-                session._refresh_operator(obs, step=step)
-                batch["command"] = session.chunk_command()
+                if arm != "autonomous":
+                    session._refresh_operator(obs, step=step)
+                    batch["command"] = session.chunk_command()
+                    if on_command is not None:
+                        on_command(step, batch["command"])
                 if arm == "mismatch":
                     # Counterfactual view of this exact pose with the obstacle on the other route.
                     anchor = scene.position(DESTINATIONS[8 if route == 1 else 1])
@@ -156,7 +160,7 @@ def episode(
                 .numpy()
             )
         actions.append(action)
-        if arm not in ("base", "teacher"):
+        if arm not in ("base", "teacher", "autonomous"):
             session.operator.observe(action)
         obs, done, success = scene.step(action)
         scene.track_picks()
@@ -463,21 +467,26 @@ class DemoChunks:
         sources = [(self, row) for row in rows]
         if correction is not None:
             sources.append((correction, correction.rows[rng.integers(len(correction.rows))]))
-        images, states, actions, masks = [], [], [], []
+        return self.collate(sources)
+
+    @staticmethod
+    def collate(sources):
+        images, states, actions, masks, prompts = [], [], [], [], []
         for source, (path, i, start) in sources:
+            prompts.append(source.prompt[path] if isinstance(source.prompt, dict) else source.prompt)
             with np.load(path) as data:
                 images.append(data[f"frame_{i}"])
             states.append(source.states[path][i])
-            chunk = source.actions[path][start : start + self.horizon]
-            actions.append(np.pad(chunk, ((0, self.horizon - len(chunk)), (0, 0)), mode="edge"))
-            masks.append(np.arange(self.horizon) < len(chunk))
+            chunk = source.actions[path][start : start + source.horizon]
+            actions.append(np.pad(chunk, ((0, source.horizon - len(chunk)), (0, 0)), mode="edge"))
+            masks.append(np.arange(source.horizon) < len(chunk))
         cams = torch.from_numpy(np.stack(images)).permute(1, 0, 4, 2, 3).float() / 255
         return {
             "observation.images.image": cams[0],
             "observation.images.image2": cams[1],
             "observation.state": torch.from_numpy(np.stack(states)),
             "action": torch.from_numpy(np.stack(actions)),
-            "task": [self.prompt] * size,
+            "task": prompts,
         }, torch.from_numpy(np.stack(masks))
 
 

@@ -222,12 +222,13 @@ def test_mixed_batch_keeps_teacher_suffix_aligned(tmp_path):
             stride=2,
             **{f"frame_{i}": np.full((2, 2, 2, 3), value, dtype=np.uint8) for i, value in enumerate(starts)},
         )
-        return DemoChunks([path], 4, "avoid")
+        return DemoChunks([path], 4, {path: name})
 
     original = dataset("original", [5, 6, 7])
     recovery = dataset("recovery", [50, 51, 52, 53, 54])
     for seed in range(8):
         batch, valid = original.batch(np.random.default_rng(seed), 2, recovery)
+        assert batch["task"] == ["original", "recovery"]
         starts = batch["observation.state"][:, 0]
         assert starts[0] < 10 and starts[1] >= 50
         torch.testing.assert_close(batch["observation.images.image"][:, 0, 0, 0] * 255, starts.float())
