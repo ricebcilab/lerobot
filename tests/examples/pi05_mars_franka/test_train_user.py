@@ -491,7 +491,8 @@ def test_a_states_file_from_another_interface_is_refused_naming_the_field(tmp_pa
         train_user.train(config, prompt=PROMPT, states_path=states, out=tmp_path / "user", device="cpu")
     message = str(error.value)
     assert "[command] translation_gain" in message
-    assert "0.7 in the file" in message and "0.11 in the config" in message
+    assert "0.7 in the file" in message
+    assert f"{config.command.translation_gain} in the config" in message
     assert "the cues' speeds" in message
 
 
