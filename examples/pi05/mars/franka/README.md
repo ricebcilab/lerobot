@@ -95,7 +95,28 @@ id 2 reports arrive (a SpaceMouse Pro and similar) or when the id 1 six-axis rep
 moved above a few counts (a SpaceMouse Wireless through its Universal Receiver sends all six axes in
 one 13-byte report and no id 2 at all, which is what the station measured). The section prints the
 translation and rotation peaks to copy as the two full scales. Finally it prints which node the real
-source picks, the rest six-vector it captures and whether it tared.
+source picks, the rest six-vector it captured (or that it assumed zero: a device already at rest sends
+no report) and whether it tared.
+
+The configuration section also prints a **command calibration at `q0`** after the noise sigma: one row
+per full-deflection push (`±x, ±y, ±z` at `translation_gain`, `±rx, ±ry, ±rz` at `rotation_gain`), with
+the command's magnitude in action units (`intent`), the command the readout serves after the corruption
+lift and gain (`served`), and the ratio to the noise floor (`SNR`):
+
+```
+command calibration at q0 (full deflection, action units; noise floor 0.623 = 0.35 x action std):
+  axis  intent  served  SNR
+  +x    0.858   0.599   0.96
+  ...
+```
+
+A `[WARN]` line prints when the best full-deflection SNR is below 1.5 and names the fix: lower
+`[readout] noise` or raise the gains. It is a warning, not a failed check. On the shipped interface
+(`||F7||2 = 1.3846`, `gain = 0.7222`, noise floor `0.623`) a full push serves `+x 0.599 / 0.96`,
+`+y 0.430 / 0.69`, `+z 0.510 / 0.82`, `+rx 0.238 / 0.38`, `+ry 0.303 / 0.49`, `+rz 0.229 / 0.37`
+(served / SNR). A full push is statistically indistinguishable from the jitter. Choose the noise level
+deliberately: a `[readout] noise` near `0.1` puts the full-push SNR near 3.4 and a half push near 1.7.
+The de-corruption comparison is only meaningful when the intent is above the jitter.
 
 The first probe run downloads and loads the checkpoint, so the policy section can take minutes. Its
 `chunk time` (the autonomous chunk) and the `steered chunk time fc`/`frs` lines after it (the same
@@ -109,11 +130,12 @@ Copy the report's hardware facts into the config while the report is fresh:
 | station native rate | `control rate: the loop asks for X Hz; the station's native rate is Y Hz` | `[station] rate`, if the rate check failed |
 | arms and action keys | `arms:`, `action keys:` | nothing, unless the action-contract checks fail: that is a plumbing bug |
 | camera feeds | `cameras:` | `[cameras] exterior`, `wrist`, and `third` when a third feed is wired |
-| SpaceMouse node and HID id | `hidraw /dev/hidrawN: HID_ID ... (3Dconnexion), HID_NAME ..., report descriptor N bytes` and `source would pick: /dev/hidrawN` | `[spacemouse] path` and `hid_id` in the session record; leave `""` to search (the source keeps the node that reports) |
+| SpaceMouse node and HID id | `hidraw /dev/hidrawN: HID_ID ... (3Dconnexion), HID_NAME ..., report descriptor N bytes` and `source would pick: /dev/hidrawN` | `[spacemouse] path` and `hid_id`; the shipped config pins `/dev/hidraw8`, and `path = ""` searches for the node that reports |
 | translation full scale | `copy the measured translation peak into [spacemouse] full_scale = N` | `[spacemouse] full_scale` |
 | rotation full scale | `copy the measured rotation peak into [spacemouse] rotation_full_scale = N` | `[spacemouse] rotation_full_scale` |
-| source and sign | `configured source [...] and sign [...]` | `[spacemouse] source`/`sign`, after a jog confirms a direction |
-| rest six-vector | `rest six-vector [x y z rx ry rz]` and `at rest after tare` | the session record; the captured offset is a device property (the session measured `x = +0.154`), so `[spacemouse] tare = true` subtracts it |
+| source, sign and gain | `configured source [...] and sign [...]` | `[spacemouse] source`/`sign`/`gain`: the permutation, the strictly +1/-1 signs, then the per-channel sensitivity; a jog confirms a direction |
+| rest six-vector | `rest six-vector [x y z rx ry rz]` and `at rest after tare`, or `rest assumed zero: the node has not reported` | the session record; the device reports only when the stick changes, so a stick already at rest reads as a zero offset after the bounded wait, and a captured offset is a device property (the session measured `x = +0.154`); `[spacemouse] tare = true` subtracts it |
+| command calibration | `command calibration at q0 ... axis intent served SNR` and the `[WARN]` line below SNR 1.5 | check the full-push SNR against `[readout] noise`; the warning names the fix |
 | reset pose | `reset pose q (...)` | `[command] q0` is pinned to the measured session pose; `[]` would take the station's reset pose each session |
 | the lift and the gain | `q0:`, `F7 (7x7, ...)`, `gain:` | the session record; these are the readout the shared modes run |
 | noise sigma | `noise sigma (8 dims: 7 command dims + gripper; the loop's noise is the first 7)` | check it against `[readout] noise`; the loop's command is 7 wide, the gripper is not noised |
@@ -146,11 +168,17 @@ uv run --extra pi mars-franka teleop --config /tmp/mars-franka-bringup.toml
 
 The arm should follow the stick gently and stop when you let go. The gripper toggles on a button
 press. The header's `source:` line names the hidraw node the source picked and its tare; if no
-3Dconnexion node delivers a translation report the run stops with the list of nodes it tried (each
-device exposes several nodes and only one reports, so a silent node is a wrong node, not a dead
-device). If an axis moves the wrong way, fix `[spacemouse] source` or `sign` and run it again; if the arm jerks, saturates or runs away, stop: that is plumbing (the station rate, the
-action keys or the action units), not the policy, and no later step can fix it. Ctrl-C ends the run
-and closes the devices.
+3Dconnexion node delivers a translation report while you push, the run stops with the list of nodes it
+tried (each device exposes several nodes and only one reports, so a node silent while you push is a
+wrong node, not a dead device; silence at rest is normal, because the device reports only when the
+stick changes). If an axis moves the wrong way, fix `[spacemouse] source` or `sign` and run it again;
+if the arm jerks, saturates or runs away, stop: that is plumbing (the station rate, the action keys or
+the action units), not the policy, and no later step can fix it. Ctrl-C ends the run and closes the
+devices.
+
+This copy is for the first teleop only: the low gain is a first-motion safety setting, not the study's
+interface. It scales the intent but not `[readout] noise`, so do not run it with `--corrupted`; the
+shared modes below use a copy with the shipped gains.
 
 ### 2. Autonomous
 
@@ -163,30 +191,47 @@ The policy alone, no operator. It should move toward the object and pause once p
 has a prompt, a camera or a state-vector problem, not a steering one: check the camera frames and the
 probe's brightness numbers before changing anything.
 
-### 3. Teleop with the study readout
+### 3. Teleop with the corrupted readout
+
+Make a second copy of the shipped config for the shared-mode passes, and set `[readout] noise = 0.0`
+in it, keeping the corruption:
 
 ```bash
-uv run --extra pi mars-franka teleop --config /tmp/mars-franka-bringup.toml --corrupted
+cp examples/pi05/mars/franka/configs/franka.toml /tmp/mars-franka-shared.toml
 ```
 
-`--corrupted` applies `[readout]` (the 20° command rotation and the noise) that the shared modes use.
-The run header prints the resolved corruption and the gain. The arm stays controllable at the low
-gain; this step confirms the readout does not break teleoperation.
+```bash
+uv run --extra pi mars-franka teleop --config /tmp/mars-franka-shared.toml --corrupted
+```
+
+`--corrupted` applies `[readout]`: the 20° command rotation the shared modes use, with the noise as the
+copy sets it. The first pass runs the corruption without the noise because the noise is the study's
+condition and, at the shipped interface, the probe's calibration puts a full push at the noise floor
+(SNR 0.96): a first look with it would be mostly jitter. The low-gain copy would not help, because a low
+gain scales the intent but not the noise, so the arm would jitter at the full amplitude while the
+command stayed small. The run header prints the resolved corruption and the gain. This is the bring-up
+interface, not the study's; the study keeps `[readout] noise = 0.35`.
 
 ### 4. Flow control
 
 ```bash
-uv run --extra pi mars-franka fc --prompt "put the red block in the bowl" --trace
+uv run --extra pi mars-franka fc --config /tmp/mars-franka-shared.toml \
+  --prompt "put the red block in the bowl" --trace
 ```
 
-While you push, the command is written into the chunk's initial condition; release and the policy
-acts alone. The trace's `cmd[...]` column is the served command in action units and `act[...]` the
-action. Expect a soft pull, weaker than FRS.
+The first `fc`/`frs`/`mars-f` pass runs the same noise-free readout: the method's pull is what you are
+checking, and the study's `[readout] noise = 0.35` is the condition to compare methods under once the
+plumbing is right. While you push, the command is written into the chunk's initial condition; release
+and the policy acts alone. The trace's `cmd[...]` column is the served command in action units and
+`act[...]` the action. The pull follows the direction you push: `ic_gain = "action"` writes
+`(command - mean) / std`, the checkpoint's action space, into the chunk's initial condition. Step 5
+makes the same push through FRS, which is where the two are compared.
 
 ### 5. Flow reversal steering
 
 ```bash
-uv run --extra pi mars-franka frs --prompt "put the red block in the bowl" --trace
+uv run --extra pi mars-franka frs --config /tmp/mars-franka-shared.toml \
+  --prompt "put the red block in the bowl" --trace
 ```
 
 Stronger authority than FC: the executed prefix is pinned to the reversal of your command for eight
@@ -195,7 +240,8 @@ actions, then the policy resumes. Release the stick and the arm continues on the
 ### 6. The fixed-adapter arm
 
 ```bash
-uv run --extra pi mars-franka mars-f --prompt "put the red block in the bowl" --trace
+uv run --extra pi mars-franka mars-f --config /tmp/mars-franka-shared.toml \
+  --prompt "put the red block in the bowl" --trace
 ```
 
 FRS with the session's corruption lifted into the 7×7 `F` and inverted as the adapter. Push the same
@@ -224,10 +270,10 @@ trial, watching it, and killing it if it is wrong, open a session instead: the s
 the model are loaded once and every line runs one trial.
 
 ```bash
-uv run --extra pi mars-franka session --config /tmp/mars-franka-bringup.toml \
-  --prompt "put the red block in the bowl" --steps 300
+uv run --extra pi mars-franka session --prompt "put the red block in the bowl" --steps 300
 ```
 
+This runs the study's config; add `--config /tmp/mars-franka-shared.toml` for a noise-free first look.
 At the `session>` prompt type `teleop`, `autonomous`, `fc`, `frs`, `mars-f`, `mars-u`, `mars-t`,
 `mars` (or a `[modes.<name>]` table of the config), one per trial; `help` lists them and `quit` (or
 Ctrl-D) exits. Ctrl-C stops the trial that is running and returns to the prompt without reloading the
@@ -266,11 +312,14 @@ uv run --extra pi mars-franka autonomous --prompt "put the red block in the bowl
 du -sh examples/pi05/mars/franka/assets/states
 ```
 
-The config that collected the states must have the same `[readout]` as the config that trains on them:
-the trainer replays the config's corruption and noise at each row's pose and episode, and refuses a
-file whose `states.npz` meta records another corruption, noise level or seed (or a `q0` that a
-configured `[command] q0` does not reproduce). Collect with the study config, not the low-gain bring-up
-copy; a variant file for the study that changes `[readout]` makes its states a different condition.
+The config that collected the states must have the same **interface** as the config that trains on
+them. The states file's meta records `interface` and `interface_sha256` (the `[spacemouse]` mapping and
+scales, the `[command]` gains, `twist_length`, `deadband` and `q0`, and `[readout]`); `train-user` and
+`validate-user` refuse a file collected under a different one, and a file without the field warns once
+and proceeds. The mapping is part of the condition: the cue speeds are the recorded deflections
+× `translation_gain` (`cues.magnitudes`), and the trainer replays the config's readout at each row's
+pose and episode, so a different permutation, sign, per-channel gain, command gain or noise level is a
+different experiment. Collect with the study config, not the low-gain bring-up copy.
 
 ### 2. Train
 
@@ -496,8 +545,9 @@ uv run --extra pi mars-franka study --config examples/pi05/mars/franka/configs/f
   --prompt "put the red block in the bowl"
 ```
 
-Before the first trial it loads each arm's checkpoint once (so a two-arm block holds two modules
-resident) and opens the station and the SpaceMouse once. Then, for each trial in the round order:
+Before the first trial it loads one base bundle per distinct task checkpoint (so a two-arm block holds
+two modules resident) and opens the station and the SpaceMouse once. Then, for each trial in the round
+order:
 
 1. it prints `trial k/n: arm <arm>, pair <r>`;
 2. it resets the station and digests the reset observation;
@@ -528,7 +578,8 @@ outputs/mars_franka/study/20261125T101500Z_franka/
   trials/frs-0.npz        one npz per trial: executed (T,8), plan (T,8), served (T,7), q (T,7)
   config.toml             the block's config file, byte for byte
   run.json                git HEAD and dirty flag, timestamp, arms, rounds, order, seed,
-                          the config path and SHA-256, and at the end the recorded/aborted counts
+                          the config path and SHA-256, the interface's SHA-256, and at the end
+                          the recorded/aborted counts
 ```
 
 Each `trials.jsonl` line has `run` (the run directory's name), `arm`, `pair`, `prompt`, `success`,
@@ -542,11 +593,12 @@ from a measured zero.
 **Authority** is the study's one continuous metric: with `a` the executed action, `p` the base
 policy's own chunk step for that tick and `r` the served command, all in action units,
 `clip(<a-p, r-p> / ||r-p||^2, 0, 1)` on dims 0-6, over the steps where the command is above
-`[command] deadband` (the operator was pushing). It is the fraction of the distance from the policy's
-plan to the operator's command that the executed action actually travelled; 1 means the method
-delivered the operator's command, 0 means it stayed with the policy. `engaged_fraction` is the share
-of steps the operator was above the deadband, and `mean_r` the mean command magnitude over those
-steps.
+`[command] deadband`. It is the fraction of the distance from the policy's plan to the operator's
+command that the executed action actually travelled; 1 means the method delivered the operator's
+command, 0 means it stayed with the policy. `engaged_fraction` is the share of steps above the
+deadband, and `mean_r` the mean command magnitude over those steps. With the shipped `deadband = 0.0`
+the operator is never idle: the noise makes the command nonzero at rest, so `engaged_fraction` is near
+1 and the authority includes the noise's contribution. That is the experiment's premise, not a bug.
 
 **Pairing** uses `(pair, scene_hash)`: two trials of different arms pair only if they ran the same
 round and their reset observations digested the same. The digest is a SHA-256 of the rounded reset
@@ -621,9 +673,9 @@ uv run --extra pi mars-franka analyse --run DIR [--run DIR ...] [--out DIR]
 | flag | meaning |
 | --- | --- |
 | `--config PATH` | the config file; default `examples/pi05/mars/franka/configs/franka.toml` |
-| `--prompt TEXT` | the task text; required by every policy command, optional for `teleop` and `probe` |
+| `--prompt TEXT` | the task text; required by every command that runs a policy or a session, optional for `teleop`, `probe` and `analyse` |
 | `--record NAME` | record episodes and print the downloaded dataset path; refused by `probe` and `session` |
-| `--record-states NAME` | keep the chunk-boundary states in `<config.states.dir>/NAME/states.npz`; every session command but `session` takes it |
+| `--record-states NAME` | keep the chunk-boundary states in `<config.states.dir>/NAME/states.npz`; every session command but `session` takes it, and `probe` refuses it |
 | `--steps N` | stop after N control steps; non-recording runs only, and a session caps each of its trials |
 | `--trace` | print one line per tick: tick, mode, served command, action, the joints before it, gripper |
 | `--dry-run` | fake station, source and bundle: no c3po, no torch, no checkpoint, no device |
@@ -640,6 +692,11 @@ trainers are not sessions: they refuse `--steps`, `--record`, `--record-states`,
 and `--corrupted`, and `analyse` also refuses `--config` and `--prompt` because it reads only the
 records.
 
+Every run that loads a checkpoint prints its cost once: `load_bundle: <total> s (config ..., model ...,
+weights ..., processors ..., stats ...)`, and π0.5's own `pi05 load: <total> s (build ..., read ...,
+copy ...)` before it. The load is once per process, not once per trial: a `session` and a `study` pay it
+once per distinct task checkpoint, and a session's `teleop` never loads anything.
+
 ## Configuration
 
 One config file per session: unknown keys are rejected, an absent key keeps the built-in default,
@@ -651,10 +708,10 @@ A variant file overrides individual keys, so a study condition is a file the rep
 | `[station]` | `host`/`port` (`10.42.0.1:9090`), `arm` (must be the single arm the probe prints), `rate = 15.0` |
 | `[cameras]` | `exterior`/`wrist`/`third`: the feed names the probe's manifest prints. Absent `third` omits the image key, and the model fills it with a zero mask |
 | `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 8`, `dtype = "bfloat16"` |
-| `[command]` | `translation_gain = 0.11`, `rotation_gain = 0.5`, `twist_length = 0.2`, `deadband = 0.02`, `gain = "auto"`, `q0 = []` |
+| `[command]` | `translation_gain = 0.6`, `rotation_gain = 1.0`, `twist_length = 0.2`, `deadband = 0.0`, `gain = "auto"`, `q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]` |
 | `[readout]` | `corruption = {rotation_z_deg = 20}`, `noise = 0.35`, `seed = 0` |
 | `[steering]` | `n_reversal_steps = 10`, `pinned_steps = 8` |
-| `[modes.fc]` | `mode = "flow_control"`, `tau = 8`, `lam = 1`, `ic_gain = 15.0` |
+| `[modes.fc]` | `mode = "flow_control"`, `tau = 8`, `lam = 1`, `ic_gain = "action"` |
 | `[modes.frs]` | `mode = "frs"` |
 | `[modes.mars-f]` | `mode = "frs"`, `adapter_matrix = "corruption"` (or `"corruption_inverse"`, or 7×7 rows) |
 | `[modes.mars-u]` | `mode = "frs"`, `adapter_user`: the user module `train-user` writes; absent until then |
@@ -665,7 +722,7 @@ A variant file overrides individual keys, so a study condition is a file the rep
 | `[task]` | `demos` (the downloaded `teleop --record` dataset), `out` (`task.pt`, `train_log.json`), `checkpoint` (`[modes.mars-t]`/`[modes.mars]` read it), `token_source = "vlm_image"`, `render_size = 224`, `scene_rank`, `d`, `tdim`, `lambda_id` |
 | `[training]` | `steps`, `batch`, `lr`, `val_frac`, `seed`, `log_every`, `val_depths`, `device`: the trainer's loop, its held-out split and the depths the validator runs |
 | `[study]` | Phase D's block: `arms` (command names and `[modes.<name>]` tables, each must resolve), `trials` (the rounds: every arm once per round), `order = "shuffled"` or `"blocked"`, `max_steps` (a trial's cap, then the outcome question), `out` (the run-directory parent), `seed` (the shuffled order's) |
-| `[spacemouse]` | `path`, `hid_id`, `full_scale`, `rotation_full_scale`, `source`, `sign`, `tare` |
+| `[spacemouse]` | `path` (pinned `/dev/hidraw8`), `hid_id`, `full_scale`, `rotation_full_scale`, `source`, `sign` (strictly +1/-1), `gain` (per-channel sensitivity), `tare` |
 | `[recording]` | `dir = "outputs/mars_franka"`, relative to this folder |
 
 The provenance of the numbers, because the runbook is also the record:
@@ -673,11 +730,18 @@ The provenance of the numbers, because the runbook is also the record:
 - `[station] rate = 15.0` is the checkpoint's action rate [R]: π0.5-DROID was trained at 15 Hz, and
   one served action per control step is one trained step. The probe compares it with the station's
   native rate, and a native rate below 15 Hz is a failure of the loop's assumption, not a knob.
-- `[command] translation_gain = 0.11` is FC's Appendix E value of about 11 cm/s at full deflection
-  [R]. `rotation_gain = 0.5` is a feel knob: nothing measured it. `twist_length = 0.2` is the plant's
-  0.2 rad per action unit [V], measured from the previous project's hardware logs and recorded in
-  `flow-steering/docs/plant.md` (beside the lerobot checkout, not in this repository).
-- `[command] deadband = 0.02` action units is the study's default. It is not measured.
+- `[command] translation_gain = 0.6` and `rotation_gain = 1.0` are the 2026-11-30 natural-feel
+  calibration [R]. They are the experiment's interface, not comfort settings: they set the command's
+  magnitude in action units and hence its SNR against `[readout] noise`. Freeze them per study; a states
+  file records the interface they belong to and `train-user`/`validate-user` refuse another.
+  `twist_length = 0.2` is the plant's 0.2 rad per action unit [V], measured from the previous project's
+  hardware logs and recorded in `flow-steering/docs/plant.md` (beside the lerobot checkout, not in this
+  repository). On this 7-DoF arm it is inert: the damped solve's weighting cancels, `F7` is the same to
+  float precision, and the command moves <0.1% between 0.2 and 1.0 (`test_bridge` pins it), so it is a
+  unit, not a feel knob.
+- `[command] deadband = 0.0` action units means the operator is never idle: the interface's noise is
+  present at rest too. That is the experiment's premise, not a bug, and it makes every training row
+  active.
 - `[command] gain = "auto"` is `1 / ||F||_2` when the corruption is on, so the corrupted command
   cannot clip; clipping would break the lift that makes MARS's learning problem well-posed.
 - `[readout] corruption = {rotation_z_deg = 20}` is the study's known corruption, written in LIBERO's
@@ -687,17 +751,27 @@ The provenance of the numbers, because the runbook is also the record:
   supplies the std). The study sets it; no paper does.
 - `[steering] n_reversal_steps = 10` is the full reversal and `pinned_steps = 8` the executed prefix,
   8/10 being Tang et al.'s pin-executed ratio [R].
-- `[modes.fc] tau = 8`, `lam = 1`, `ic_gain = 15.0` are Kao et al.'s DROID numbers [R].
+- `[modes.fc] tau = 8` and `lam = 1` are Kao et al.'s DROID numbers [R]. `ic_gain = "action"` writes
+  `(command - mean) / std`, the arm the recorded human study ran. A numeric `ic_gain` multiplies the
+  command in the noise prior's sigma, but this command is already in action units, so a numeric gain of
+  `15` wrote ~15 sigma and the post-processed action saturated at the station's `[-1, 1]` clip: the 2026-11-30
+  `fc` log shows `|action|/|command|` ~ 6 with 100% of steps above 1 (max 5.29).
 - `[policy] n_action_steps = 8` is the chunk prefix executed before the policy is recomputed. Nothing
   in the papers sets 8; it is a study choice, and the probe measures the pause it causes.
 - `[spacemouse] full_scale` and `rotation_full_scale` are **measured 350** on this station (2026-11-25):
   a stop-to-stop push and a stop-to-stop twist each reached ~350 raw counts on all three axes. A device
-  that reports rotation as its own id 2 works too, with the same scales. What remains unmeasured is the
-  **axis sign map** (`[spacemouse] sign`): only a jog can settle that.
-- `[spacemouse] tare = true` subtracts the device's rest six-vector, captured at start after the
-  node's reports arrive and the stick settles. It is on because one session measured `x = +0.154` at
-  rest (a later session read exactly zero, so the offset moves with the device's state): without it a
-  released stick could command a slow drift. The probe prints the captured offset every session.
+  that reports rotation as its own id 2 works too, with the same scales.
+- `[spacemouse] source = [1, 0, 2, 4, 3, 5]`, `sign = [1, 1, -1, 1, 1, -1]` and
+  `gain = [1, 1, 1, 1, 1, 1.5]` are the 2026-11-30 mapping [R]. `sign` is strictly `+1`/`-1` (sensor
+  semantics); `gain` is the per-channel sensitivity, applied after the permutation and the sign, and
+  the rz axis needed 1.5. `path = "/dev/hidraw8"` is pinned to the node the session mapped. A jog
+  still confirms a direction after any change.
+- `[spacemouse] tare = true` subtracts the device's rest six-vector. The device sends a report only
+  when the stick changes, so a stick already at rest never reports: after the bounded wait a silent
+  node is read as a zero offset, and the run header says `rest assumed zero: the node has not
+  reported`. When the node does report, the captured offset is a device property (one session measured
+  `x = +0.154` at rest; a later session read exactly zero), so without the tare a released stick could
+  command a slow drift. The probe prints the offset every session.
 - `[user] cues = 3` and `sigma = [0.2, 0.5]` are the calibration's: three cue draws per state, their
   readout noise uniform in that action-std range. `validate-user` fixes the noise at the midpoint and
   draws one fresh cue per held-out state; these are study choices, nothing measures them.
@@ -777,9 +851,9 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   scene: `pair` matches (the round) but `scene_hash` does not, which is `reset()` not restoring the
   objects, a moved camera, or a scene the operator changed between trials. Fix the scene reset or
   read the matched tables only; do not pair by round alone.
-- **`study` shows the GPU out of memory at the second arm** — each arm's checkpoint is loaded once
-  for the whole block and held, so a two-arm block with the task module resident (S2) holds two
-  models. A 5090 fits the shipped blocks; if one does not, run the arms as two one-arm blocks and
+- **`study` shows the GPU out of memory at the second arm** — the block loads one base bundle per
+  distinct task checkpoint and holds it, so a two-arm block with the task module resident (S2) holds
+  two models. A 5090 fits the shipped blocks; if one does not, run the arms as two one-arm blocks and
   analyse the two run directories together (`--run` is repeatable), accepting that they no longer
   pair.
 - **`teleop --corrupted` refuses to start with a missing statistics file** — the readout's noise is
@@ -788,12 +862,17 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   file as above.
 - **The SpaceMouse is not found, or its axes are wrong** — the probe's SpaceMouse section lists every
   hidraw node with its `HID_ID` and marks the 3Dconnexion ones: no node means the device or the udev
-  rule, a silent node means the stick or the wrong interface. Rotation is one check over both device
-  layouts, so a `[FAIL] id 2 (rotation) reports` on the combined layout means neither the id 2 path
-  nor the id 1 six-axis report's second triple (offset 7) moved. The probe names the node the source
-  picks (`source would pick:`) and tallies `(id, byte length)` pairs: a six-axis single report is
-  13 bytes, and its second triple is the rotation. Fix the direction with `[spacemouse] source`/`sign`
-  after a low-gain jog; the probe cannot see a sign because that needs motion.
+  rule; a node that stays silent while you push is the wrong interface, and a node silent at rest is
+  the device's normal state (it reports only when the stick changes), so the source reads it as a zero
+  offset after the bounded wait and the run header says `rest assumed zero: the node has not
+  reported`. Rotation is one check over both device layouts, so a `[FAIL] id 2 (rotation) reports` on
+  the combined layout means neither the id 2 path nor the id 1 six-axis report's second triple
+  (offset 7) moved. The probe names the node the source picks (`source would pick:`) and tallies
+  `(id, byte length)` pairs: a six-axis single report is 13 bytes, and its second triple is the
+  rotation. The shipped config pins `/dev/hidraw8`; leave `path = ""` to search. Fix a direction with
+  `[spacemouse] source`/`sign` after a low-gain jog; put a per-axis sensitivity in `[spacemouse]
+  gain`, not in the sign, which is strictly +1/-1. The probe cannot see a sign because that needs
+  motion.
 - **A pause every chunk** — expected in Phase A. The probe's `chunk time` is how long the
   pre-processor plus one denoising pass takes; when it exceeds one control period you get a pause
   every `n_action_steps` actions. The station measured **640 ms** (prepare 6 + act 634) for the
@@ -808,17 +887,19 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   periods instead of 8 (1000 ms instead of 533 ms), at the cost of a longer executed prefix before
   the operator's next command is read; `[modes.*] pinned_steps` (FRS's executed reversal prefix)
   follows it up so the same prefix is pinned.
-- **`teleop --corrupted` refuses to start with a missing statistics file** — the readout's noise is
-  in action-standard-deviation units and the std comes from `assets/droid/norm_stats.json`. Plain
-  `teleop` is clean and does not need it; `--corrupted` and every shared command do. Download the
-  file as above.
+- **`train-user`/`validate-user` refuse a states file collected under a different interface** — the
+  states meta records the interface's SHA-256 (the `[spacemouse]` mapping and scales, the `[command]`
+  gains, `twist_length`, `deadband` and `q0`, and `[readout]`); a file from another mapping is a
+  different condition, so the trainer refuses it. A file without the field warns once and proceeds.
+  Recollect with the study config, or point `[user] states` at the file the study config collected.
 
 ## Hardware facts this session ran under
 
 Fill this in after the probe and the first teleop, and keep it with the run outputs. These are the
 facts the code cannot know.
 
-Session of 2026-11-25 (probe only; the first teleop has not run yet, so the rows it unlocks say so).
+Session of 2026-11-25 (probe only; the first teleop has not run yet, so the rows it unlocks say so),
+with the 2026-11-30 mapping and command-calibration rows marked.
 
 | fact | this session |
 | --- | --- |
@@ -827,16 +908,17 @@ Session of 2026-11-25 (probe only; the first teleop has not run yet, so the rows
 | arms, action keys | one arm, `follower`; actions `follower/joint_velocity` (7,) + `follower/gripper_position` (1,); command mode advertised `joint_velocity` |
 | station holds with no command | yes: max \|dq\| 0.0000 rad over 1.07 s (a chunk pause does not drift the arm) |
 | camera feeds (exterior / wrist / third) | exterior `scene_zed` 480x853x3 uint8 (mean 111/255), wrist `wrist_zed` 480x853x3 uint8 (mean 124/255); `wrist_zed_depth` 480x853 uint16 is present and unused; no third feed |
-| SpaceMouse node and HID id | 3Dconnexion **SpaceMouse Wireless** via its Universal Receiver, HID `0003:0000256F:0000C652`; the 3D-mouse interface is a **combined 13-byte report id 1** (translations at offset 1, rotations at offset 7) and streams on `/dev/hidraw8`; the receiver's other four nodes are silent |
+| SpaceMouse node and HID id | 3Dconnexion **SpaceMouse Wireless** via its Universal Receiver, HID `0003:0000256F:0000C652`; the 3D-mouse interface is a **combined 13-byte report id 1** (translations at offset 1, rotations at offset 7) and streams on `/dev/hidraw8`, the node the config pins; the receiver's other four nodes are silent |
 | translation full scale (`[spacemouse] full_scale`) | **350** measured (a stop-to-stop push reached 350 on x, y and z across the two runs) |
 | rotation full scale (`[spacemouse] rotation_full_scale`) | **350** measured (a stop-to-stop twist reached 350 on rx, ry and rz) |
-| `source` / `sign` | configured `[0, 1, 2, 3, 4, 5]` / `[+1, +1, +1, +1, +1, +1]` -- **not yet verified by a jog**; the first teleop confirms or flips them |
-| rest-state six-vector | `[0, 0, 0, 0, 0, 0]` after the tare this session; an earlier session saw x = +0.154, which is why `tare = true` |
+| `source` / `sign` / `gain` | 2026-11-30 mapping: `[1, 0, 2, 4, 3, 5]` / `[+1, +1, -1, +1, +1, -1]` / `[1, 1, 1, 1, 1, 1.5]`; the signs are strictly +1/-1 and the rz axis's 1.5 is a feel choice (the per-channel gain), so a jog still confirms a direction |
+| rest-state six-vector | **assumed zero this session**: the device reports only when the stick changes, so a stick already at rest is silent and the source reads that as a zero offset after the bounded wait (the run header says `rest assumed zero: the node has not reported`); an earlier session saw x = +0.154, which is why `tare = true` |
 | gripper ends: the `gripper_position` value that closes the jaws | **not yet verified**; the loop binarizes at 0.5 and sends 1.0/0.0 -- confirm at the first teleop |
 | reset pose `q0` | `[+0.010, -0.629, -0.002, -2.511, -0.010, +1.906, +0.007]` rad (reproducible to ~0.001 rad across the two probes; pinned in `[command] q0`) |
 | `||F7||2`, auto gain, noise sigma | 1.3846; auto gain 0.7222 (= 1/||F7||2); noise 0.35 sigma -> action units `[+0.158, +0.275, +0.157, +0.301, +0.226, +0.229, +0.262]` for the 7 command dims (the 8th, +0.175, is the gripper dim the operator does not command) |
+| command calibration at `q0` (2026-11-30) | noise floor **0.623** (0.35 x action std); full-push served / SNR: `+x 0.599 / 0.96`, `+y 0.430 / 0.69`, `+z 0.510 / 0.82`, `+rx 0.238 / 0.38`, `+ry 0.303 / 0.49`, `+rz 0.229 / 0.37`; the best is below 1.5, so the probe prints `[WARN]` |
 | chunk time (ms) at `n_action_steps`: autonomous / `fc` / `frs` | prepare 21; autonomous **670** (the first, cold chunk; the later warm chunks are inferred ~250-300) / `fc` 299 / `frs` 368; the 8-action window is 533 ms, so the warm chunks fit and only the session's first chunk overruns |
-| checkpoint / statistics | `lerobot/pi05_droid`, chunk 15, 10 denoising steps, 8-d action; cold `load_bundle` 57 s; statistics installed from the 8 meaningful dims of openpi's 32-wide file; both image keys present |
+| checkpoint / statistics | `lerobot/pi05_droid`, chunk 15, 10 denoising steps, 8-d action; cold `load_bundle` 57 s (the load prints `load_bundle: <total> s (config, model, weights, processors, stats)`, and π0.5 prints `pi05 load: <total> s (build, read, copy)` first); statistics installed from the 8 meaningful dims of openpi's 32-wide file; both image keys present |
 | third camera convention | `right_wrist_0_rgb` omitted -> the model fills it with a -1 image and a zero mask (verified on the real pipeline: only `base_0_rgb` and `left_wrist_0_rgb` in the prepared batch) |
 | user module: states file, scene, collecting runs | pending -- Phase B (unlocked by `--record-states` on the pilot runs) |
 | `train-user` wall time, final held-out loss | pending -- Phase B |
