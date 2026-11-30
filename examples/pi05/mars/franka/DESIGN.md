@@ -532,7 +532,7 @@ tests. The reference vector is the *steering core's own*
           d = 256 ; tdim = 64 ; time_embedding = "mars"
           step_rank = null ; cross_step_rank = 0 ; additive = false
           correct_by = null
-          checkpoint = "assets/user/rotz20/user.pt"[training] steps = 3000 ; batch = 8 ; lr = 1e-3 ; val_frac = 0.1 ; seed = 0 ; log_every = 100
+[training] steps = 3000 ; batch = 8 ; lr = 1e-3 ; val_frac = 0.1 ; seed = 0 ; log_every = 100
           device = "cuda" ; val_depths = [10, 4]
 [states]  dir = "assets/states"                     # a session's --record-states NAME lands here
 [modes.mars-u]  mode = "frs" ; adapter_user = "assets/user/rotz20/user.pt"

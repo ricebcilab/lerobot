@@ -223,7 +223,9 @@ The first `fc`/`frs`/`mars-f` pass runs the same noise-free readout: the method'
 checking, and the study's `[readout] noise = 0.35` is the condition to compare methods under once the
 plumbing is right. While you push, the command is written into the chunk's initial condition; release
 and the policy acts alone. The trace's `cmd[...]` column is the served command in action units and
-`act[...]` the action. Expect a soft pull, weaker than FRS.
+`act[...]` the action. The pull follows the direction you push: `ic_gain = "action"` writes
+`(command - mean) / std`, the checkpoint's action space, into the chunk's initial condition. Step 5
+makes the same push through FRS, which is where the two are compared.
 
 ### 5. Flow reversal steering
 
@@ -885,10 +887,6 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   periods instead of 8 (1000 ms instead of 533 ms), at the cost of a longer executed prefix before
   the operator's next command is read; `[modes.*] pinned_steps` (FRS's executed reversal prefix)
   follows it up so the same prefix is pinned.
-- **`teleop --corrupted` refuses to start with a missing statistics file** — the readout's noise is
-  in action-standard-deviation units and the std comes from `assets/droid/norm_stats.json`. Plain
-  `teleop` is clean and does not need it; `--corrupted` and every shared command do. Download the
-  file as above.
 - **`train-user`/`validate-user` refuse a states file collected under a different interface** — the
   states meta records the interface's SHA-256 (the `[spacemouse]` mapping and scales, the `[command]`
   gains, `twist_length`, `deadband` and `q0`, and `[readout]`); a file from another mapping is a
