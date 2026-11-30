@@ -20,6 +20,7 @@ import torch
 import train_user
 from bridge import ARM_DIMS
 from config import Config, ReadoutConfig, SteeringConfig, TrainingConfig, UserConfig
+from interface import digest, fields
 from policy import Bundle
 from statefiles import Recorder
 from stats import CHECKPOINT_WIDTH
@@ -446,6 +447,61 @@ def test_a_states_file_without_readout_provenance_warns_once_and_trains(tmp_path
 
     assert capsys.readouterr().out.count("records no readout provenance") == 1
     assert AdapterModules.load_module(out / "user.pt")[2]["readout"]["checked"] is False
+
+
+def _interface_meta(config: Config) -> dict:
+    """The interface provenance the CLI writes into a states file, for ``config``."""
+    return {"interface": fields(config), "interface_sha256": digest(fields(config))}
+
+
+def test_a_states_file_without_interface_provenance_warns_once_and_trains(tmp_path, monkeypatch, capsys):
+    """An older file records no interface: its cues' speeds are the config's, unchecked, and the run
+    says so once, as it does for a missing readout."""
+    states = _states(tmp_path / "states" / "pilot" / "states.npz")
+    out = tmp_path / "user"
+    config = _config(states, out)
+    _fake_bundle(monkeypatch)
+
+    train_user.train(config, prompt=PROMPT, states_path=states, out=out, device="cpu")
+
+    assert capsys.readouterr().out.count("records no interface provenance") == 1
+
+
+def test_the_interface_check_wears_a_missing_digest_and_passes_a_matching_one(tmp_path):
+    """A record without the digest cannot be compared; one carrying this config's digest is this
+    config's interface."""
+    config = _config(tmp_path / "states" / "pilot", tmp_path / "user")
+    assert train_user._check_interface(config, tmp_path / "states.npz", dict(READOUT_META)) is False
+    matching = {**READOUT_META, **_interface_meta(config)}
+    assert train_user._check_interface(config, tmp_path / "states.npz", matching) is True
+
+
+def test_a_states_file_from_another_interface_is_refused_naming_the_field(tmp_path):
+    """The cues' speeds come from the file's deflections through ``[command] translation_gain`` and the
+    replay is the file's readout: a file recorded under another mapping would train another condition's
+    user module, so the trainer names the fields that changed."""
+    config = _config(tmp_path / "states" / "pilot", tmp_path / "user")
+    recorded = fields(config)
+    recorded["command"]["translation_gain"] = 0.7
+    states = _states(
+        tmp_path / "states" / "pilot" / "states.npz",
+        meta={**READOUT_META, "interface": recorded, "interface_sha256": digest(recorded)},
+    )
+    with pytest.raises(ValueError, match="another operator interface") as error:
+        train_user.train(config, prompt=PROMPT, states_path=states, out=tmp_path / "user", device="cpu")
+    message = str(error.value)
+    assert "[command] translation_gain" in message
+    assert "0.7 in the file" in message and "0.11 in the config" in message
+    assert "the cues' speeds" in message
+
+
+def test_a_worn_interface_digest_is_refused_without_a_field_list(tmp_path):
+    """A file that carries a digest but not the fields it was taken from can still be refused: the two
+    digests are named, and no field is invented."""
+    config = _config(tmp_path / "states" / "pilot", tmp_path / "user")
+    with pytest.raises(ValueError, match="another operator interface") as error:
+        train_user._check_interface(config, tmp_path / "states.npz", {"interface_sha256": "0" * 64})
+    assert "the digest" in str(error.value) and digest(fields(config)) in str(error.value)
 
 
 def test_the_weight_is_the_loops_deadband_not_the_readout_modules_default(tmp_path):

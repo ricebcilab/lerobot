@@ -17,6 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import cli
+import interface
 import numpy as np
 import pytest
 import torch
@@ -1254,6 +1255,23 @@ def test_record_states_writes_and_prints_its_file_on_every_shipped_command(comma
         assert (meta["corruption"], meta["noise"]) == (None, 0.0)
     else:
         assert meta["corruption"] == {"rotation_z_deg": 20} and meta["noise"] == 0.35
+
+
+def test_the_states_meta_records_the_interface_the_loop_ran_and_its_digest(tmp_path, capsys):
+    """A states file has to say which operator interface collected it: the SpaceMouse map, the command
+    gains and the readout the loop ran (teleop's clean one here), plus the digest a trainer compares."""
+    path = _states_config(tmp_path)
+    argv = ["teleop", "--config", str(path), "--dry-run", "--steps", "8", "--record-states", "pilot"]
+    assert cli.main(argv) == 0
+    _, meta = load(tmp_path / "states" / "pilot" / "states.npz")
+
+    recorded = meta["interface"]
+    config = load_config(path)
+    assert recorded["spacemouse"] == interface.fields(config)["spacemouse"]
+    assert recorded["command"] == interface.fields(config)["command"]
+    assert recorded["readout"] == {"corruption": None, "noise": 0.0, "seed": 0}  # teleop runs clean
+    assert meta["interface_sha256"] == interface.digest(recorded)
+    assert meta["interface_sha256"] != interface.digest_of(config)  # the clean readout is another mapping
 
 
 def test_record_states_is_refused_on_probe(capsys):

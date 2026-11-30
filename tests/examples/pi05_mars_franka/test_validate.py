@@ -15,6 +15,7 @@ from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 
 import bridge
+import interface
 import numpy as np
 import pytest
 import statefiles
@@ -489,6 +490,26 @@ def test_validate_refuses_states_from_another_readout(tmp_path):
             states_path=states,
             checkpoint=tmp_path / "user" / "user.pt",
         )
+
+
+def test_validate_refuses_states_from_another_interface(tmp_path):
+    """The validator replays the file's readout and its cues' speeds: a file from another interface is
+    refused before the checkpoint is loaded, as the trainer refuses it."""
+    config = _config(tmp_path / "states" / "pilot", tmp_path / "user")
+    recorded = interface.fields(config)
+    recorded["spacemouse"]["sign"] = (1.0, -1.0, -1.0, 1.0, 1.0, -1.0)
+    states = _states(
+        tmp_path / "states" / "pilot" / "states.npz",
+        meta={**READOUT_META, "interface": recorded, "interface_sha256": interface.digest(recorded)},
+    )
+    with pytest.raises(ValueError, match="another operator interface") as error:
+        validate.validate(
+            config,
+            prompt=PROMPT,
+            states_path=states,
+            checkpoint=tmp_path / "user" / "user.pt",
+        )
+    assert "[spacemouse] sign" in str(error.value)
 
 
 def test_validate_refuses_a_task_module_checkpoint(tmp_path):

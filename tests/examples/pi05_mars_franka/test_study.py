@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import analysis
 import cli
+import interface
 import numpy as np
 import pytest
 import study
@@ -330,6 +331,7 @@ def test_a_trial_records_one_jsonl_line_one_npz_and_the_run_provenance(tmp_path,
     assert provenance["run"] == run_dir.name
     assert provenance["config_path"] == str(path)
     assert provenance["config_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert provenance["interface_sha256"] == interface.digest_of(load_config(path))  # the block's mapping
     assert provenance["arms"] == ["autonomous", "frs"]
     assert (provenance["trials"], provenance["order"], provenance["seed"]) == (2, "shuffled", 0)
     assert provenance["max_steps"] == 2 and provenance["prompt"] == "pick the cube"

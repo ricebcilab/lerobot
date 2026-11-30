@@ -68,6 +68,7 @@ import torch
 from bridge import ARM_DIMS
 from config import Config, load_config
 from cues import cue_commands, cue_twists, magnitudes
+from interface import digest_of, fields
 from numpy.typing import NDArray
 from policy import Bundle, load_bundle, make_steering
 from stats import CHECKPOINT_WIDTH
@@ -266,6 +267,62 @@ def _check_readout(config: Config, path: Path, session: dict, q0: NDArray) -> bo
             "condition's inverse: run an experiment whose config matches the data it trains on"
         )
     return True
+
+
+def _check_interface(config: Config, path: Path, meta: dict) -> bool:
+    """Raise unless the states file's recorded operator interface is this config's; return whether it
+    could be checked.
+
+    The cues' speeds come from the file's own deflections through ``[command] translation_gain``, and
+    the trainer replays ``[readout]`` at the file's ``q0``: a file collected under another SpaceMouse
+    map, another command gain or another corruption would train the wrong condition's user module, and
+    there is no second set of cues to compare against. The CLI records the interface and its digest in
+    the npz's meta; a file without them (hand-built, or older) cannot be compared, so the config's
+    interface is used and the caller says so once -- the same rule the readout's provenance follows.
+    """
+    recorded = meta.get("interface_sha256")
+    if recorded is None:
+        return False
+    current = fields(config)
+    current_digest = digest_of(config)
+    if recorded == current_digest:
+        return True
+    problems = _interface_changes(meta.get("interface"), current) or [
+        f"the digest {recorded} vs {current_digest}"
+    ]
+    raise ValueError(
+        f"states: {path} was collected under another operator interface -- "
+        + "; ".join(problems)
+        + ". the cues' speeds and the readout replay would be another condition's: collect the states "
+        "again with this config, or point [user] states at the session this config ran"
+    )
+
+
+def _interface_changes(recorded: dict | None, current: dict) -> list[str]:
+    """The interface fields that differ, as ``[section] field: file vs config``; [] when the record is absent."""
+    if not isinstance(recorded, dict):
+        return []
+    changes = []
+    for section, names in current.items():
+        old = recorded.get(section)
+        for name, value in names.items():
+            was = old.get(name) if isinstance(old, dict) else None
+            if was != value:
+                changes.append(f"[{section}] {name}: {was!r} in the file vs {value!r} in the config")
+    return changes
+
+
+_UNCHECKED = {
+    "readout": "its readout is the config's [readout]",
+    "interface": "its interface is the config's [spacemouse]/[command]/[readout]",
+}
+"""What a file without this provenance is trained against, per check: the config's value, unchecked."""
+
+
+def _warn_unchecked(path: Path, what: str, checked: bool) -> None:
+    """Say once that a states file without this provenance is used as the config's, unchecked."""
+    if not checked:
+        print(f"warning: {path} records no {what} provenance; {_UNCHECKED[what]}, unchecked", flush=True)
 
 
 def _raw_batch(row: dict, prompt: str) -> dict:
@@ -582,11 +639,8 @@ def train(config: Config, *, prompt: str, states_path: Path, out: Path, device: 
     arrays, session = statefiles.load(path)
     rows = _rows(arrays)
     checked = _check_readout(config, path, session, arrays["q0"])
-    if not checked:
-        print(
-            f"warning: {path} records no readout provenance; its readout is the config's [readout], unchecked",
-            flush=True,
-        )
+    _warn_unchecked(path, "readout", checked)
+    _warn_unchecked(path, "interface", _check_interface(config, path, session))
     device = str(config.training.device if device is None else device)
     torch.manual_seed(config.training.seed)
     split_rng = np.random.default_rng([config.training.seed, 0])

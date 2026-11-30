@@ -269,11 +269,8 @@ def validate(
     arrays, session = statefiles.load(path)
     rows = train_user._rows(arrays)
     checked = train_user._check_readout(config, path, session, arrays["q0"])
-    if not checked:
-        print(
-            f"warning: {path} records no readout provenance; its readout is the config's [readout], unchecked",
-            flush=True,
-        )
+    train_user._warn_unchecked(path, "readout", checked)
+    train_user._warn_unchecked(path, "interface", train_user._check_interface(config, path, session))
     checkpoint = _user_checkpoint(checkpoint)
     device = _device(config)
     user, meta = _user_module(checkpoint, device)

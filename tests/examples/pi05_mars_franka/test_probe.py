@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import types
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +31,10 @@ from station import StationManifest
 
 EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples" / "pi05" / "mars" / "franka"
 SHIPPED = EXAMPLE_DIR / "configs" / "franka.toml"
+
+SHIPPED_ACTION_STD = [0.4528, 0.7864, 0.4476, 0.8606, 0.6470, 0.6544, 0.7480]
+"""The shipped study's action std in the seven command dims (assets/droid/norm_stats.json, gitignored);
+the fabricated file below pins it, so the calibration's expected lines are the shipped session's."""
 
 ARM = "follower"
 ACTION_KEYS = (f"{ARM}/joint_velocity", f"{ARM}/gripper_position")
@@ -75,6 +80,33 @@ def _stats_file(tmp_path: Path) -> Path:
     }
     path.write_text(json.dumps({"norm_stats": payload}), encoding="utf-8")
     return path
+
+
+def _shipped_stats_file(tmp_path: Path) -> Path:
+    """A norm_stats.json carrying the shipped study's action std, so the calibration is literal.
+
+    ``assets/droid/norm_stats.json`` is gitignored and absent on a fresh clone; every test file the repo
+    could not depend on a real asset, so this one is fabricated from the shipped std and the calibration
+    below is the shipped config with this scale.
+    """
+    q01, q99 = np.zeros(CHECKPOINT_WIDTH), np.zeros(CHECKPOINT_WIDTH)
+    q01[:7] = [-value for value in SHIPPED_ACTION_STD]
+    q99[:7] = SHIPPED_ACTION_STD
+    q01[7], q99[7] = 0.0, 1.0  # the gripper dim stays meaningful (not a zero pad) and is not measured
+    group = {"mean": [0.0] * CHECKPOINT_WIDTH, "std": [1.0] * CHECKPOINT_WIDTH}
+    path = tmp_path / "norm_stats.json"
+    payload = {
+        "state": {**group, "q01": q01.tolist(), "q99": q99.tolist()},
+        "actions": {**group, "q01": q01.tolist(), "q99": q99.tolist()},
+    }
+    path.write_text(json.dumps({"norm_stats": payload}), encoding="utf-8")
+    return path
+
+
+def _shipped_with_stats(tmp_path: Path):
+    """The shipped config, its gitignored statistics file replaced by the fabricated one."""
+    shipped = load_config(SHIPPED)
+    return replace(shipped, policy=replace(shipped.policy, stats=_shipped_stats_file(tmp_path)))
 
 
 def _config_text(stats_path: Path | None = None, q0: str = "[0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7]") -> str:
@@ -461,7 +493,7 @@ def test_the_configuration_section_prints_its_numbers_from_a_temp_config(tmp_pat
         bridge.matrix6_from_spec(config.readout.corruption), q0, config.command.twist_length
     )
     norm = float(np.linalg.norm(matrix7, 2))
-    assert sum(line.startswith("  [") for line in lines) == 7  # the seven rows: the session's F7
+    assert sum(line.startswith("  [") and line[3] in "+-" for line in lines) == 7  # F7's seven rows
     assert f"||F7||2 = {norm:.4f}" in text
     assert f"gain: {1.0 / norm:.4f} (auto = 1/||F7||2)" in text
     sigma = config.readout.noise * stats_module.action_std(config.policy.stats)
@@ -527,6 +559,83 @@ def test_the_shipped_config_pins_the_session_reset_pose_and_turns_the_tare_on():
     assert failures == 0
     assert "q0: [+0.010 -0.629 -0.002 -2.511 -0.010 +1.906 +0.007] (from [command] q0)" in text
     assert "fc=flow_control(tau 8, lam 1, ic_gain action)" in text
+
+
+# ---------------------------------------------------------------- the command calibration
+
+
+def test_the_calibration_block_prints_the_shipped_full_deflection_scales(tmp_path):
+    """What the operator's tuning does to the command: a full +x push serves 0.599 action units and
+    +rz 0.229, against the 0.623 noise floor -- the interface as a signal-to-noise ratio, at q0."""
+    config = _shipped_with_stats(tmp_path)
+    lines, failures, unavailable = probe.configuration_section(config, SHIPPED, None, None)
+    text = "\n".join(lines)
+    assert unavailable is None and failures == 0
+    assert (
+        "  command calibration at q0 (full deflection, action units; noise floor 0.623 = 0.35 x action std):"
+        in text
+    )
+    assert "    axis  intent  served  SNR" in text
+    assert "    +x    0.858   0.599   0.96" in text
+    assert "    -x    0.858   0.599   0.96" in text
+    assert "    +y    0.553   0.430   0.69" in text
+    assert "    +z    0.707   0.510   0.82" in text
+    assert "    +rx   0.329   0.238   0.38" in text
+    assert "    +ry   0.419   0.303   0.49" in text
+    assert "    +rz   0.317   0.229   0.37" in text
+    assert sum(line.startswith("    +") or line.startswith("    -") for line in lines) == 12
+    # The calibration is measured in action units, so it sits after the noise sigma it is scaled by.
+    assert lines.index(next(line for line in lines if line.startswith("noise sigma"))) < lines.index(
+        next(line for line in lines if line.startswith("  command calibration"))
+    )
+
+
+def test_the_calibration_warns_when_the_best_full_push_is_at_the_interface_noise(tmp_path):
+    """The shipped, boundary case: every push's SNR is below 1.5, so the warning says the shared modes
+    cannot see the intent above the jitter. It is advisory: no check failed."""
+    config = _shipped_with_stats(tmp_path)
+    lines, failures, _ = probe.configuration_section(config, SHIPPED, None, None)
+    text = "\n".join(lines)
+    assert failures == 0
+    assert not any(line.startswith("[FAIL]") for line in lines)
+    assert (
+        "  [WARN] a full push is at or under the interface noise (best SNR 0.96): the shared modes cannot see"
+        in text
+    )
+    assert (
+        "    intent above the jitter; lower [readout] noise or raise [command] gains, and record the choice."
+        in text
+    )
+
+
+def test_the_calibration_is_skipped_with_one_info_line_when_it_cannot_be_measured(tmp_path):
+    """No q0 (a station-less session with ``[]``) or no noise scale (a missing statistics file) leaves
+    the command's scale unmeasured: one ``[INFO]`` line, not a fabricated block or a failure."""
+    (tmp_path / "q0").mkdir()
+    (tmp_path / "stats").mkdir()
+    no_q0 = load_config(_write(tmp_path / "q0", _config_text(_shipped_stats_file(tmp_path), q0="[]")))
+    lines, _, _ = probe.configuration_section(no_q0, None, None, ImportError("no c3po"))
+    text = "\n".join(lines)
+    assert sum(line.startswith("[INFO] command calibration") for line in lines) == 1
+    assert "no q0" in text and "command calibration at q0" not in text
+
+    no_stats = load_config(_write(tmp_path / "stats", _config_text(tmp_path / "absent.json")))
+    lines, _, _ = probe.configuration_section(no_stats, None, None, None)
+    assert sum(line.startswith("[INFO] command calibration") for line in lines) == 1
+    assert "noise scale is unavailable" in "\n".join(lines)
+
+
+def test_the_noise_floor_prints_as_off_when_the_readout_has_no_noise(tmp_path):
+    """With ``[readout] noise = 0.0`` there is no floor: the block still shows the pushes' scale and
+    says so, and the warning has nothing to compare."""
+    text = _config_text(q0="[0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7]").replace("noise = 0.2", "noise = 0.0")
+    config = load_config(_write(tmp_path, text))
+    lines, failures, _ = probe.configuration_section(config, None, None, None)
+    joined = "\n".join(lines)
+    assert failures == 0
+    assert "  command calibration at q0 (full deflection, action units; noise floor off):" in joined
+    assert "    +x    " in joined and lines[-1].split()[-1] == "off"
+    assert "[WARN]" not in joined
 
 
 # ---------------------------------------------------------------- the command

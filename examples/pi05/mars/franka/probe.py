@@ -10,6 +10,12 @@ even when a later step of that section fails (the session lost the checkpoint fa
 step raised after collecting them; the section now returns its lines with the failure). And an
 unexpected exception prints its traceback: a diagnostic must not swallow the stack.
 
+The configuration section ends with the command calibration: the twelve full deflections' intent and
+served command in action units, and each one's ratio to the fixed noise floor. That is what the
+operator's tuning does to the signal-to-noise ratio, which the shipped mapping sets at the boundary --
+a full +x push rises 0.96 sigma above the noise, so the section warns rather than passing a scale it
+cannot prove.
+
 The SpaceMouse section answers the question the session exposed: a 3Dconnexion device can expose five
 hidraw nodes for one mouse and only one carries the reports, and the six axes can arrive in one of two
 layouts. It prints every 3Dconnexion node's ``HID_NAME`` and report-descriptor size, tallies every
@@ -40,8 +46,9 @@ from pathlib import Path
 
 import bridge
 import numpy as np
+import readout
 import stats
-from bridge import ARM_DIMS
+from bridge import ARM_DIMS, TWIST_DIMS
 from config import Config, load_config
 from numpy.typing import NDArray
 from station import observation_batch
@@ -76,6 +83,13 @@ STEER_DUMMY_COUNTS = 0.05
 steering core takes its steered path (FRS's reversal) instead of the unsteered one, and small enough to
 be irrelevant -- nothing is sent."""
 
+QUIET_SNR = 1.5
+"""The best full-deflection SNR below which the interface's command is inside its own noise: a full push
+then rises less than 1.5 sigma above ``[readout]`` noise, and the shipped interface's 0.96 does."""
+
+_TWIST_AXES = ("x", "y", "z", "rx", "ry", "rz")
+"""The twist's six axes in order: the first three take ``translation_gain``, the last three rotation."""
+
 
 def _error(error: BaseException | None) -> str:
     message = str(error).strip() if error is not None else ""
@@ -105,6 +119,88 @@ def _check(lines: list[str], passed: bool, label: str, detail: str = "") -> int:
 def _unavailable(lines: list[str], reason: str) -> Report:
     lines.append(f"[UNAVAILABLE] {reason}")
     return lines, 0, reason
+
+
+@dataclass(frozen=True)
+class Push:
+    """One full-deflection push's command scale in action units, and its ratio to the noise floor."""
+
+    label: str
+    intent_norm: float
+    served_norm: float
+    snr: float | None  # None when [readout] noise is 0: there is no floor to compare against
+
+
+def deflection_pushes(config: Config, q0: NDArray, settled: readout.Readout) -> list[Push]:
+    """The twelve full-deflection pushes: ``||intent||``, ``||served||`` and ``SNR`` in action units.
+
+    A push is the twist a full deflection makes on one axis. ``intent`` is the operator's command the
+    bridge serves (``bridge.operator_command``), ``served`` is the readout's own formula at the session's
+    ``F`` and gain with no noise draw (``bridge.readout``), and the floor is ``||sigma7||``.
+    """
+    sigma7 = settled.sigma7
+    floor = 0.0 if sigma7 is None else float(np.linalg.norm(sigma7))
+    pushes = []
+    for label, twist in _full_deflection_twists(config):
+        intent = bridge.operator_command(twist, q0, config.command.twist_length)
+        served = bridge.readout(intent, settled.matrix7, None, settled.gain)
+        served_norm = float(np.linalg.norm(served))
+        pushes.append(
+            Push(
+                label, float(np.linalg.norm(intent)), served_norm, None if not floor else served_norm / floor
+            )
+        )
+    return pushes
+
+
+def _full_deflection_twists(config: Config) -> list[tuple[str, NDArray]]:
+    """The twelve twists: the translation gain on ±x/±y/±z and the rotation gain on ±rx/±ry/±rz."""
+    twists = []
+    for axis, name in enumerate(_TWIST_AXES):
+        gain = config.command.translation_gain if axis < 3 else config.command.rotation_gain
+        for label, sign in (("+", 1.0), ("-", -1.0)):
+            twist = np.zeros(TWIST_DIMS)
+            twist[axis] = sign * float(gain)
+            twists.append((f"{label}{name}", twist))
+    return twists
+
+
+def command_calibration(config: Config, q0: NDArray | None, action_std: NDArray | None) -> list[str]:
+    """The command-calibration block, or one ``[INFO]`` line when it cannot be measured.
+
+    ``q0`` and the statistics' per-dim ``action_std`` are what the command's scale and the noise floor
+    need; either missing leaves the scale unmeasured, which the probe reports rather than guesses.
+    """
+    if q0 is None:
+        return ["[INFO] command calibration: no q0, so a full deflection has no command to measure"]
+    if action_std is None and config.readout.noise:
+        return ["[INFO] command calibration: the noise scale is unavailable, so there is no floor to compare"]
+    settled = readout.resolve(config, q0=q0, action_std7=action_std)
+    pushes = deflection_pushes(config, q0, settled)
+    lines = [
+        f"  command calibration at q0 (full deflection, action units; noise floor {_floor(config, settled)}):",
+        "    axis  intent  served  SNR",
+    ]
+    for push in pushes:
+        snr = "off" if push.snr is None else f"{push.snr:.2f}"
+        lines.append(f"    {push.label:<6}{push.intent_norm:<8.3f}{push.served_norm:<8.3f}{snr}")
+    best = max((push.snr for push in pushes if push.snr is not None), default=None)
+    if best is not None and best < QUIET_SNR:
+        lines.append(
+            f"  [WARN] a full push is at or under the interface noise (best SNR {best:.2f}): "
+            "the shared modes cannot see"
+        )
+        lines.append(
+            "    intent above the jitter; lower [readout] noise or raise [command] gains, and record the choice."
+        )
+    return lines
+
+
+def _floor(config: Config, settled: readout.Readout) -> str:
+    """The noise floor's text: ``0.623 = 0.35 x action std``, or ``off`` when the noise is off."""
+    if settled.sigma7 is None:
+        return "off"
+    return f"{float(np.linalg.norm(settled.sigma7)):.3f} = {config.readout.noise:g} x action std"
 
 
 def configuration_section(
@@ -180,16 +276,19 @@ def configuration_section(
         hi(f"gain: {1.0 / float(np.linalg.norm(matrix7, 2)):.4f} (auto = 1/||F7||2)")
     if not ro.noise:
         hi("noise sigma: off (readout.noise 0.0)")
+        action_std = None
     else:
         try:
-            sigma = ro.noise * stats.action_std(pol.stats)
+            action_std = stats.action_std(pol.stats)
         except (OSError, ValueError) as error:
             hi(f"[INFO] noise sigma: cannot be scaled: {_error(error)}; the loop refuses noise")
+            action_std = None
         else:
             hi(
                 f"noise sigma (8 dims: 7 command dims + gripper; the loop's noise is the first "
-                f"{ARM_DIMS}): {_vec(sigma)} ({ro.noise:g} x action std)"
+                f"{ARM_DIMS}): {_vec(ro.noise * action_std)} ({ro.noise:g} x action std)"
             )
+    lines.extend(command_calibration(config, q0, action_std))
     return lines, 0, None
 
 
