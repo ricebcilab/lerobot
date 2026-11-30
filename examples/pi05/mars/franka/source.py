@@ -12,25 +12,27 @@ a test can import and exercise them without the loop, c3po or torch. lerobot is 
 this module must not.
 
 **Which node carries the motion.** A 3Dconnexion SpaceMouse shows up as several hidraw nodes for one
-device (the session saw five: ``hidraw3``, ``hidraw5``-``hidraw8`` under vendor 256F), and on this base
-only one of them delivered translation reports — ``/dev/hidraw8``; the first by name (``hidraw3``) was
-silent. So the source does not take the first 3Dconnexion node it finds: with no ``path`` it opens
-every candidate, waits at most ``MOTION_SECONDS`` for a translation report
-(``SpaceMouseReader.motion_reports``), keeps the first node that delivers one, and raises
-:class:`FileNotFoundError` naming every candidate when none does. ``path`` in ``[spacemouse]`` pins the
-node and skips the search. The chosen node is ``SpaceMouseSource.path`` and the run header prints it.
+device (the receiver exposes five under vendor 256F), and only one of them delivers translation
+reports. The node numbering also changes across boots: on 2026-11-30 the motion node had moved from
+``/dev/hidraw8`` to ``/dev/hidraw7`` and ``/dev/hidraw8`` was another device. So the source does not
+take the first 3Dconnexion node it finds and does not trust a pinned one blindly: with no ``path`` it
+opens every candidate from :func:`spacemouse_nodes`, keeps every reader, and uses the first node whose
+``SpaceMouseReader.motion_reports`` is above zero — selecting lazily, because the device sends no
+report while the stick is at rest, and returning with no selection rather than failing. With ``path``
+the one candidate is checked first: its sysfs uevent must be a 3Dconnexion device, or the constructor
+raises :class:`FileNotFoundError` naming the node's HID id and the 3Dconnexion nodes it found. The
+selected node is ``SpaceMouseSource.path`` (``None`` until one reports) and the run header prints it.
 
 **Tare.** A sensor has a rest offset: the session measured ``x = +0.154`` with the stick released, and
 subtracting that offset is what makes "stick at rest" mean a zero command. With ``tare`` (the
-``[spacemouse] tare`` default, ``True``) the source captures the six-vector once at start — after the
-node has delivered its first translation report and after the mapped reading has stayed unchanged for
+``[spacemouse] tare`` default, ``True``) the source captures the six-vector once at start — after a
+node has delivered a translation report and after the mapped reading has stayed unchanged for
 ``SETTLE_SECONDS`` (the stick is at rest; a stick that keeps moving is captured where it is at the
-deadline) — and subtracts that six-vector from every later reading, clipped to [-1, 1]. The device
-sends a translation report only when the stick changes, so a stick already at rest may never report:
-the capture waits at most ``TARE_SECONDS`` and then assumes a zero offset, because a reading that
-never arrives is the reading zero. ``describe()`` says which happened. The offset is a property of the
-device, not of the session: the probe prints it (``rest six-vector``) and it should be stable across
-sessions; ``tare = false`` reads the device untared.
+deadline) — and subtracts that six-vector from every later reading, clipped to [-1, 1]. A stick
+already at rest may never report: the capture waits at most ``TARE_SECONDS`` and then assumes a zero
+offset, because a reading that never arrives is the reading zero. ``describe()`` says which happened.
+The offset is a property of the device, not of the session: the probe prints it (``rest six-vector``)
+and it should be stable across sessions; ``tare = false`` reads the device untared.
 """
 
 from __future__ import annotations
@@ -48,8 +50,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 MOTION_SECONDS = 1.0
-"""How long the node search waits for a translation report: one second is far longer than the device's
-report period, and short enough that a silent node is skipped without a noticeable start-up delay."""
+"""How long the constructor waits for a first translation report before it returns with no selection:
+one second is far longer than the device's report period, and short enough that a resting stick is
+not a visible start-up delay. Selection stays lazy after that; the source does not raise."""
 
 SETTLE_SECONDS = 0.5
 """The tare capture: the mapped reading must stay unchanged this long before it is taken as the rest
@@ -87,6 +90,23 @@ def _vector(values: Sequence[float]) -> str:
     return "[" + " ".join(f"{float(value):+.3f}" for value in values) + "]"
 
 
+def _uevent(node: str, sysfs: Path) -> str:
+    """A hidraw node's uevent lines; "" when sysfs does not have the node (unplugged, not Linux)."""
+    try:
+        return (sysfs / Path(node).name / "device" / "uevent").read_text()
+    except OSError:
+        return ""
+
+
+def _uevent_field(uevent: str, name: str) -> str | None:
+    """One ``NAME=value`` line of a uevent, or None when it is absent."""
+    prefix = f"{name}="
+    for line in uevent.splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix) :].strip()
+    return None
+
+
 def spacemouse_nodes(
     hid_id: str | None = None,
     *,
@@ -107,29 +127,44 @@ def spacemouse_nodes(
     root = HIDRAW_SYSFS if sysfs is None else Path(sysfs)
     nodes = []
     for sysdir in sorted(root.glob("hidraw*")):
-        try:
-            uevent = (sysdir / "device" / "uevent").read_text()
-        except OSError:
+        uevent = _uevent(f"/dev/{sysdir.name}", root)
+        if not uevent:
             continue
         if (hid_id in uevent) if hid_id is not None else module._is_3dconnexion(uevent):  # noqa: SLF001
             nodes.append(f"/dev/{sysdir.name}")
     return nodes
 
 
-class SpaceMouseSource:
-    """A 3Dconnexion SpaceMouse as a :class:`DeflectionSource`: the node that carries motion, tared.
+def _pinned_node(node: str, module: object, sysfs: Path) -> None:
+    """Refuse a pinned node whose uevent is not a 3Dconnexion device: a pin rots across boots."""
+    uevent = _uevent(node, sysfs)
+    if uevent and module._is_3dconnexion(uevent):  # noqa: SLF001
+        return
+    found = spacemouse_nodes(module=module, sysfs=sysfs)
+    hid_id = _uevent_field(uevent, "HID_ID")
+    kind = f"HID id {hid_id}" if hid_id else "no readable HID id"
+    raise FileNotFoundError(
+        f"[spacemouse] path {node!r} has {kind}, which is not a 3Dconnexion device; the 3Dconnexion "
+        f"nodes are {', '.join(found) if found else 'none'}. The receiver's node numbering moves "
+        'across boots: set [spacemouse] path = "" to search, or pin one of those nodes.'
+    )
 
-    ``path`` pins the hidraw node (``[spacemouse] path``); without it the nodes are searched in sysfs
-    order and the first that delivers a translation report within ``MOTION_SECONDS`` is used, because
-    one device can expose several nodes and only one of them reports. ``hid_id`` filters the search to
-    one device (`SPACEMOUSE_HID_ID`'s form). If no node delivers motion the constructor raises
-    :class:`FileNotFoundError` naming every candidate; it never silently takes a silent node.
+
+class SpaceMouseSource:
+    """A 3Dconnexion SpaceMouse as a :class:`DeflectionSource`: the node that reports, tared.
+
+    ``path`` pins the hidraw node (``[spacemouse] path``); the pin is checked against sysfs before it
+    is opened, because the numbering moves across boots. Without it the nodes are opened in sysfs
+    order and used lazily: the first whose reader delivers a translation report is selected, and until
+    one does, ``deflection()`` is zeros. ``hid_id`` filters the search to one device
+    (``SPACEMOUSE_HID_ID``'s form). The constructor raises :class:`FileNotFoundError` only when no
+    candidate can be opened (or a pin is not a 3Dconnexion node); a resting stick is not an error.
 
     ``full_scale``/``rotation_full_scale``/``source``/``sign``/``gain`` map the six device channels:
     the source permutation, the sign flips and the per-channel gain. With ``tare`` the source captures
     the rest six-vector at start (``rest``) and subtracts it from every later reading, clipped to
     [-1, 1]; see the module docstring for the capture rule. ``describe()`` is the run header's line:
-    the node it took and whether and how it tared.
+    the node it took (or the candidates still being watched) and whether and how it tared.
 
     ``nodes``/``motion_seconds``/``settle_seconds``/``tare_seconds``/``poll_seconds`` are the search
     and capture knobs (the defaults are the hardware's; a test shortens them).
@@ -166,30 +201,16 @@ class SpaceMouseSource:
         self._tare_seconds = float(tare_seconds)
         self._poll_seconds = float(poll_seconds)
         self._closed = False
+        self._twists: dict[str, object] = {}
+        self._candidates: list[str] = []
+        self.path: str | None = None
         self.rest: NDArray | None = None
         self.rest_assumed_zero = False
 
         if path is not None:
-            self.path = str(path)
-            try:
-                self._twist = self._open(self.path)
-            except OSError as error:
-                raise FileNotFoundError(
-                    f"[spacemouse] path {self.path!r} cannot be opened: {error}"
-                ) from error
+            self._pin(str(path))
         else:
-            candidates = (
-                [str(node) for node in nodes]
-                if nodes is not None
-                else spacemouse_nodes(hid_id or None, module=mouse)
-            )
-            if not candidates:
-                wanted = f" (HID id {hid_id})" if hid_id else ""
-                raise FileNotFoundError(
-                    f"No 3Dconnexion hidraw node found{wanted} under {HIDRAW_SYSFS}: is the SpaceMouse "
-                    "plugged in, and is the udev rule that makes its nodes readable installed?"
-                )
-            self.path, self._twist = self._choose(candidates)
+            self._search(hid_id, nodes)
         if self._tare:
             self.rest = self._capture_rest()
 
@@ -205,67 +226,83 @@ class SpaceMouseSource:
             rotation_full_scale=self._rotation_full_scale,
         )
 
-    def _choose(self, candidates: Sequence[str]) -> tuple[str, object]:
-        """The first candidate that delivers a translation report within the bounded wait.
+    def _pin(self, path: str) -> None:
+        """One checked candidate, selected at once: a pinned node needs no report to be chosen."""
+        _pinned_node(path, self._module, HIDRAW_SYSFS)
+        self._candidates = [path]
+        try:
+            self._twists[path] = self._open(path)
+        except OSError as error:
+            raise FileNotFoundError(f"[spacemouse] path {path!r} cannot be opened: {error}") from error
+        self.path = path
 
-        Every candidate is opened (one reader thread each), the nodes are polled in order until the
-        deadline, and the node not taken are closed; if none reports, every candidate is named in the
-        FileNotFoundError, because taking the first silent node is exactly the session's failure.
-        """
-        twists, unreadable = {}, {}
+    def _search(self, hid_id: str | None, nodes: Sequence[str] | None) -> None:
+        """Every candidate opened and kept; the constructor's bounded wait only selects early."""
+        candidates = (
+            [str(node) for node in nodes]
+            if nodes is not None
+            else spacemouse_nodes(hid_id or None, module=self._module)
+        )
+        if not candidates:
+            wanted = f" (HID id {hid_id})" if hid_id else ""
+            raise FileNotFoundError(
+                f"No 3Dconnexion hidraw node found{wanted} under {HIDRAW_SYSFS}: is the SpaceMouse "
+                "plugged in, and is the udev rule that makes its nodes readable installed?"
+            )
+        self._candidates = candidates
+        unreadable = {}
         for candidate in candidates:
             try:
-                twists[candidate] = self._open(candidate)
+                self._twists[candidate] = self._open(candidate)
             except OSError as error:  # not readable by this user: say so, keep trying the others
                 unreadable[candidate] = error
-        if not twists:
+        if not self._twists:
             details = "; ".join(f"{node}: {error}" for node, error in unreadable.items())
             raise FileNotFoundError(f"No 3Dconnexion node could be opened ({details})")
-        chosen = None
-        try:
-            deadline = time.monotonic() + self._motion_seconds
-            while chosen is None:
-                for candidate in candidates:
-                    twist = twists.get(candidate)
-                    if twist is not None and twist.reader.motion_reports > 0:
-                        chosen = candidate
-                        break
-                if chosen is not None or time.monotonic() >= deadline:
-                    break
-                time.sleep(self._poll_seconds)
-            if chosen is None:
-                details = ", ".join(candidates)
-                if unreadable:
-                    details += f" (unreadable: {', '.join(unreadable)})"
-                raise FileNotFoundError(
-                    f"No 3Dconnexion node delivered a translation report within "
-                    f"{self._motion_seconds:g} s: tried {details}. Move the stick while the session "
-                    "starts, or pin the node with [spacemouse] path."
-                )
-            return chosen, twists[chosen]
-        finally:
-            for candidate, twist in twists.items():
-                if candidate != chosen:
-                    twist.close()
+        self._wait_for_reporting(self._motion_seconds)
+
+    def _wait_for_reporting(self, seconds: float) -> bool:
+        """Wait up to ``seconds`` for a node that has reported, and select it; False when none did."""
+        deadline = time.monotonic() + seconds
+        while True:
+            node = self._first_reporting()
+            if node is not None:
+                self.path = self.path or node
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(self._poll_seconds)
+
+    def _first_reporting(self) -> str | None:
+        """The first opened candidate whose reader has delivered a translation report."""
+        for node in self._candidates:
+            twist = self._twists.get(node)
+            if twist is not None and twist.reader.motion_reports > 0:
+                return node
+        return None
+
+    def _selected(self):
+        """The twist to read: the selected node, or the first that has reported by now."""
+        if self.path is None:
+            self.path = self._first_reporting()
+        return None if self.path is None else self._twists[self.path]
 
     def _capture_rest(self) -> NDArray:
         """The rest six-vector: the mapped reading after reports arrive and the stick has settled.
 
-        Waits up to ``tare_seconds`` for the node's first translation report, then requires the
-        mapped six-vector to stay exactly unchanged for ``settle_seconds`` (a stick held still counts,
-        but the operator is told to release it) and captures it; a reading that never settles is
-        captured where it is at the deadline. A node that never reports gets a zero offset: the device
-        sends a translation report only when the stick changes, so a stick at rest is silent, and the
-        reading that never arrived is the reading zero. The capture is after the device's zeroing
-        reports have stopped: the rest offset is what the stick reads when released, not zeros.
+        Waits up to ``tare_seconds`` for any node's first translation report (which also selects it),
+        then requires the mapped six-vector to stay exactly unchanged for ``settle_seconds`` (a stick
+        held still counts, but the operator is told to release it) and captures it; a reading that
+        never settles is captured where it is at the deadline. A stick that never reports gets a zero
+        offset: the device sends a translation report only when the stick changes, so a stick at rest
+        is silent, and the reading that never arrived is the reading zero. The capture is after the
+        device's zeroing reports have stopped: the rest offset is what the stick reads when released,
+        not zeros.
         """
-        reader = self._twist.reader
         deadline = time.monotonic() + self._tare_seconds
-        while reader.motion_reports == 0:
-            if time.monotonic() >= deadline:
-                self.rest_assumed_zero = True
-                return np.zeros(TWIST_DIMS)
-            time.sleep(self._poll_seconds)
+        if not self._wait_for_reporting(self._tare_seconds):
+            self.rest_assumed_zero = True
+            return np.zeros(TWIST_DIMS)
         rest = self._mapped()
         stable_since = time.monotonic()
         while time.monotonic() < deadline:
@@ -280,8 +317,14 @@ class SpaceMouseSource:
         return rest
 
     def _mapped(self) -> NDArray:
-        """The reader's latest six channels in the twist's axes, after the sign and the gain."""
-        raw = np.asarray([*self._twist.reader.axes, *self._twist.reader.rotation], dtype=np.float64)
+        """The selected reader's six channels in the twist's axes, after the sign and the gain.
+
+        Before a node has reported there is no reading: the six channels are zeros.
+        """
+        twist = self._selected()
+        if twist is None:
+            return np.zeros(TWIST_DIMS)
+        raw = np.asarray([*twist.reader.axes, *twist.reader.rotation], dtype=np.float64)
         return (
             raw[np.asarray(self._source, dtype=np.intp)]
             * np.asarray(self._sign, dtype=np.float64)
@@ -298,9 +341,11 @@ class SpaceMouseSource:
         return np.clip(six, -1.0, 1.0)
 
     def gripper(self) -> bool:
-        """True while the gripper is latched closed; each button press toggles the latch."""
-        if self._twist.reader.take_press():
-            self._closed = not self._closed
+        """True while the gripper is latched closed; a press on any opened node toggles the latch."""
+        for twist in self._twists.values():
+            if twist.reader.take_press():
+                self._closed = not self._closed
+                break
         return self._closed
 
     @property
@@ -313,7 +358,13 @@ class SpaceMouseSource:
         self._closed = False
 
     def describe(self) -> str:
-        """The run header's line: the node it took, and whether and how it tared."""
+        """The run header's line: the node it took (or the candidates still watched), and the tare."""
+        if self.path is None:
+            count = len(self._candidates)
+            detail = "no translation report yet, the first to report is used"
+            if self._tare and self.rest_assumed_zero:
+                detail += "; rest assumed zero: the node has not reported"
+            return f"{', '.join(self._candidates)} ({count} candidate{'s' if count != 1 else ''}; {detail})"
         if not self._tare:
             return f"{self.path} (tare off)"
         if self.rest_assumed_zero:
@@ -321,7 +372,9 @@ class SpaceMouseSource:
         return f"{self.path} (tare on, rest offset {_vector(self.rest)})"
 
     def close(self) -> None:
-        self._twist.close()
+        """Close every opened node: the source may hold a reader it never selected."""
+        for twist in self._twists.values():
+            twist.close()
 
 
 class FakeSource:

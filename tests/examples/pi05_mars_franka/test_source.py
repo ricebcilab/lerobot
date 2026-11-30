@@ -23,7 +23,27 @@ from source import FakeSource, SpaceMouseSource, spacemouse_nodes
 
 EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples" / "pi05" / "mars" / "franka"
 
-FAST = {"motion_seconds": 0.02, "settle_seconds": 0.0, "tare_seconds": 0.2, "poll_seconds": 0.001}
+FAST = {"motion_seconds": 0.02, "settle_seconds": 0.0, "tare_seconds": 0.02, "poll_seconds": 0.001}
+
+SPACEMOUSE_UEVENT = (
+    "DRIVER=hid-generic\nHID_ID=0003:0000256F:0000C652\nHID_NAME=3Dconnexion Universal Receiver\n"
+)
+OTHER_UEVENT = "DRIVER=hid-generic\nHID_ID=0003:000030FA:00002031\nHID_NAME=Some other device\n"
+
+
+def _sysfs(tmp_path: Path, uevents: dict[str, str]) -> Path:
+    """A fake /sys/class/hidraw: one uevent per node path."""
+    root = tmp_path / "hidraw"
+    for node, uevent in uevents.items():
+        device = root / Path(node).name / "device"
+        device.mkdir(parents=True)
+        (device / "uevent").write_text(uevent)
+    return root
+
+
+def _pin(monkeypatch, tmp_path: Path, *nodes: str, uevent: str = SPACEMOUSE_UEVENT) -> None:
+    """Give the pinned node(s) a sysfs uevent: a pinned path is checked before it is opened."""
+    monkeypatch.setattr(source_module, "HIDRAW_SYSFS", _sysfs(tmp_path, dict.fromkeys(nodes, uevent)))
 
 
 class _FakeReader:
@@ -68,6 +88,7 @@ def _install(monkeypatch, specs: dict) -> list:
 
     module = types.ModuleType("lerobot.teleoperators.spacemouse.teleop_spacemouse")
     module.SpaceMouseTwist = FakeTwist
+    module._is_3dconnexion = lambda uevent: "0000256F" in uevent  # noqa: SLF001
     monkeypatch.setitem(sys.modules, "lerobot.teleoperators.spacemouse.teleop_spacemouse", module)
     return built
 
@@ -110,21 +131,49 @@ def test_the_fake_source_describes_itself_for_the_run_header():
 # ---------------------------------------------------------------- the node search
 
 
-def test_an_explicit_path_wins_over_the_search(monkeypatch):
+def test_an_explicit_path_wins_over_the_search(monkeypatch, tmp_path):
     """``[spacemouse] path`` pins the node: no other candidate is opened and no motion is required."""
+    _pin(monkeypatch, tmp_path, "/dev/hidraw3")
     built = _install(monkeypatch, {"/dev/hidraw3": {"motion": 0}})
     source = _spacemouse(path="/dev/hidraw3", nodes=["/dev/hidraw8"], tare=False)
     assert source.path == "/dev/hidraw3"
     assert [twist.path for twist in built] == ["/dev/hidraw3"]
+    assert "/dev/hidraw3" in source.describe()
     source.close()
     assert built[0].closed
+
+
+def test_a_pinned_path_that_is_not_3dconnexion_is_refused_naming_the_id_and_the_nodes(monkeypatch, tmp_path):
+    """The pin rots across boots: 2026-11-30's /dev/hidraw8 became a 0003:000030FA device. A pinned
+    node is checked against its uevent before it is opened, and the error says which nodes are the
+    mouse."""
+    built = _install(monkeypatch, {})
+    root = _sysfs(
+        tmp_path,
+        {
+            "/dev/hidraw3": SPACEMOUSE_UEVENT,
+            "/dev/hidraw7": SPACEMOUSE_UEVENT,
+            "/dev/hidraw8": OTHER_UEVENT,
+        },
+    )
+    monkeypatch.setattr(source_module, "HIDRAW_SYSFS", root)
+
+    with pytest.raises(FileNotFoundError) as raised:
+        SpaceMouseSource(path="/dev/hidraw8", tare=False, nodes=["/dev/hidraw8"])
+    message = str(raised.value)
+    assert "/dev/hidraw8" in message
+    assert "0003:000030FA:00002031" in message  # the node's HID id
+    assert "/dev/hidraw3, /dev/hidraw7" in message  # the 3Dconnexion nodes it found
+    assert 'path = ""' in message  # the fix
+    assert built == []  # refused before it was opened
 
 
 def test_the_search_takes_the_node_that_delivers_motion_not_the_first_one(monkeypatch):
     """The session's shape: hidraw3 and hidraw5 are the same device but silent; hidraw8 reports.
 
     Taking the first 3Dconnexion node by name would read a node that carries no motion, which is
-    exactly what the session found; the search keeps hidraw8 and closes the silent nodes.
+    exactly what the session found; the search keeps hidraw8, and the silent nodes stay open so a
+    later report on one of them can be used and its button still works.
     """
     built = _install(
         monkeypatch,
@@ -136,22 +185,60 @@ def test_the_search_takes_the_node_that_delivers_motion_not_the_first_one(monkey
     )
     source = _spacemouse(nodes=["/dev/hidraw3", "/dev/hidraw5", "/dev/hidraw8"])
     assert source.path == "/dev/hidraw8"
-    by_path = {twist.path: twist for twist in built}
-    assert by_path["/dev/hidraw8"].closed is False
-    assert by_path["/dev/hidraw3"].closed and by_path["/dev/hidraw5"].closed
+    assert all(not twist.closed for twist in built)  # every opened reader is kept
+    source.close()
+    assert all(twist.closed for twist in built)
+
+
+def test_a_lazy_selection_takes_the_second_node_when_it_reports(monkeypatch):
+    """A resting board constructs with no selection: deflection is zeros, not an error. The first
+    node to deliver a translation report is then used from that point on."""
+    built = _install(monkeypatch, {"/dev/hidraw3": {"motion": 0}, "/dev/hidraw7": {"motion": 0}})
+    source = _spacemouse(nodes=["/dev/hidraw3", "/dev/hidraw7"], tare=False)
+    assert source.path is None
+    np.testing.assert_array_equal(source.deflection(), np.zeros(TWIST_DIMS))
+
+    second = built[1].reader
+    second.motion_reports = 1
+    second.axes = (0.25, -0.5, 0.0)
+    np.testing.assert_allclose(source.deflection(), [0.25, -0.5, 0.0, 0.0, 0.0, 0.0])
+    assert source.path == "/dev/hidraw7"
+    assert "/dev/hidraw7" in source.describe()
     source.close()
 
 
-def test_no_node_with_motion_is_an_error_naming_every_candidate(monkeypatch):
-    """Silence on all nodes is a start-up failure that says which nodes were tried — never a silent
-    first pick."""
-    built = _install(monkeypatch, {"/dev/hidraw3": {"motion": 0}, "/dev/hidraw5": {"motion": 0}})
+def test_a_resting_board_constructs_and_reads_zeros(monkeypatch):
+    """The old search raised on a stick at rest (the device sends no report until it changes); the
+    lazy source waits, constructs, and describes the candidates instead."""
+    built = _install(monkeypatch, {"/dev/hidraw3": {"motion": 0}, "/dev/hidraw7": {"motion": 0}})
+    source = _spacemouse(nodes=["/dev/hidraw3", "/dev/hidraw7"])
+    assert source.path is None and source.rest_assumed_zero is True
+    np.testing.assert_array_equal(source.rest, np.zeros(TWIST_DIMS))
+    np.testing.assert_array_equal(source.deflection(), np.zeros(TWIST_DIMS))
+    description = source.describe()
+    assert "/dev/hidraw3, /dev/hidraw7 (2 candidates" in description
+    assert "no translation report yet, the first to report is used" in description
+    assert "rest assumed zero: the node has not reported" in description
+    source.close()
+    assert all(twist.closed for twist in built)
+
+
+def test_no_openable_node_is_an_error_naming_every_candidate(monkeypatch):
+    """Silence at rest is not a start-up failure; a node nobody can open is, and it names them all."""
+
+    class UnopenableTwist:
+        def __init__(self, *, path=None, **_kwargs):
+            raise PermissionError("permission denied")
+
+    module = types.ModuleType("lerobot.teleoperators.spacemouse.teleop_spacemouse")
+    module.SpaceMouseTwist = UnopenableTwist
+    monkeypatch.setitem(sys.modules, "lerobot.teleoperators.spacemouse.teleop_spacemouse", module)
+
     with pytest.raises(FileNotFoundError) as raised:
         _spacemouse(nodes=["/dev/hidraw3", "/dev/hidraw5"])
     message = str(raised.value)
     assert "/dev/hidraw3" in message and "/dev/hidraw5" in message
-    assert "translation report" in message
-    assert all(twist.closed for twist in built)
+    assert "could be opened" in message
 
 
 def test_an_unreadable_candidate_is_named_and_the_rest_still_searched(monkeypatch):
@@ -261,9 +348,10 @@ def test_tare_off_reads_the_device_untared(monkeypatch):
     source.close()
 
 
-def test_a_silent_node_assumes_a_zero_rest_offset(monkeypatch):
+def test_a_silent_node_assumes_a_zero_rest_offset(monkeypatch, tmp_path):
     """At rest the device sends no translation report (it reports only when the stick changes), so a
     silent node is not a missing tare: the reading is zero, and zero is the offset to subtract."""
+    _pin(monkeypatch, tmp_path, "/dev/hidraw3")
     _install(monkeypatch, {"/dev/hidraw3": {"motion": 0}})
     source = SpaceMouseSource(
         path="/dev/hidraw3",
@@ -280,9 +368,10 @@ def test_a_silent_node_assumes_a_zero_rest_offset(monkeypatch):
     source.close()
 
 
-def test_the_tare_waits_for_the_stick_to_settle(monkeypatch):
+def test_the_tare_waits_for_the_stick_to_settle(monkeypatch, tmp_path):
     """A reading still changing is not taken as rest: the capture takes the settled value, not the
     first one it saw (a stick released from a deflection passes through intermediate readings)."""
+    _pin(monkeypatch, tmp_path, "/dev/hidraw8")
 
     class ScriptedReader:
         """Hands out a scripted sequence of readings; the last one repeats forever."""
@@ -313,6 +402,7 @@ def test_the_tare_waits_for_the_stick_to_settle(monkeypatch):
 
     module = types.ModuleType("lerobot.teleoperators.spacemouse.teleop_spacemouse")
     module.SpaceMouseTwist = FakeTwist
+    module._is_3dconnexion = lambda uevent: "0000256F" in uevent  # noqa: SLF001
     monkeypatch.setitem(sys.modules, "lerobot.teleoperators.spacemouse.teleop_spacemouse", module)
 
     source = SpaceMouseSource(
@@ -340,9 +430,10 @@ def test_describe_names_the_node_and_the_tare(monkeypatch):
 # ---------------------------------------------------------------- the button
 
 
-def test_the_spacemouse_button_latches_the_gripper_once_per_press(monkeypatch):
+def test_the_spacemouse_button_latches_the_gripper_once_per_press(monkeypatch, tmp_path):
     """lerobot's reader is a bitmask with a ``take_press`` edge; a press toggles the latch, so the
     button is a switch and not a momentary "hold to close" (DESIGN's SpaceMouse contract)."""
+    _pin(monkeypatch, tmp_path, "/dev/hidraw0", uevent="HID_ID=0003:0000256F:0000C652\n")
     presses = [False, True, False, True, False]
     twist = types.SimpleNamespace(
         reader=types.SimpleNamespace(
@@ -354,12 +445,28 @@ def test_the_spacemouse_button_latches_the_gripper_once_per_press(monkeypatch):
     )
     module = types.ModuleType("lerobot.teleoperators.spacemouse.teleop_spacemouse")
     module.SpaceMouseTwist = lambda **kwargs: twist
+    module._is_3dconnexion = lambda uevent: "0000256F" in uevent  # noqa: SLF001
     monkeypatch.setitem(sys.modules, "lerobot.teleoperators.spacemouse.teleop_spacemouse", module)
 
     source = SpaceMouseSource(path="/dev/hidraw0", tare=False)
     assert [source.gripper() for _ in range(5)] == [False, True, True, False, False]
     np.testing.assert_array_equal(source.deflection(), np.array([0.1, 0.2, 0.3, 0.0, 0.0, 0.0]))
     source.reset()
+    assert source.gripper() is False
+    source.close()
+
+
+def test_a_press_on_a_non_selected_node_still_toggles_the_gripper(monkeypatch):
+    """A receiver can put the button on an interface that carries no motion: the latch reads every
+    opened node, not only the selected one."""
+    built = _install(monkeypatch, {"/dev/hidraw3": {"motion": 1}, "/dev/hidraw7": {"motion": 0}})
+    source = _spacemouse(nodes=["/dev/hidraw3", "/dev/hidraw7"], tare=False)
+    assert source.path == "/dev/hidraw3"  # the node that reports; hidraw7 stayed silent
+
+    built[1].reader.presses = [True]  # the press lands on the non-selected node
+    assert source.gripper() is True
+    assert source.gripper() is True  # the edge fires once; the latch holds
+    built[0].reader.presses = [True]  # and the selected node's press still toggles it back
     assert source.gripper() is False
     source.close()
 

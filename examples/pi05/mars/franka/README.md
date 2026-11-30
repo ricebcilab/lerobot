@@ -83,11 +83,14 @@ only when all four passed; `tee` hides that status, so read the four `status:` l
 The SpaceMouse section needs you. It prints its instruction before the five-second read window: push
 each translation axis to its stop in turn (+x right, +y toward you, +z down), twist each rotation
 axis to its stop in turn (rx, ry, rz), then release the stick and hold it still for the half-second
-rest read. Push every axis fully: a peak short of the stop is a lower bound on the scale.
+rest read. Leave the stick at rest until the window starts: the device sends nothing while it rests,
+and the first push selects the node. Push every axis fully: a peak short of the stop is a lower bound
+on the scale.
 
-One 3Dconnexion device can expose several hidraw nodes and only one carries the reports: the session
-saw five nodes for one mouse and translation reports on `/dev/hidraw8` only, so the source searches
-for the node that reports instead of taking the first by name. The section prints, per 3Dconnexion
+One 3Dconnexion device can expose several hidraw nodes and only one carries the reports: 2026-11-25
+saw five nodes for one mouse and translation reports on `/dev/hidraw8` only, and on 2026-11-30 the
+motion node was `/dev/hidraw7`. So the source opens every node and uses the first that reports instead
+of pinning one (the numbering moves across boots). The section prints, per 3Dconnexion
 node, its `HID_NAME` and report-descriptor size, then tallies every `(report id, byte length)` pair
 and the max `|int16|` of the translation triple at offset 1 and — for a payload of 12 bytes or more —
 the rotation triple at offset 7. The verdict accepts both device layouts: rotation is present when
@@ -95,8 +98,10 @@ id 2 reports arrive (a SpaceMouse Pro and similar) or when the id 1 six-axis rep
 moved above a few counts (a SpaceMouse Wireless through its Universal Receiver sends all six axes in
 one 13-byte report and no id 2 at all, which is what the station measured). The section prints the
 translation and rotation peaks to copy as the two full scales. Finally it prints which node the real
-source picks, the rest six-vector it captured (or that it assumed zero: a device already at rest sends
-no report) and whether it tared.
+source picks (or `none yet` when nothing had reported), the rest six-vector it actually subtracted (or
+the zero vector with `rest assumed zero`, since a device already at rest sends no report) and whether
+it tared. A pinned `[spacemouse] path` is checked too: a pin that is not a 3Dconnexion device, or that
+was silent while another node reported, is a `[FAIL]` naming the reporting node.
 
 The configuration section also prints a **command calibration at `q0`** after the noise sigma: one row
 per full-deflection push (`±x, ±y, ±z` at `translation_gain`, `±rx, ±ry, ±rz` at `rotation_gain`), with
@@ -130,7 +135,7 @@ Copy the report's hardware facts into the config while the report is fresh:
 | station native rate | `control rate: the loop asks for X Hz; the station's native rate is Y Hz` | `[station] rate`, if the rate check failed |
 | arms and action keys | `arms:`, `action keys:` | nothing, unless the action-contract checks fail: that is a plumbing bug |
 | camera feeds | `cameras:` | `[cameras] exterior`, `wrist`, and `third` when a third feed is wired |
-| SpaceMouse node and HID id | `hidraw /dev/hidrawN: HID_ID ... (3Dconnexion), HID_NAME ..., report descriptor N bytes` and `source would pick: /dev/hidrawN` | `[spacemouse] path` and `hid_id`; the shipped config pins `/dev/hidraw8`, and `path = ""` searches for the node that reports |
+| SpaceMouse node and HID id | `hidraw /dev/hidrawN: HID_ID ... (3Dconnexion), HID_NAME ..., report descriptor N bytes` and `source would pick: /dev/hidrawN` | `[spacemouse] path` and `hid_id`; the shipped config leaves `path = ""`, so the source uses the first node that reports. Pin a node only for debugging: the probe fails a pin that is not 3Dconnexion or that was silent while another node reported |
 | translation full scale | `copy the measured translation peak into [spacemouse] full_scale = N` | `[spacemouse] full_scale` |
 | rotation full scale | `copy the measured rotation peak into [spacemouse] rotation_full_scale = N` | `[spacemouse] rotation_full_scale` |
 | source, sign and gain | `configured source [...] and sign [...]` | `[spacemouse] source`/`sign`/`gain`: the permutation, the strictly +1/-1 signs, then the per-channel sensitivity; a jog confirms a direction |
@@ -167,11 +172,12 @@ uv run --extra pi mars-franka teleop --config /tmp/mars-franka-bringup.toml
 ```
 
 The arm should follow the stick gently and stop when you let go. The gripper toggles on a button
-press. The header's `source:` line names the hidraw node the source picked and its tare; if no
-3Dconnexion node delivers a translation report while you push, the run stops with the list of nodes it
-tried (each device exposes several nodes and only one reports, so a node silent while you push is a
-wrong node, not a dead device; silence at rest is normal, because the device reports only when the
-stick changes). If an axis moves the wrong way, fix `[spacemouse] source` or `sign` and run it again;
+press. The header's `source:` line names the hidraw node the source picked and its tare; leave the
+stick at rest at start-up (the device reports only when the stick changes), and the first push selects
+the node, so the header may say `no translation report yet, the first to report is used` until then.
+If the arm does not move while you push, no node delivered a report: each device exposes several
+nodes and only one carries the motion, so a node silent while you push is a wrong node, not a dead
+device. If an axis moves the wrong way, fix `[spacemouse] source` or `sign` and run it again;
 if the arm jerks, saturates or runs away, stop: that is plumbing (the station rate, the action keys or
 the action units), not the policy, and no later step can fix it. Ctrl-C ends the run and closes the
 devices.
@@ -724,7 +730,7 @@ A variant file overrides individual keys, so a study condition is a file the rep
 | `[task]` | `demos` (the downloaded `teleop --record` dataset), `out` (`task.pt`, `train_log.json`), `checkpoint` (`[modes.mars-t]`/`[modes.mars]` read it), `token_source = "vlm_image"`, `render_size = 224`, `scene_rank`, `d`, `tdim`, `lambda_id` |
 | `[training]` | `steps`, `batch`, `lr`, `val_frac`, `seed`, `log_every`, `val_depths`, `device`: the trainer's loop, its held-out split and the depths the validator runs |
 | `[study]` | Phase D's block: `arms` (command names and `[modes.<name>]` tables, each must resolve), `trials` (the rounds: every arm once per round), `order = "shuffled"` or `"blocked"`, `max_steps` (a trial's cap, then the outcome question), `out` (the run-directory parent), `seed` (the shuffled order's) |
-| `[spacemouse]` | `path` (pinned `/dev/hidraw8`), `hid_id`, `full_scale`, `rotation_full_scale`, `source`, `sign` (strictly +1/-1), `gain` (per-channel sensitivity), `tare` |
+| `[spacemouse]` | `path` (empty by default: the search), `hid_id`, `full_scale`, `rotation_full_scale`, `source`, `sign` (strictly +1/-1), `gain` (per-channel sensitivity), `tare` |
 | `[recording]` | `dir = "outputs/mars_franka"`, relative to this folder |
 
 The provenance of the numbers, because the runbook is also the record:
@@ -766,8 +772,9 @@ The provenance of the numbers, because the runbook is also the record:
 - `[spacemouse] source = [1, 0, 2, 4, 3, 5]`, `sign = [1, 1, -1, 1, 1, -1]` and
   `gain = [1, 1, 1, 1, 1, 1.5]` are the 2026-11-30 mapping [R]. `sign` is strictly `+1`/`-1` (sensor
   semantics); `gain` is the per-channel sensitivity, applied after the permutation and the sign, and
-  the rz axis needed 1.5. `path = "/dev/hidraw8"` is pinned to the node the session mapped. A jog
-  still confirms a direction after any change.
+  the rz axis needed 1.5. `path = ""` lets the source search: the receiver's node numbering moves
+  across boots, so it opens every 3Dconnexion node and uses the first that reports; pin a node only for
+  debugging. A jog still confirms a direction after any change.
 - `[spacemouse] tare = true` subtracts the device's rest six-vector. The device sends a report only
   when the stick changes, so a stick already at rest never reports: after the bounded wait a silent
   node is read as a zero offset, and the run header says `rest assumed zero: the node has not
@@ -867,14 +874,18 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   rule; a node that stays silent while you push is the wrong interface, and a node silent at rest is
   the device's normal state (it reports only when the stick changes), so the source reads it as a zero
   offset after the bounded wait and the run header says `rest assumed zero: the node has not
-  reported`. Rotation is one check over both device layouts, so a `[FAIL] id 2 (rotation) reports` on
-  the combined layout means neither the id 2 path nor the id 1 six-axis report's second triple
-  (offset 7) moved. The probe names the node the source picks (`source would pick:`) and tallies
-  `(id, byte length)` pairs: a six-axis single report is 13 bytes, and its second triple is the
-  rotation. The shipped config pins `/dev/hidraw8`; leave `path = ""` to search. Fix a direction with
-  `[spacemouse] source`/`sign` after a low-gain jog; put a per-axis sensitivity in `[spacemouse]
-  gain`, not in the sign, which is strictly +1/-1. The probe cannot see a sign because that needs
-  motion.
+  reported`. The shipped config leaves `path = ""`: the source opens every 3Dconnexion node and uses
+  the first that reports, and the header names it. A pinned `[spacemouse] path` is checked by the
+  probe, which FAILs a pin that is not a 3Dconnexion device (`[FAIL] pinned node ...: not a
+  3Dconnexion node`) or that was silent while another node reported, naming the reporting node and
+  the fix (`path = ""` to search, or that path to pin). A pin rots across boots, so retire it.
+  Rotation is one check over both device layouts, so a `[FAIL] id 2 (rotation) reports` on the
+  combined layout means neither the id 2 path nor the id 1 six-axis report's second triple
+  (offset 7) moved. The probe names the node the source picks (`source would pick:`, or `none yet`
+  when nothing had reported) and tallies `(id, byte length)` pairs: a six-axis single report is 13
+  bytes, and its second triple is the rotation. Fix a direction with `[spacemouse] source`/`sign`
+  after a low-gain jog; put a per-axis sensitivity in `[spacemouse] gain`, not in the sign, which is
+  strictly +1/-1. The probe cannot see a sign because that needs motion.
 - **A pause every chunk** — expected in Phase A. The probe's `chunk time` is how long the
   pre-processor plus one denoising pass takes; when it exceeds one control period you get a pause
   every `n_action_steps` actions. The station measured **640 ms** (prepare 6 + act 634) for the
@@ -910,7 +921,7 @@ with the 2026-11-30 mapping and command-calibration rows marked.
 | arms, action keys | one arm, `follower`; actions `follower/joint_velocity` (7,) + `follower/gripper_position` (1,); command mode advertised `joint_velocity` |
 | station holds with no command | yes: max \|dq\| 0.0000 rad over 1.07 s (a chunk pause does not drift the arm) |
 | camera feeds (exterior / wrist / third) | exterior `scene_zed` 480x853x3 uint8 (mean 111/255), wrist `wrist_zed` 480x853x3 uint8 (mean 124/255); `wrist_zed_depth` 480x853 uint16 is present and unused; no third feed |
-| SpaceMouse node and HID id | 3Dconnexion **SpaceMouse Wireless** via its Universal Receiver, HID `0003:0000256F:0000C652`; the 3D-mouse interface is a **combined 13-byte report id 1** (translations at offset 1, rotations at offset 7) and streams on `/dev/hidraw8`, the node the config pins; the receiver's other four nodes are silent |
+| SpaceMouse node and HID id | 3Dconnexion **SpaceMouse Wireless** via its Universal Receiver, HID `0003:0000256F:0000C652`; the 3D-mouse interface is a **combined 13-byte report id 1** (translations at offset 1, rotations at offset 7). The 2026-11-30 session found the motion node at **`/dev/hidraw7`**, with `/dev/hidraw8` belonging to another device (`0003:000030FA:00002031`), so the pin was retired: `path = ""` and the source takes the first 3Dconnexion node that reports |
 | translation full scale (`[spacemouse] full_scale`) | **350** measured (a stop-to-stop push reached 350 on x, y and z across the two runs) |
 | rotation full scale (`[spacemouse] rotation_full_scale`) | **350** measured (a stop-to-stop twist reached 350 on rx, ry and rz) |
 | `source` / `sign` / `gain` | 2026-11-30 mapping: `[1, 0, 2, 4, 3, 5]` / `[+1, +1, -1, +1, +1, -1]` / `[1, 1, 1, 1, 1, 1.5]`; the signs are strictly +1/-1 and the rz axis's 1.5 is a feel choice (the per-channel gain), so a jog still confirms a direction |

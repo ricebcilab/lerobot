@@ -188,26 +188,36 @@ def _fake_station(*, action_keys=ACTION_KEYS, native: float = 15.0, command_mode
     return SimpleNamespace(manifest=manifest, _robot=robot)
 
 
-def _mouse_tally() -> probe.Tally:
-    """The session's shape: hidraw8 delivered two translation reports, no rotation on any node."""
+def _mouse_tally(node: str = "/dev/hidraw8") -> probe.Tally:
+    """The session's shape: one node delivered two translation reports, no rotation on any node."""
     tally = probe.Tally()
-    _tally(_report(1, 350, -40, 12), tally, "/dev/hidraw8")
-    _tally(_report(1, 300, 45, -5), tally, "/dev/hidraw8")
+    _tally(_report(1, 350, -40, 12), tally, node)
+    _tally(_report(1, 300, 45, -5), tally, node)
     return tally
 
 
-def _source_facts(*, rest=(0.154, 0.0, 0.0, 0.0, 0.0, 0.0)) -> probe.SourceFacts:
+def _source_facts(*, rest=(0.154, 0.0, 0.0, 0.0, 0.0, 0.0), path="/dev/hidraw8") -> probe.SourceFacts:
     return probe.SourceFacts(
-        path="/dev/hidraw8",
+        path=path,
         tare=True,
         rest=np.asarray(rest, dtype=np.float64),
         at_rest=np.zeros(6),
     )
 
 
-def _mouse_report(tally: probe.Tally, source=None, error=None, config=None) -> tuple[list[str], int]:
+PINNED = "/dev/hidraw8"
+SPACEMICE = ("/dev/hidraw3", "/dev/hidraw4", "/dev/hidraw5", "/dev/hidraw6", "/dev/hidraw7")
+
+
+def _pinned_config(path: str):
+    """The shipped config with ``[spacemouse] path`` set: the stale-pin and silent-pin cases."""
+    shipped = load_config(SHIPPED)
+    return replace(shipped, spacemouse=replace(shipped.spacemouse, path=path))
+
+
+def _mouse_report(tally: probe.Tally, source=None, error=None, config=None, spacemice=None):
     return probe._mouse_report(
-        [], 0, load_config(SHIPPED) if config is None else config, tally, source, error
+        [], 0, load_config(SHIPPED) if config is None else config, tally, source, error, spacemice
     )
 
 
@@ -411,19 +421,11 @@ def test_an_absent_source_fails_and_the_rest_vector_still_prints_from_the_tally(
     assert "the source is absent" in text
 
 
-def test_tare_off_prints_the_untared_rest_vector():
-    facts = probe.SourceFacts(path="/dev/hidraw8", tare=False, rest=None, at_rest=np.zeros(6))
-    lines, _ = _mouse_report(_mouse_tally(), source=facts)
-    text = "\n".join(lines)
-    assert "source tare: off" in text
-    assert "no tare captured" in text
-
-
-def test_an_assumed_zero_rest_says_so_and_prints_the_tally_fallback():
-    """A silent node at start means the source assumed a zero offset: the probe must not report that
-    zero as a measured rest offset, so it prints the tally's reading instead."""
+def test_an_assumed_zero_rest_says_so_and_prints_the_zero_vector():
+    """A silent node at start means the source assumed a zero offset: the probe must not report the
+    tally's nonzero reading as that offset, because the source never subtracted it."""
     facts = probe.SourceFacts(
-        path="/dev/hidraw8",
+        path=None,
         tare=True,
         rest=np.zeros(6),
         at_rest=np.zeros(6),
@@ -431,8 +433,77 @@ def test_an_assumed_zero_rest_says_so_and_prints_the_tally_fallback():
     )
     lines, _ = _mouse_report(_mouse_tally(), source=facts)
     text = "\n".join(lines)
+    assert "source would pick: none yet (no translation report in the read window)" in text
     assert "rest assumed zero: the node has not reported" in text
-    assert "[+0.129 +0.857 +0.014" in text
+    assert "rest six-vector [x y z rx ry rz]: [+0.000 +0.000 +0.000 +0.000 +0.000 +0.000]" in text
+    assert "[+0.129" not in text  # the tally's nonzero vector is not the offset the source used
+
+
+def test_tare_off_prints_no_rest_offset():
+    """With the tare off the source subtracts nothing, so no six-vector is its rest offset."""
+    facts = probe.SourceFacts(path="/dev/hidraw8", tare=False, rest=None, at_rest=np.zeros(6))
+    lines, _ = _mouse_report(_mouse_tally(), source=facts)
+    text = "\n".join(lines)
+    assert "source tare: off" in text
+    assert "rest six-vector [x y z rx ry rz]: none (tare off" in text
+    assert "[+0.129" not in text
+
+
+# ---------------------------------------------------------------- the pinned path
+
+
+def test_a_pinned_node_that_is_not_3dconnexion_fails_and_names_the_reporting_node():
+    """2026-11-30: the pin /dev/hidraw8 had become a 0003:000030FA device while hidraw7 reported. The
+    tally used to pass because it reads every node; the configured path is now checked too."""
+    config = _pinned_config(PINNED)
+    lines, failures = _mouse_report(
+        _mouse_tally(node="/dev/hidraw7"),
+        source=_source_facts(path=PINNED),
+        config=config,
+        spacemice=SPACEMICE,
+    )
+    text = "\n".join(lines)
+    assert failures == 2  # the stale pin and the missing rotation
+    assert "[FAIL] pinned node /dev/hidraw8: not a 3Dconnexion node" in text
+    assert "/dev/hidraw3, /dev/hidraw4, /dev/hidraw5, /dev/hidraw6, /dev/hidraw7" in text
+    assert "/dev/hidraw7 reported" in text
+    assert 'set [spacemouse] path = "" to search' in text
+    assert 'path = "/dev/hidraw7" to pin it' in text
+
+
+def test_a_pinned_3dconnexion_node_that_stayed_silent_fails_and_names_the_reporter():
+    """A pin on a 3Dconnexion node that carries no motion is still the wrong node: another interface
+    reported while the pin was silent, and the fix is the search (or the reporting path)."""
+    config = _pinned_config("/dev/hidraw3")
+    lines, failures = _mouse_report(
+        _mouse_tally(node="/dev/hidraw7"),
+        source=_source_facts(path="/dev/hidraw3"),
+        config=config,
+        spacemice=SPACEMICE,
+    )
+    text = "\n".join(lines)
+    assert failures == 2  # the silent pin and the missing rotation
+    assert "[FAIL] pinned node /dev/hidraw3 reports: silent in the read window" in text
+    assert "/dev/hidraw7 reported" in text
+    assert 'set [spacemouse] path = "" to search' in text
+
+
+def test_a_pinned_node_that_reported_passes_the_check():
+    config = _pinned_config("/dev/hidraw7")
+    lines, _ = _mouse_report(
+        _mouse_tally(node="/dev/hidraw7"),
+        source=_source_facts(path="/dev/hidraw7"),
+        config=config,
+        spacemice=SPACEMICE,
+    )
+    assert "[PASS] pinned node /dev/hidraw7: reported in the read window" in "\n".join(lines)
+
+
+def test_an_empty_path_adds_no_check():
+    """``path = ""`` is the search: the source's own selection is the answer, so the probe has nothing
+    to compare the path against."""
+    lines, _ = _mouse_report(_mouse_tally(), source=_source_facts(), spacemice=SPACEMICE)
+    assert not any(line.startswith(("[PASS] pinned", "[FAIL] pinned")) for line in lines)
 
 
 # ---------------------------------------------------------------- the nodes

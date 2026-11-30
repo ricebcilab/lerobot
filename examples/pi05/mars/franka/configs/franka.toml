@@ -95,11 +95,14 @@ adapter_task = "assets/task/pilot/task.pt"
 
 [spacemouse]
 # Measured on this station 2026-11-25: a SpaceMouse Wireless through its Universal Receiver, all six
-# axes in one 13-byte report id 1 (offset 1 translation, offset 7 rotation), streaming on /dev/hidraw8;
-# both full scales are 350 and the receiver's other nodes are silent. "" = search: the source opens the
-# candidate nodes and takes the one that delivers motion. What no probe can measure is the sign map:
-# the first jog sets it. The probe prints the node the source picks and the rest six-vector.
-path = "/dev/hidraw8" # "" = search for the device (SPACEMOUSE_HID_ID, when set, pins it instead)
+# axes in one 13-byte report id 1 (offset 1 translation, offset 7 rotation); both full scales are 350
+# and the receiver's other nodes are silent. The receiver's node numbering changes across boots (on
+# 2026-11-30 the motion node was /dev/hidraw7 and /dev/hidraw8 was another device), so path is empty:
+# the source opens every 3Dconnexion node and uses the first that reports. Pin a node only for
+# debugging, and know the probe fails a stale pin. hid_id, when set, narrows the search to one device.
+# What no probe can measure is the sign map: the first jog sets it. The probe prints the node the
+# source picks and the rest six-vector.
+path = "" # "" = search the 3Dconnexion nodes and use the first that reports
 hid_id = "" # "" = search; otherwise a HID id such as 0000046D:0000C62B
 full_scale = 350.0
 rotation_full_scale = 350.0 # measured 2026-11-25: the rotation triple peaked at 350 raw counts
