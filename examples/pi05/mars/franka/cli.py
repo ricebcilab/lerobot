@@ -56,7 +56,13 @@ session: ``--steps``, ``--record``, ``--record-states``, ``--trace``, ``--dry-ru
 are refused (the block comes from ``[study]``, the runs from ``--run``), and their imports are lazy.
 
 ``probe`` is a later slice: its import is lazy, and it records nothing, so ``--record`` is
-refused. Ctrl-C is caught here, and only here, after the station and the source are closed; 130 is
+refused. ``session`` is the long-lived variant of a session command: it opens the station and the
+source once, loads one base bundle per distinct task checkpoint, and runs one trial per typed arm
+command (``teleop``, ``autonomous``, the steered commands, or a ``[modes.<name>]`` table), so a killed
+trial costs a prompt rather than a reload. ``--steps`` caps each of its trials, and Ctrl-C inside a
+trial stops that trial; Ctrl-C among the commands, and EOF, leave it. Its import is lazy like the
+study's, and it records nothing (``--record``/``--record-states`` are refused). Ctrl-C is caught here,
+and only here, after the station and the source are closed; 130 is
 returned. A user-facing failure (config, composition, a missing device/asset, missing c3po) prints one
 line to stderr and exits 2; any other exception keeps its traceback, because that one is a bug.
 """
@@ -96,6 +102,7 @@ COMMANDS = (
     "autonomous",
     "teleop",
     *STEERED_COMMANDS,
+    "session",
     *NON_SESSION_COMMANDS,
     "study",
     "analyse",
@@ -148,6 +155,8 @@ def main(argv: list[str] | None = None) -> int:
             return _validate_user(args, config)
         if args.command == "train-task":
             return _train_task(args, config)
+        if args.command == "session":
+            return _session(args, config)
         return _run(args, config)
     except KeyboardInterrupt:  # only here: the run has closed the station and the source on the way out
         print("\nmars-franka: interrupted", file=sys.stderr)
@@ -261,6 +270,11 @@ def _check_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
         parser.error("--corrupted is teleop only: the shared modes always apply [readout]")
     if args.command == "probe" and (args.record is not None or args.record_states is not None):
         parser.error("probe records nothing: it prints the station and checkpoint facts and moves nothing")
+    if args.command == "session" and (args.record is not None or args.record_states is not None):
+        parser.error(
+            "session records nothing: --record and --record-states collect one run; run the command "
+            "directly to collect one"
+        )
 
 
 def _check_command(args: argparse.Namespace, config: Config, parser: argparse.ArgumentParser) -> None:
@@ -346,6 +360,25 @@ def _train_task(args: argparse.Namespace, config: Config) -> int:
     return 0
 
 
+def _session(args: argparse.Namespace, config: Config) -> int:
+    """``session``: one long-lived process, one arm command per line, until quit or EOF.
+
+    Its own module (``session.py``) like the study's: one station, one source and one bundle per task
+    checkpoint are the session's concerns, not a single run's. The import is lazy so no other command's
+    path pulls it.
+    """
+    import session
+
+    options = session.Options(
+        prompt=args.prompt,
+        config_path=args.config,
+        steps=args.steps,
+        dry_run=args.dry_run,
+        trace=args.trace,
+    )
+    return session.run(config, options)
+
+
 def _study(args: argparse.Namespace) -> int:
     """``study``: run the block ``[study]`` describes and print the run directory.
 
@@ -383,8 +416,9 @@ class Arm:
 
     ``loop_config`` is the config the loop runs under (plain teleop's clean readout, everything else
     the file's), ``adapter_from_corruption`` the name a ``mars-f`` table's 7x7 is resolved by, and
-    ``bundle``/``steering`` the policy objects (None for teleop, None steering for autonomous). The CLI
-    builds one arm per run; the study builds each arm once and runs a new ``Loop`` over it per trial.
+    ``bundle``/``steering`` the policy objects (None for teleop, None steering for autonomous). A CLI
+    run builds one arm; a study or a session builds each arm once and runs a new ``Loop`` over it per
+    trial (a session's arms share one loaded base bundle, detached per arm).
     """
 
     command: str
@@ -402,21 +436,33 @@ def compose_arm(
     *,
     dry_run: bool = False,
     corrupted: bool = False,
+    bundle: Any = None,
 ) -> Arm:
     """The command's whole composition, in one place: what a session and a study arm both run.
 
-    A study's arm is a command name, and DESIGN.md freezes that it is "composed exactly as the CLI
-    composes it"; this function is that sentence. ``dry_run`` builds the fake bundle and steering and
-    never touches a checkpoint (the CLI's dry runs); a study never asks for it. ``corrupted`` is
-    teleop's clean-readout choice: a session's flag, and the study's arms are always the file's readout.
+    A study's or a session's arm is a command name, and DESIGN.md freezes that it is "composed
+    exactly as the CLI composes it"; this function is that sentence. ``dry_run`` builds the fake
+    bundle and steering and never touches a checkpoint (the CLI's dry runs); a study never asks for it.
+    ``corrupted`` is teleop's clean-readout choice: a session's flag, and the study's arms are always
+    the file's readout. ``bundle`` is an already-loaded bundle to share instead of loading one: the
+    arm gets ``bundle.detached()`` -- the same policy, with its own steering policy and plan -- so a
+    session pays one load per task checkpoint and every arm still steers its own copy.
     """
     method = _method(command, config, config_path)
-    bundle, steering = _policy(method, config, dry_run=dry_run, command=command)
+    if method.loop_mode == "teleop":
+        arm_bundle, steering = None, None
+    else:
+        arm_bundle = (
+            bundle.detached()
+            if bundle is not None
+            else _loaded_bundle(method, config, command, dry_run=dry_run)
+        )
+        steering = _steering_for(method, arm_bundle, dry_run)
     return Arm(
         command=command,
         loop_mode=method.loop_mode,
         loop_config=_loop_config(command, corrupted=corrupted, config=config),
-        bundle=bundle,
+        bundle=arm_bundle,
         steering=steering,
         adapter_from_corruption=method.adapter,
     )
@@ -438,8 +484,8 @@ def _run(args: argparse.Namespace, config: Config) -> int:
             print_source(source)
         station = stack.enter_context(closing(open_station(config, args.dry_run)))
         loop_config = arm.loop_config
-        if args.dry_run:
-            loop_config = _dry_run_statistics(stack, loop_config, arm.loop_mode)
+        if args.dry_run and arm.loop_mode == "teleop":
+            loop_config = dry_run_statistics(stack, loop_config)
         states = _recorder(args, config, loop_config)
         loop = Loop(
             config=loop_config,
@@ -487,8 +533,8 @@ def _method(command: str, config: Config, config_path: Path) -> _Method:
     return _Method(loop_mode="steered", steering=steering, adapter=adapter)
 
 
-def _policy(method: _Method, config: Config, *, dry_run: bool, command: str) -> tuple[Any, Any]:
-    """The bundle and steering policy the mode needs: fakes for a dry run, the real ones otherwise.
+def _loaded_bundle(method: _Method, config: Config, command: str, *, dry_run: bool) -> Any:
+    """The arm's bundle: ``load_bundle`` with the mode's task checkpoint, or the dry run's fake.
 
     A real run of a mode whose table names ``adapter_task`` loads that task module's checkpoint into the
     bundle (``load_bundle(config, task=<path>)``): the bundle then carries the checkpoint's recorded
@@ -500,20 +546,29 @@ def _policy(method: _Method, config: Config, *, dry_run: bool, command: str) -> 
     fake bundle and never touches a checkpoint (no torch), so a shipped-but-not-yet-trained checkpoint
     does not stop it -- the same contract as ``mars-u``'s user module.
     """
-    if method.loop_mode == "teleop":
-        return None, None
-    bundle = fake_bundle() if dry_run else _loaded_bundle(method, config, command)
-    if method.loop_mode == "autonomous":
-        return bundle, None
     if dry_run:
-        return bundle, _DrySteering()
-    return bundle, make_steering(bundle, _effective_steering(method))
-
-
-def _loaded_bundle(method: _Method, config: Config, command: str) -> Any:
-    """``load_bundle`` with the mode's task checkpoint when it names one, exactly as before when it does not."""
+        return fake_bundle()
     task = _task_checkpoint(method.steering, command)
     return load_bundle(config) if task is None else load_bundle(config, task=task)
+
+
+def _steering_for(method: _Method, bundle: Any, dry_run: bool) -> Any:
+    """The mode's steering policy: none for autonomous, the dry run's stand-in, or the real one."""
+    if method.loop_mode == "autonomous":
+        return None
+    if dry_run:
+        return _DrySteering()
+    return make_steering(bundle, _effective_steering(method))
+
+
+def arm_task_checkpoint(command: str, config: Config, config_path: Path = DEFAULT_CONFIG) -> Path | None:
+    """The task checkpoint a command's arm loads its bundle with, or None when it names none.
+
+    The session and the study both group arms by this value: one ``load_bundle`` per distinct
+    checkpoint for the whole process. The file is checked here (before any load), so a group naming an
+    absent Phase C asset is one line naming the checkpoint and the command that writes it.
+    """
+    return _task_checkpoint(_method(command, config, config_path).steering, command)
 
 
 def _task_checkpoint(steering: SteeringConfig | None, command: str) -> Path | None:
@@ -558,8 +613,8 @@ class _DrySteering:
 def open_source(config: Config, dry_run: bool = False) -> Any:
     """The operator's device: a fake for a dry run, the configured SpaceMouse otherwise ("" = search).
 
-    Public because the study builds one source for its whole block (the loop resets the latch per
-    episode); a session builds one for its single run.
+    Public because the study builds one source for its whole block and a session one for its whole
+    process (the loop resets the latch per episode); a plain run builds one for its single run.
     """
     if dry_run:
         return FakeSource()
@@ -667,17 +722,18 @@ def _save_states(recorder: Recorder, config: Config, name: str) -> None:
     print(f"states: {path} ({count} {'state' if count == 1 else 'states'})", flush=True)
 
 
-def _dry_run_statistics(stack: ExitStack, config: Config, loop_mode: str) -> Config:
+def dry_run_statistics(stack: ExitStack, config: Config) -> Config:
     """A dry run's stand-in for an absent openpi statistics file, when teleop's noise would read it.
 
     ``readout.noise`` is in action-standard-deviation units and teleop's loop reads the scale from
     ``[policy] stats`` directly (teleop must not load the checkpoint). The file is gitignored, and a
     dry run on a fresh clone must still compose every command, so an absent file is replaced with a
     generated one whose action std is ``_DRY_RUN_ACTION_STD`` per station dim; a real run keeps
-    failing loudly on the missing asset because this only ever runs under ``--dry-run``.
+    failing loudly on the missing asset because this only ever runs under ``--dry-run``. Public because
+    a session's dry run calls it once for its whole process (any line may be teleop's).
     """
     stats = Path(config.policy.stats)
-    if loop_mode != "teleop" or not config.readout.noise or stats.is_file():
+    if not config.readout.noise or stats.is_file():
         return config
     directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mars-franka-dry-run-"))
     path = Path(directory) / "norm_stats.json"

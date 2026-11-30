@@ -507,6 +507,32 @@ def test_bundle_reset_starts_a_new_episode():
     assert bundle.policy.resets == 3
 
 
+def test_detached_shares_the_loaded_policy_and_has_its_own_steering_cache():
+    """``detached`` is the arm's view of one loaded bundle: the same policy, pipelines, statistics,
+    deadband and scene, with its own mutable ``_cache`` so its steering policy is its own."""
+    bundle = _fake_bundle()
+    make_steering(bundle, FC)
+
+    copy = bundle.detached()
+
+    assert copy.policy is bundle.policy
+    assert copy.preprocessor is bundle.preprocessor and copy.postprocessor is bundle.postprocessor
+    assert copy.mean is bundle.mean and copy.std is bundle.std
+    assert copy.deadband == bundle.deadband and copy.scene is bundle.scene
+    assert copy._cache is not bundle._cache
+    assert "steering" in bundle._cache and "steering" not in copy._cache
+    assert copy is not bundle
+
+
+def test_detached_keeps_the_fake_bundles_fixed_action():
+    """``--dry-run``'s bundle survives ``detached``: the fixed action is the dry run's whole policy."""
+    fake = fake_bundle()
+    copy = fake.detached()
+
+    np.testing.assert_array_equal(copy.action({}), fake.action({}))
+    assert copy._cache is not fake._cache
+
+
 # ---------------------------------------------------------------- load_bundle, without weights
 
 INSTALLED_MEAN = np.zeros(STATION_DIMS)

@@ -213,9 +213,29 @@ Plain teleop is the clean-readout path, so the demonstrations are the operator's
 c3po's recording keys apply: `n` ends and keeps the episode, `r` discards it for a re-record, `q`
 stops and finalizes the dataset. The station records a LeRobot v3.0 dataset on `bb8`; c3po downloads
 it when the recording context exits, and the command prints `dataset: <path>`. `--record` works for
-every session command; the probe refuses it because it records nothing. These are Phase C's
+every session command but `session`; the probe refuses it because it records nothing. These are Phase C's
 demonstrations: the dataset lands in `[recording] dir` and `[task] demos` points at it, so Phase C,
 below, starts here.
+
+### 8. A session: one load, many trials
+
+Loading `lerobot/pi05_droid` costs about a minute. When you are comparing methods by running one
+trial, watching it, and killing it if it is wrong, open a session instead: the station, the source and
+the model are loaded once and every line runs one trial.
+
+```bash
+uv run --extra pi mars-franka session --config /tmp/mars-franka-bringup.toml \
+  --prompt "put the red block in the bowl" --steps 300
+```
+
+At the `session>` prompt type `teleop`, `autonomous`, `fc`, `frs`, `mars-f`, `mars-u`, `mars-t`,
+`mars` (or a `[modes.<name>]` table of the config), one per trial; `help` lists them and `quit` (or
+Ctrl-D) exits. Ctrl-C stops the trial that is running and returns to the prompt without reloading the
+model, and the line it prints says how many steps the trial ran; Ctrl-C at the prompt does nothing.
+Leave `--steps` off to run each trial until Ctrl-C. The first policy arm pays the load once (one load
+per distinct task checkpoint for the whole session); `teleop` never loads anything. The arms are
+composed lazily, so a bad line -- an unknown command, a missing checkpoint -- prints one line and the
+session keeps going.
 
 ## Phase B: train and validate the user module
 
@@ -590,6 +610,7 @@ uv run --extra pi mars-franka analyse --run DIR [--run DIR ...] [--out DIR]
 | `mars-u` | FRS with the learned user module (`[modes.mars-u] adapter_user`, written by `train-user`); a run names the file while it does not exist |
 | `mars-t` | FRS with the learned task module (`[modes.mars-t] adapter_task`, written by `train-task`); a run names the file while it does not exist |
 | `mars` | the composed method, MARS = `user ∘ task`: FRS with both learned modules (`[modes.mars] adapter_user` and `adapter_task`) |
+| `session` | one long-lived process: opens the station and the source once, loads one base bundle per task checkpoint, and runs one trial per typed arm command (`teleop`, `autonomous`, the steered commands, or a `[modes.<name>]` table); Ctrl-C stops the running trial, `quit`/Ctrl-D exits |
 | `train-user` | Phase B's user-module trainer: reads `[user] states`, writes `[user] out/user.pt` and `train_log.json`; not a session |
 | `validate-user` | Phase B's offline validator: evaluates `[user] checkpoint` on the held-out states and writes `[user] out/validation.json`; no arm, no station |
 | `train-task` | Phase C's task-module trainer: reads `[task] demos`, writes `[task] out/task.pt` and `train_log.json`; not a session |
@@ -601,9 +622,9 @@ uv run --extra pi mars-franka analyse --run DIR [--run DIR ...] [--out DIR]
 | --- | --- |
 | `--config PATH` | the config file; default `examples/pi05/mars/franka/configs/franka.toml` |
 | `--prompt TEXT` | the task text; required by every policy command, optional for `teleop` and `probe` |
-| `--record NAME` | record episodes and print the downloaded dataset path; refused by `probe` |
-| `--record-states NAME` | keep the chunk-boundary states in `<config.states.dir>/NAME/states.npz`; every session command takes it |
-| `--steps N` | stop after N control steps; non-recording runs only |
+| `--record NAME` | record episodes and print the downloaded dataset path; refused by `probe` and `session` |
+| `--record-states NAME` | keep the chunk-boundary states in `<config.states.dir>/NAME/states.npz`; every session command but `session` takes it |
+| `--steps N` | stop after N control steps; non-recording runs only, and a session caps each of its trials |
 | `--trace` | print one line per tick: tick, mode, served command, action, the joints before it, gripper |
 | `--dry-run` | fake station, source and bundle: no c3po, no torch, no checkpoint, no device |
 | `--corrupted` | `teleop` only; the shared commands always apply `[readout]` |
@@ -611,7 +632,9 @@ uv run --extra pi mars-franka analyse --run DIR [--run DIR ...] [--out DIR]
 | `--out DIR` | `analyse` only: where `per_arm.csv` and `paired.csv` go (default: beside the runs) |
 
 Ctrl-C ends a run and closes the station and the source; the exit status is 130 (`study` also returns
-130 when the operator stops a block, with the finished trials recorded). A user error (config, missing
+130 when the operator stops a block, with the finished trials recorded). The one exception is a
+`session`: Ctrl-C inside a trial stops that trial and returns to the `session>` prompt (the model stays
+loaded), and Ctrl-C at the prompt does nothing. A user error (config, missing
 device, missing asset, missing c3po) prints one line to stderr and exits 2. `study`, `analyse` and the
 trainers are not sessions: they refuse `--steps`, `--record`, `--record-states`, `--trace`, `--dry-run`
 and `--corrupted`, and `analyse` also refuses `--config` and `--prompt` because it reads only the

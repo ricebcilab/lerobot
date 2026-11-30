@@ -128,6 +128,10 @@ class _Bundle:
         self.resets += 1
         self.plan8 = None
 
+    def detached(self) -> _Bundle:
+        """The arm's own copy: the fake has no policy to share, only its action and plan."""
+        return _Bundle(self.action, self._plan)
+
 
 class _Adapter:
     """The steering policy's adapter holder: records every matrix the loop assigns."""
@@ -337,8 +341,9 @@ def test_a_trial_records_one_jsonl_line_one_npz_and_the_run_provenance(tmp_path,
     assert rig.station.closed
 
 
-def test_the_arm_bundle_and_steering_are_built_once_and_a_new_loop_per_trial(tmp_path, rig, monkeypatch):
-    """Two rounds reuse one bundle and one steering policy per arm; the trial's loops are separate.
+def test_the_group_bundle_and_steering_are_built_once_and_a_new_loop_per_trial(tmp_path, rig, monkeypatch):
+    """Two task-free arms share one loaded bundle; each steered arm gets its own steering policy and
+    every trial a new loop.
 
     The station is reset once per trial: the runner digests that observation and the loop starts the
     episode from it (``initial_obs``), so no trial resets the scene twice.
@@ -348,11 +353,38 @@ def test_the_arm_bundle_and_steering_are_built_once_and_a_new_loop_per_trial(tmp
 
     run_dir = study.run(load_config(path), prompt="pick", config_path=path)
 
-    assert len(rig.loads) == 2  # autonomous's bundle and frs's, once each
-    assert len(rig.bundles) == 2 and len(rig.made) == 1  # only frs has a steering policy
+    assert len(rig.loads) == 1  # both arms are task-free, so the block loads one base policy
+    assert len(rig.bundles) == 1 and len(rig.made) == 1  # only frs has a steering policy
     assert len(_records(run_dir)) == 6
     assert rig.station.resets == 6
     assert len(rig.station.actions) == 2 * 6
+
+
+def test_a_block_loads_one_bundle_per_task_checkpoint_group(tmp_path, rig, monkeypatch):
+    """The block groups its arms by the task checkpoint they name, exactly as the session does: the two
+    task-free arms share a bundle, two arms naming one checkpoint share another, and a third checkpoint
+    loads its own."""
+    first = tmp_path / "task-a.pt"
+    first.write_bytes(b"a")
+    second = tmp_path / "task-b.pt"
+    second.write_bytes(b"b")
+    path = tmp_path / "franka.toml"
+    path.write_text(
+        f'[modes.frs]\nmode = "frs"\n'
+        f'[modes.mars-t]\nmode = "frs"\nadapter_task = "{first}"\n'
+        f'[modes.task-a]\nmode = "frs"\nadapter_task = "{first}"\n'
+        f'[modes.task-b]\nmode = "frs"\nadapter_task = "{second}"\n'
+        f"[study]\narms = {json.dumps(['autonomous', 'frs', 'mars-t', 'task-a', 'task-b'])}\n"
+        f'trials = 1\nmax_steps = 1\nout = "{tmp_path}/study"\n',
+        encoding="utf-8",
+    )
+    _operator(monkeypatch, *(["y"] * 5))
+
+    study.run(load_config(path), prompt="pick", config_path=path)
+
+    assert rig.tasks == [None, first, second]
+    assert len(rig.loads) == 3
+    assert len(rig.made) == 4  # frs, mars-t, task-a and task-b steer the one shared base policy
 
 
 def test_a_teleop_trial_records_no_plan_and_an_autonomous_trial_records_no_command(

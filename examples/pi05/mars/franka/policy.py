@@ -34,7 +34,7 @@ form of the same quantile map.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -207,6 +207,20 @@ class Bundle:
         steering = self._cache.get("steering")
         if steering is not None:
             steering.reset()
+
+    def detached(self) -> Bundle:
+        """The same loaded policy with its own mutable cache: one arm's steering policy and plan.
+
+        A session loads one base policy per task checkpoint and every arm that names that checkpoint
+        steers it through its own ``SteeringPolicy`` and plan, so those live in the arm's cache and
+        never cross. ``fixed_action`` is copied because it *is* the fake bundle's policy: without it a
+        ``--dry-run`` arm would have no action to send.
+        """
+        cache = {}
+        fixed = self._cache.get("fixed_action")
+        if fixed is not None:
+            cache["fixed_action"] = fixed.copy()
+        return replace(self, _cache=cache)
 
     def _steering(self) -> SteeringPolicy:
         """The ``SteeringPolicy`` ``make_steering`` made for this bundle and cached (made once, not per tick)."""
