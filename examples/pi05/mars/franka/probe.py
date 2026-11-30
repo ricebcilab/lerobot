@@ -72,9 +72,9 @@ STEERED_MODES = ("fc", "frs")
 """The modes the policy section times: flow control and FRS, the two shipped methods that steer."""
 
 STEER_DUMMY_COUNTS = 0.05
-"""The steered timing's dummy command in dims 0-2: above [command] deadband (0.02), so the steering
-core takes its steered path (FRS's reversal) instead of the unsteered one, and small enough to be
-irrelevant -- nothing is sent."""
+"""The steered timing's dummy command in dims 0-2: above the shipped [command] deadband (0.0), so the
+steering core takes its steered path (FRS's reversal) instead of the unsteered one, and small enough to
+be irrelevant -- nothing is sent."""
 
 
 def _error(error: BaseException | None) -> str:
@@ -90,6 +90,11 @@ def _vec(values: Sequence[float]) -> str:
 def _counts(values: Sequence[int]) -> str:
     """The tally's maxima as raw counts, signed: ``[+350 -40 +12]``."""
     return "[" + " ".join(f"{int(value):+d}" for value in values) + "]"
+
+
+def _ic_gain_text(value: str | float) -> str:
+    """FC's ``ic_gain`` as one token: ``action`` the word, a numeric gain without trailing zeros."""
+    return value if isinstance(value, str) else f"{value:g}"
 
 
 def _check(lines: list[str], passed: bool, label: str, detail: str = "") -> int:
@@ -126,7 +131,7 @@ def configuration_section(
     modes = []
     for name, mode in sorted(config.modes.items()):
         if mode.mode == "flow_control":
-            knobs = f"tau {mode.tau}, lam {mode.lam}, ic_gain {mode.ic_gain:g}"
+            knobs = f"tau {mode.tau}, lam {mode.lam}, ic_gain {_ic_gain_text(mode.ic_gain)}"
         else:
             knobs = f"n_reversal_steps {mode.n_reversal_steps}, pinned_steps {mode.pinned_steps}"
         adapters = []
@@ -297,6 +302,7 @@ class SourceFacts:
     tare: bool
     rest: NDArray | None
     at_rest: NDArray
+    rest_assumed_zero: bool = False
 
 
 def hidraw_nodes() -> list[str]:
@@ -467,7 +473,8 @@ def _rest_from_tally(tally: Tally, config: Config) -> NDArray:
     scale = np.asarray([config.spacemouse.full_scale] * 3 + [config.spacemouse.rotation_full_scale] * 3)
     source = np.asarray(config.spacemouse.source, dtype=np.intp)
     sign = np.asarray(config.spacemouse.sign, dtype=np.float64)
-    return raw[source] * sign / scale
+    gain = np.asarray(config.spacemouse.gain, dtype=np.float64)
+    return raw[source] * sign * gain / scale
 
 
 def _source_facts(config: Config) -> tuple[SourceFacts | None, Exception | None]:
@@ -482,6 +489,7 @@ def _source_facts(config: Config) -> tuple[SourceFacts | None, Exception | None]
             rotation_full_scale=config.spacemouse.rotation_full_scale,
             source=config.spacemouse.source,
             sign=config.spacemouse.sign,
+            gain=config.spacemouse.gain,
             tare=config.spacemouse.tare,
         )
     except (OSError, ImportError) as error:  # a quiet or unreadable device is a report line
@@ -492,6 +500,7 @@ def _source_facts(config: Config) -> tuple[SourceFacts | None, Exception | None]
             tare=source.tare,
             rest=source.rest,
             at_rest=np.asarray(source.deflection(), dtype=np.float64).copy(),
+            rest_assumed_zero=source.rest_assumed_zero,
         )
     finally:
         source.close()
@@ -564,14 +573,19 @@ def _mouse_report(
     if source is not None:
         hi(f"source would pick: {source.path}")
         hi(f"source tare: {'on' if source.tare else 'off'}")
-        if source.rest is not None:
+        if source.rest is not None and not source.rest_assumed_zero:
             hi(
                 f"rest six-vector [x y z rx ry rz]: {_vec(source.rest)} "
                 "(captured at start, after the node reported and the stick settled)"
             )
             hi(f"at rest after tare: {_vec(source.at_rest)}")
         else:
-            hi(f"rest six-vector [x y z rx ry rz]: {_vec(fallback)} (no tare captured; last raw reports)")
+            why = (
+                "rest assumed zero: the node has not reported"
+                if source.rest_assumed_zero
+                else "no tare captured"
+            )
+            hi(f"rest six-vector [x y z rx ry rz]: {_vec(fallback)} ({why}; last raw reports)")
     else:
         failures += _check(lines, False, "source", _error(source_error))
         hi(
@@ -609,7 +623,10 @@ def spacemouse_section(config: Config, lines: list[str] | None = None) -> Report
     if not spacemice:
         return _unavailable(lines, f"no 3Dconnexion node among the {len(nodes)} hidraw nodes")
     mouse = config.spacemouse
-    hi(f"configured [spacemouse]: path {mouse.path!r}, hid_id {mouse.hid_id!r}, tare {mouse.tare}")
+    hi(
+        f"configured [spacemouse]: path {mouse.path!r}, hid_id {mouse.hid_id!r}, "
+        f"sign {list(mouse.sign)}, gain {list(mouse.gain)}, tare {mouse.tare}"
+    )
     opened = {}
     for node in spacemice:
         try:

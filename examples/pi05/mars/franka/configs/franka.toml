@@ -23,10 +23,20 @@ n_action_steps = 8
 dtype = "bfloat16"
 
 [command]
-translation_gain = 0.6 #0.11 # m/s at full deflection: flow-steering App. E's ~11 cm/s
-rotation_gain = 1 #0.5 # rad/s at full deflection (ours: a mapping choice; the sign needs a jog)
-twist_length = 1 #0.2 # m, the mixed-unit scale of the IK's 6-row solve
-deadband = 0 #0.02 # action units below which the operator counts as idle
+# The 2026-11-30 natural-feel calibration. These gains turn stick deflection into a twist (m/s,
+# rad/s) and IK into the checkpoint's action units, so they set the command's magnitude in action
+# units, and with it its signal-to-noise ratio against [readout] noise (a fixed number of action
+# standard deviations). They are part of the experiment, not a comfort setting: freeze them and
+# record them per study.
+translation_gain = 0.6 # m/s at full deflection
+rotation_gain = 1.0 # rad/s at full deflection
+# The mixed-unit scale of the IK's 6-row solve. On this arm it is inert: the damped solve's weighting
+# cancels for a full-row-rank 7-DoF Jacobian, so corruption_lift is the same to float precision and
+# the command moves by <0.1% between 0.2 and 1.0 (test_bridge pins it). It is not a feel knob.
+twist_length = 0.2
+# 0.0 means the operator is never idle: the command source's background jitter is present at rest
+# too. That is the experiment's premise (not a bug), and it makes every training row active.
+deadband = 0.0
 gain = "auto" # 1 / ||F||_2 with the corruption on, else 1.0, so the corrupted command cannot clip
 # The session's measured reset pose (the probe's "reset pose q"), pinned so the corruption lift F7,
 # the `mars-f` adapter matrix and the trainer's replay are the same 7x7 and noise sequence across
@@ -50,7 +60,11 @@ pinned_steps = 8 # the executed prefix: 8/10 is the pin-executed ratio
 mode = "flow_control"
 tau = 8 # Kao et al.'s DROID numbers (flow-steering's constants)
 lam = 1
-ic_gain = 15.0
+# A numeric ic_gain multiplies the command in the noise prior's sigma, but this command is already in
+# action units: 15.0 wrote ~15 sigma and the post-processed action saturated at the station's
+# [-1, 1] clip (the 2026-11-30 fc trace shows |action|/|command| ~ 6 with 100% of steps above 1).
+# "action" writes (command - mean) / std, the arm the recorded human study ran.
+ic_gain = "action"
 
 [modes.frs]
 mode = "frs"
@@ -90,11 +104,13 @@ hid_id = "" # "" = search; otherwise a HID id such as 0000046D:0000C62B
 full_scale = 350.0
 rotation_full_scale = 350.0 # measured 2026-11-25: the rotation triple peaked at 350 raw counts
 source = [1, 0, 2, 4, 3, 5] # device channels in the twist's [x, y, z, rx, ry, rz] order
-sign = [1.0, 1.0, -1.0, 1.0, 1.0, -1.5]
-# Subtract the rest six-vector once at start (captured after reports arrive and the stick settles),
-# so a released stick is a zero command: one session read x = +0.154 at rest, a later one exactly 0,
-# so the offset moves with the device's state. The probe prints the captured offset each session.
-# false reads it untared.
+sign = [1, 1, -1, 1, 1, -1] # sensor semantics: exactly +1 or -1 per channel (no sensitivity here)
+gain = [1, 1, 1, 1, 1, 1.5] # per-channel sensitivity, applied after the sign: the rz axis needed 1.5
+# Subtract the rest six-vector once at start, so a released stick is a zero command: one session read
+# x = +0.154 at rest, a later one exactly 0, so the offset moves with the device's state. At rest the
+# device sends no report (it reports when the stick changes), so a silent node is read as a zero
+# offset after the bounded wait; the run header says which happened. The probe prints the offset each
+# session. false reads it untared.
 tare = true
 
 [recording]

@@ -571,6 +571,7 @@ def open_source(config: Config, dry_run: bool = False) -> Any:
         rotation_full_scale=mouse.rotation_full_scale,
         source=mouse.source,
         sign=mouse.sign,
+        gain=mouse.gain,
         tare=mouse.tare,
     )
 

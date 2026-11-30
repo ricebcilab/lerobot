@@ -140,14 +140,16 @@ class SteeringConfig:
     """One `[steering]`/`[modes.*]` table: the knobs every mode may inherit and the ones it uses.
 
     ``mode`` is set on a ``[modes.*]`` table only; the ``[steering]`` defaults leave it "none".
-    ``tau``/``lam``/``ic_gain`` are FC's (Kao et al.'s DROID numbers); ``n_reversal_steps`` is
-    FRS's full reversal and ``pinned_steps`` its executed prefix (Tang et al.).
+    ``tau``/``lam`` are FC's (Kao et al.'s DROID numbers) and ``ic_gain`` is its write's units:
+    ``"action"`` is ``(command - mean) / std`` in the checkpoint's action units (the recorded study's
+    arm), a positive number is a gain in the noise prior's sigma; ``n_reversal_steps`` is FRS's full
+    reversal and ``pinned_steps`` its executed prefix (Tang et al.).
     """
 
     mode: str = "none"
     tau: int = 8
     lam: int = 1
-    ic_gain: float = 15.0
+    ic_gain: str | float = "action"
     n_reversal_steps: int = 10
     pinned_steps: int = 8
     adapter_matrix: str | tuple[tuple[float, ...], ...] | None = None
@@ -258,12 +260,14 @@ class SpaceMouseConfig:
     default, ``SPACEMOUSE_HID_ID`` when unset). With both empty the source searches the device's
     hidraw nodes and takes the one that delivers translation reports (one device exposes several
     nodes and only one carries the motion), never the first by name. ``source`` maps the device's six
-    channels (0: x, 1: y, 2: z, 3: rx, 4: ry, 5: rz) onto the twist's axes and ``sign`` flips them.
-    The scales are the device's counts per unit of full deflection. ``tare`` subtracts the device's
-    rest six-vector, captured once at start after reports arrive and the stick settles, from every
-    later reading; the session measured a non-zero x at rest, and taring is what makes "released"
-    mean a zero command. **The defaults are unverified on hardware**: ``rotation_full_scale`` in
-    particular is a guess, and the probe measures the real scales and the channel mapping.
+    channels (0: x, 1: y, 2: z, 3: rx, 4: ry, 5: rz) onto the twist's axes; ``sign`` flips them and
+    is strictly +1/-1 (sensor semantics), while ``gain`` is a per-channel sensitivity applied after
+    the sign. The scales are the device's counts per unit of full deflection. ``tare`` subtracts the
+    device's rest six-vector, captured once at start after reports arrive and the stick settles (zero
+    when the node never reports), from every later reading; the session measured a non-zero x at rest,
+    and taring is what makes "released" mean a zero command. **The defaults are unverified on
+    hardware**: ``rotation_full_scale`` in particular is a guess, and the probe measures the real
+    scales and the channel mapping.
     """
 
     path: str = ""  # "" = search for the device
@@ -271,7 +275,8 @@ class SpaceMouseConfig:
     full_scale: float = 350.0
     rotation_full_scale: float = 350.0
     source: tuple[int, ...] = (0, 1, 2, 3, 4, 5)  # the device channels, in the twist's axis order
-    sign: tuple[float, ...] = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    sign: tuple[float, ...] = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)  # exactly +1/-1 per device channel
+    gain: tuple[float, ...] = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)  # per-channel sensitivity, after sign
     tare: bool = True  # subtract the rest six-vector captured at start (a device property)
 
 
@@ -458,10 +463,23 @@ def _device_channels(value: Any, where: str) -> tuple[int, ...]:
 
 
 def _device_signs(value: Any, where: str) -> tuple[float, ...]:
-    """One sign per device channel (a negative one flips that axis)."""
+    """One sign per device channel, strictly +1 or -1: a sensitivity belongs in ``gain``."""
     if not isinstance(value, (list, tuple)) or len(value) != TWIST_DIMS:
         raise ValueError(f"{where}: expected {TWIST_DIMS} signs, got {value!r}")
-    return tuple(_number(item, f"{where}[{index}]") for index, item in enumerate(value))
+    signs = tuple(_number(item, f"{where}[{index}]") for index, item in enumerate(value))
+    if any(sign not in (-1.0, 1.0) for sign in signs):
+        raise ValueError(
+            f"{where}: a sign is sensor semantics and must be +1 or -1, got {value!r}; "
+            "put per-axis sensitivity in [spacemouse] gain"
+        )
+    return signs
+
+
+def _device_gains(value: Any, where: str) -> tuple[float, ...]:
+    """One finite non-negative multiplier per device channel, applied after the sign."""
+    if not isinstance(value, (list, tuple)) or len(value) != TWIST_DIMS:
+        raise ValueError(f"{where}: expected {TWIST_DIMS} gains, got {value!r}")
+    return tuple(_non_negative(item, f"{where}[{index}]") for index, item in enumerate(value))
 
 
 def _reject_unknown(table: dict, known: set[str] | frozenset[str], where: str) -> None:
@@ -547,6 +565,7 @@ def _spacemouse(table: Any) -> SpaceMouseConfig:
             "rotation_full_scale": _positive,
             "source": _device_channels,
             "sign": _device_signs,
+            "gain": _device_gains,
             "tare": _flag,
         },
         "[spacemouse]",
@@ -660,10 +679,20 @@ def _check_study_arm(arm: str, modes: Mapping[str, SteeringConfig]) -> None:
     )
 
 
+def _ic_gain(value: Any, where: str) -> str | float:
+    """FC's write units: ``"action"`` = ``(command - mean) / std``, or a positive gain in sigma."""
+    if value == "action":
+        return "action"
+    try:
+        return _positive(value, where)
+    except ValueError:
+        raise ValueError(f"{where}: expected 'action' or a positive number, got {value!r}") from None
+
+
 _STEERING_KNOBS = {
     "tau": _integer,
     "lam": _integer,
-    "ic_gain": _positive,
+    "ic_gain": _ic_gain,
     "n_reversal_steps": _integer,
     "pinned_steps": _integer,
     "adapter_matrix": _adapter_matrix,

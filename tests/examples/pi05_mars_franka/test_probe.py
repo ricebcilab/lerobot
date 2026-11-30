@@ -330,14 +330,13 @@ def test_a_six_axis_second_triple_at_rest_is_not_rotation_motion():
     assert "+5 counts" in text
 
 
-def test_the_rest_vector_uses_the_combined_layouts_second_triple():
+def test_the_rest_vector_uses_the_combined_layouts_second_triple_through_the_mapping():
     """The fallback rest six-vector (no source, or no tare) reads rotation from the newest id 1
-    six-axis report when no id 2 arrived."""
-    tally = _tally(_report6(1, 0, 0, 0, 175, 0, -70), node="/dev/hidraw8")
+    six-axis report when no id 2 arrived, then applies the config's source, sign and gain."""
+    tally = _tally(_report6(1, 175, 350, -70, 100, -200, 50), node="/dev/hidraw8")
     rest = probe._rest_from_tally(tally, load_config(SHIPPED))
-    assert rest[3] == pytest.approx(0.5)  # 175 counts / the default rotation full scale 350
-    assert rest[4] == pytest.approx(0.0)
-    assert rest[5] == pytest.approx(-0.2)
+    # source [1, 0, 2, 4, 3, 5], sign [1, 1, -1, 1, 1, -1], gain [1, 1, 1, 1, 1, 1.5], over 350
+    np.testing.assert_allclose(rest, [1.0, 0.5, 0.2, -4 / 7, 2 / 7, -3 / 14])
 
 
 def test_a_rotation_report_passes_the_check():
@@ -376,7 +375,7 @@ def test_an_absent_source_fails_and_the_rest_vector_still_prints_from_the_tally(
     text = "\n".join(lines)
     assert failures == 2  # rotation and the source
     assert "[FAIL] source: FileNotFoundError: no node delivered motion" in text
-    assert "rest six-vector [x y z rx ry rz]: [+0.857 +0.129 -0.014" in text  # 300/350, 45/350...
+    assert "rest six-vector [x y z rx ry rz]: [+0.129 +0.857 +0.014" in text  # permuted: 45/350, 300/350...
     assert "the source is absent" in text
 
 
@@ -386,6 +385,22 @@ def test_tare_off_prints_the_untared_rest_vector():
     text = "\n".join(lines)
     assert "source tare: off" in text
     assert "no tare captured" in text
+
+
+def test_an_assumed_zero_rest_says_so_and_prints_the_tally_fallback():
+    """A silent node at start means the source assumed a zero offset: the probe must not report that
+    zero as a measured rest offset, so it prints the tally's reading instead."""
+    facts = probe.SourceFacts(
+        path="/dev/hidraw8",
+        tare=True,
+        rest=np.zeros(6),
+        at_rest=np.zeros(6),
+        rest_assumed_zero=True,
+    )
+    lines, _ = _mouse_report(_mouse_tally(), source=facts)
+    text = "\n".join(lines)
+    assert "rest assumed zero: the node has not reported" in text
+    assert "[+0.129 +0.857 +0.014" in text
 
 
 # ---------------------------------------------------------------- the nodes
@@ -511,6 +526,7 @@ def test_the_shipped_config_pins_the_session_reset_pose_and_turns_the_tare_on():
     text = "\n".join(lines)
     assert failures == 0
     assert "q0: [+0.010 -0.629 -0.002 -2.511 -0.010 +1.906 +0.007] (from [command] q0)" in text
+    assert "fc=flow_control(tau 8, lam 1, ic_gain action)" in text
 
 
 # ---------------------------------------------------------------- the command
