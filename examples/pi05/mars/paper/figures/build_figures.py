@@ -834,15 +834,18 @@ def draw_libero_paths(ax, L, pid, user="rotation"):
     title = ax.text2D(0.5, -0.05, LIBERO_TASK.get(first["task_id"], first["task_description"]), transform=ax.transAxes,
                       fontsize=FS_TICK, color=INK, ha="center", va="top")   # under the table
     paths = [np.c_[t["eef_pos"][:, 0], -t["eef_pos"][:, 1], t["eef_pos"][:, 2]] for t in by_arm.values()]
-    place_labels(ax, [(np.array([pos[n][0], -pos[n][1], table]), LIBERO_OBJECTS.get(n, n)) for n in targets], np.concatenate(paths),
-                 avoid=[title.get_window_extent(ax.figure.canvas.get_renderer()).extents])
+    on_table = lambda n: np.array([pos[n][0], -pos[n][1], table])  # noqa: E731
+    place_labels(ax, [(on_table(n), LIBERO_OBJECTS.get(n, n)) for n in targets], np.concatenate(paths),
+                 avoid=[title.get_window_extent(ax.figure.canvas.get_renderer()).extents],
+                 others=[on_table(n) for n in pos if n not in targets])
     return dict(task=first["task_id"], init_state=first["init_state_id"], success={arm: bool(t["success"]) for arm, t in by_arm.items()})
 
 
-def place_labels(ax, marks, points, gap=0.065, avoid=()):
+def place_labels(ax, marks, points, gap=0.065, avoid=(), others=()):
     """Name each mark ((x, y, z), text) of a 3-D axes beside it, on whichever of eight sides covers the fewest of `points`
     ([N, 3], the drawn paths) and the other marks and names, as figure text (drawn over every panel). gap: inches;
-    avoid: boxes (x0, y0, x1, y1) in display units that no name may cover (the panel's title)."""
+    avoid: boxes (x0, y0, x1, y1) in display units that no name may cover (the panel's title); others: the places
+    (x, y, z) of marks without a name, which no name may cover either."""
     from mpl_toolkits.mplot3d import proj3d
     fig = ax.figure
     ax.apply_aspect()   # the marks' places on the page are those of the drawn (square) axes, not of the rectangle asked for
@@ -855,6 +858,9 @@ def place_labels(ax, marks, points, gap=0.065, avoid=()):
     sides = [((1, 0), "left", "center"), ((-1, 0), "right", "center"), ((0, 1), "center", "bottom"), ((0, -1), "center", "top"),
              ((0.8, 0.8), "left", "bottom"), ((-0.8, 0.8), "right", "bottom"), ((0.8, -0.8), "left", "top"), ((-0.8, -0.8), "right", "top")]
     taken = [(a[0] - g, a[1] - g, a[0] + g, a[1] + g) for a in anchors] + [tuple(b) for b in avoid]   # the marks themselves
+    if len(others):
+        h = 0.04 * fig.dpi   # an unnamed mark's half-width
+        taken += [(o[0] - h, o[1] - h, o[0] + h, o[1] + h) for o in screen(others)]
     for (_, text), a in zip(marks, anchors):
         probe = fig.text(0, 0, text, fontsize=FS_TICK)
         bb = probe.get_window_extent(r)
