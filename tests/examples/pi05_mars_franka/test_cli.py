@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 import torch
 from config import load_config
-from policy import Bundle
+from policy import Bundle, fake_bundle
 from scene import TASK_SOURCE, Scene, from_checkpoint
 from source import FakeSource
 from statefiles import Recorder, load
@@ -271,6 +271,23 @@ def test_a_policy_command_requires_a_prompt(command, capsys):
     assert "--prompt is required" in capsys.readouterr().err
 
 
+def test_session_requires_a_prompt(capsys):
+    """``session`` runs trials of a task, so its prompt is required before it opens anything."""
+    with pytest.raises(SystemExit) as exit:
+        cli.main(["session", "--config", str(SHIPPED)])
+    assert exit.value.code == 2
+    assert "--prompt is required for 'session'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--record", "--record-states"])
+def test_session_takes_no_recording_flags(flag, capsys):
+    """A session runs many trials; recording names one run's output, so the session refuses the flags."""
+    with pytest.raises(SystemExit) as exit:
+        cli.main(["session", "--config", str(SHIPPED), "--prompt", "pick", flag, "pilot"])
+    assert exit.value.code == 2
+    assert "session records nothing" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("command", ["autonomous", "fc", "probe"])
 def test_corrupted_is_only_for_teleop(command, capsys):
     with pytest.raises(SystemExit) as exit:
@@ -472,13 +489,15 @@ def test_a_real_run_without_the_statistics_file_still_fails_naming_it(fake_hardw
 
 def test_the_command_surface_imports_without_torch_or_c3po():
     """A dry run must not need either, and imports neither Phase D command: cli's imports are the
-    loop's, which are pure at module level; ``study`` and ``analysis`` are imported by their handlers."""
+    loop's, which are pure at module level; ``study``, ``analysis`` and ``session`` are imported by
+    their handlers."""
     code = (
         "import sys, cli; "
         "assert 'torch' not in sys.modules, 'cli imported torch'; "
         "assert 'c3po' not in sys.modules, 'cli imported c3po'; "
         "assert 'study' not in sys.modules, 'cli imported study'; "
         "assert 'analysis' not in sys.modules, 'cli imported analysis'; "
+        "assert 'session' not in sys.modules, 'cli imported session'; "
         "assert hasattr(cli, 'main')"
     )
     subprocess.run(
@@ -616,6 +635,26 @@ def test_a_mode_without_a_task_adapter_calls_load_bundle_exactly_as_before(
     assert cli.main([command, "--prompt", "pick", "--config", str(SHIPPED), "--steps", "1"]) == 0
     assert seen["config"].policy.path == load_config(SHIPPED).policy.path
     assert real_components.instances[-1].kwargs["bundle"].scene is None
+
+
+def test_compose_arm_uses_a_provided_bundle_instead_of_loading(monkeypatch):
+    """The shared-bundle seam: a provided bundle is detached (the same policy, its own cache), never
+    loaded again, and the arm's steering policy wraps the detached copy."""
+    steering = object()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("compose_arm loaded a bundle it was given")
+
+    monkeypatch.setattr(cli, "load_bundle", forbidden)
+    monkeypatch.setattr(cli, "make_steering", lambda bundle, cfg: steering)
+    shared = fake_bundle()
+
+    arm = cli.compose_arm("frs", load_config(SHIPPED), SHIPPED, bundle=shared)
+
+    assert arm.bundle is not shared
+    assert arm.bundle.policy is shared.policy
+    assert arm.bundle._cache is not shared._cache
+    assert arm.steering is steering
 
 
 @pytest.mark.parametrize("command", ["mars-t", "mars"])

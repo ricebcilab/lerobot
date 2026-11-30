@@ -1,0 +1,191 @@
+"""``mars-franka session``: one long-lived process, one trial per typed arm command.
+
+The operator's loop is "run a trial, watch it, kill it if it is wrong, run the next one with a
+different method"; a fresh ``mars-franka fc`` pays the ~56 s ``policy.load_bundle`` every time. A
+session opens the station and the operator's source once, loads one base bundle per distinct task
+checkpoint, and runs one trial per line, so a killed trial costs a prompt rather than a reload.
+
+Every arm is composed through :func:`cli.compose_arm` -- the one composition root -- lazily on first
+use and cached for the process. A steered arm's bundle is the shared group bundle's ``detached()``:
+the same loaded policy, with its own steering policy and plan (so a session shares one load per task
+checkpoint, never the mutable per-arm state). ``teleop`` composes no policy and loads nothing.
+
+A trial is exactly one :class:`loop.Loop` run, which resets the station at the start; ``--steps`` caps
+it, and without it the run lasts until the operator stops it. Ctrl-C inside a trial stops that trial
+(``KeyboardInterrupt`` reaches here, not the CLI) and prints its step count; Ctrl-C at the prompt is a
+blank line, and EOF or ``quit``/``q`` exits 0. The station and the source are closed once, on exit.
+
+A line that is neither a fixed command nor one of this config's ``[modes.<name>]`` tables, and an arm
+that fails to compose (a missing mode table, a missing checkpoint), print one line and leave the
+session running.
+"""
+
+from __future__ import annotations
+
+import sys
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import cli
+from config import SESSION_COMMANDS, STEERED_COMMANDS, Config
+
+PROMPT = "session> "
+
+EXIT_COMMANDS = ("quit", "q")
+"""The commands that end the session; EOF ends it as well."""
+
+HELP = f"commands: {', '.join(('teleop', 'autonomous', *STEERED_COMMANDS, 'help', 'quit'))}"
+"""The one line ``help`` prints; the header only says that help exists."""
+
+HEADER = "session: type help for the commands, quit to exit"
+
+
+@dataclass(frozen=True)
+class Options:
+    """One session's fixed inputs: the session flags, the prompt and the config file they came with."""
+
+    prompt: str
+    config_path: Path
+    steps: int | None = None
+    dry_run: bool = False
+    trace: bool = False
+
+
+def run(config: Config, options: Options) -> int:
+    """Open the station and the source once, run commands until an ending, close both; 0 either way."""
+    with ExitStack() as stack:
+        if not options.dry_run and config.spacemouse.tare:
+            print(
+                "spacemouse: leave the stick at rest while the source opens (it captures the tare)",
+                flush=True,
+            )
+        source = stack.enter_context(closing(cli.open_source(config, options.dry_run)))
+        cli.print_source(source)
+        station = stack.enter_context(closing(cli.open_station(config, options.dry_run)))
+        if options.dry_run:
+            config = cli.dry_run_statistics(stack, config)
+        print(HEADER, flush=True)
+        return _Session(config, options, station, source).read_commands()
+
+
+class _Steps:
+    """The loop's ``on_tick`` hook: counts the control steps the trial began."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def __call__(self, *args: Any) -> None:
+        self.count += 1
+
+
+@dataclass
+class _Session:
+    """One long-lived process: the opened devices and the composed arms, reused across trials."""
+
+    config: Config
+    options: Options
+    station: Any
+    source: Any
+    arms: dict[str, cli.Arm] = field(default_factory=dict)
+    bundles: dict[Path | None, Any] = field(default_factory=dict)
+
+    def read_commands(self) -> int:
+        """Read one command per line until an ending (``quit``, ``q`` or EOF); return 0."""
+        while True:
+            command = self._read()
+            if command is None or command in EXIT_COMMANDS:
+                return 0
+            if not command:
+                continue
+            if command == "help":
+                print(HELP, flush=True)
+                continue
+            self._trial(command)
+
+    def _read(self) -> str | None:
+        """One command, stripped; None at EOF. Ctrl-C at the prompt is a blank line, not an exit."""
+        try:
+            return input(PROMPT).strip()
+        except EOFError:
+            return None
+        except KeyboardInterrupt:
+            print(flush=True)
+            return ""
+
+    def _trial(self, command: str) -> None:
+        """One command as one trial: compose it (once), run one loop over it, report its steps."""
+        try:
+            arm = self._arm(command)
+        except (ValueError, OSError, ImportError) as error:
+            print(f"session: {error}", file=sys.stderr, flush=True)
+            return
+        steps = _Steps()
+        loop = cli.Loop(
+            config=arm.loop_config,
+            station=self.station,
+            mode=arm.loop_mode,
+            source=None if arm.loop_mode == "autonomous" else self.source,
+            bundle=arm.bundle,
+            steering=arm.steering,
+            adapter_from_corruption=arm.adapter_from_corruption,
+        )
+        try:
+            loop.run(
+                prompt=self.options.prompt,
+                max_steps=self.options.steps,
+                trace=self.options.trace or self.options.dry_run,
+                on_tick=steps,
+            )
+        except KeyboardInterrupt:
+            _report(command, steps.count, stopped=True)
+        else:
+            _report(command, steps.count, stopped=False)
+
+    def _arm(self, command: str) -> cli.Arm:
+        """The command's arm, composed on first use and cached: later trials reuse bundle and steering."""
+        if command not in self.arms:
+            self._known(command)
+            bundle = None if command == "teleop" else self._bundle(command)
+            self.arms[command] = cli.compose_arm(
+                command,
+                self.config,
+                self.options.config_path,
+                dry_run=self.options.dry_run,
+                bundle=bundle,
+            )
+        return self.arms[command]
+
+    def _known(self, command: str) -> None:
+        """Refuse a line that is neither a fixed session command nor one of this config's mode tables."""
+        if command not in SESSION_COMMANDS and command not in self.config.modes:
+            raise ValueError(f"unknown command {command!r}: type help for the commands")
+
+    def _bundle(self, command: str) -> Any:
+        """The base bundle the command's task-checkpoint group shares, loaded on first use.
+
+        A dry run has nothing to load (and must not check a checkpoint), so every command shares the
+        one fake bundle. A real run keys the bundle by the checkpoint ``cli.arm_task_checkpoint``
+        resolves, so two arms naming the same checkpoint pay one ``load_bundle``.
+        """
+        checkpoint = None
+        if not self.options.dry_run:
+            checkpoint = cli.arm_task_checkpoint(command, self.config, self.options.config_path)
+        if checkpoint not in self.bundles:
+            self.bundles[checkpoint] = self._load(checkpoint)
+        return self.bundles[checkpoint]
+
+    def _load(self, checkpoint: Path | None) -> Any:
+        """One group's base bundle: ``load_bundle`` with its checkpoint, or the dry run's fake."""
+        if self.options.dry_run:
+            return cli.fake_bundle()
+        if checkpoint is None:
+            return cli.load_bundle(self.config)
+        return cli.load_bundle(self.config, task=checkpoint)
+
+
+def _report(command: str, steps: int, *, stopped: bool) -> None:
+    """The trial's one line: how many control steps it ran, and whether the operator cut it short."""
+    verb = "stopped after" if stopped else "ran"
+    print(f"session: {command}: {verb} {steps} {'step' if steps == 1 else 'steps'}", flush=True)

@@ -1,0 +1,300 @@
+"""The ``session`` command: one process holds the station, the source and each arm's bundle.
+
+No hardware and no checkpoint: the CLI's factories are monkeypatched the way ``test_study.py`` does
+(the station, the source, ``load_bundle`` and ``make_steering``), the loop is the real one, and the
+operator's commands are a monkeypatched ``input``. The loaded bundle is the real ``fake_bundle()``, so
+``Bundle.detached`` and the loop's fixed-action path run as in a ``--dry-run``; one test drives it.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import cli
+import numpy as np
+import pytest
+from policy import fake_bundle
+from source import FakeSource
+
+JOINT = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, 0.75])
+"""A DROID-like pose: every reset and step returns it, so every trial starts from the same scene."""
+
+DEFLECTION = np.array([0.5, -0.5, 0.4, 0.0, 0.0, 0.0])
+
+COMMAND_LIST = "commands: teleop, autonomous, fc, frs, mars-f, mars-u, mars-t, mars, help, quit"
+
+
+def _observation() -> dict[str, np.ndarray]:
+    return {
+        "follower/joint_position": JOINT.copy(),
+        "follower/gripper_position": np.zeros(1),
+        "scene_zed": np.zeros((8, 8, 3), dtype=np.uint8),
+        "wrist_zed": np.zeros((8, 8, 3), dtype=np.uint8),
+    }
+
+
+class _Station:
+    """A deterministic station, counting resets, actions and closes.
+
+    ``interrupt_after`` raises ``KeyboardInterrupt`` from the step that sends that many actions, once:
+    it stands in for the operator's Ctrl-C arriving during a control step.
+    """
+
+    def __init__(self) -> None:
+        self.arm = "follower"
+        self.resets = 0
+        self.actions: list[np.ndarray] = []
+        self.closes = 0
+        self.interrupt_after: int | None = None
+
+    def reset(self) -> dict[str, np.ndarray]:
+        self.resets += 1
+        return _observation()
+
+    def step(self, action: np.ndarray) -> dict[str, np.ndarray]:
+        self.actions.append(np.array(action, copy=True))
+        if self.interrupt_after is not None and len(self.actions) == self.interrupt_after:
+            self.interrupt_after = None
+            raise KeyboardInterrupt
+        return _observation()
+
+    def close(self) -> None:
+        self.closes += 1
+
+
+class _Source(FakeSource):
+    """``FakeSource`` that counts its closes, so "closed once" can be asserted."""
+
+    def __init__(self) -> None:
+        super().__init__(deflection=DEFLECTION)
+        self.closes = 0
+
+    def close(self) -> None:
+        self.closes += 1
+
+
+def _steering() -> SimpleNamespace:
+    """A steering policy as the loop uses it: the adapter holder the ``mars-f`` sync writes."""
+    return SimpleNamespace(adapter=SimpleNamespace(matrix=None))
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    """Fake devices and policy factories through the CLI's names; returns what was built and loaded."""
+    station = _Station()
+    source = _Source()
+    loaded: list[tuple[object, Path | None, object]] = []
+    made: list[tuple[object, object]] = []
+
+    def load(config, task=None):
+        bundle = fake_bundle()
+        loaded.append((config, task, bundle))
+        return bundle
+
+    def make(bundle, steering_cfg):
+        made.append((bundle, steering_cfg))
+        return _steering()
+
+    monkeypatch.setattr(cli, "C3poStation", lambda *args: station)
+    monkeypatch.setattr(cli, "SpaceMouseSource", lambda **kwargs: source)
+    monkeypatch.setattr(cli, "load_bundle", load)
+    monkeypatch.setattr(cli, "make_steering", make)
+    return SimpleNamespace(station=station, source=source, loaded=loaded, made=made)
+
+
+def _operator(monkeypatch, *commands: str | BaseException) -> None:
+    """The session's stdin: the commands in order; an exception instance is raised instead, and an
+    exhausted list raises ``EOFError`` (what Ctrl-D does)."""
+    pending = list(commands)
+
+    def read(prompt: str = "") -> str:
+        if not pending:
+            raise EOFError
+        value = pending.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    monkeypatch.setattr("builtins.input", read)
+
+
+def _config(tmp_path: Path, extra: str = "") -> Path:
+    """A config with the two steered modes the tests use, plus whatever ``extra`` adds."""
+    path = tmp_path / "franka.toml"
+    path.write_text(
+        f'[modes.fc]\nmode = "flow_control"\n\n[modes.frs]\nmode = "frs"\n{extra}', encoding="utf-8"
+    )
+    return path
+
+
+def _session(path: Path, *argv: str) -> int:
+    """``mars-franka session`` over ``path`` with the given extra arguments."""
+    return cli.main(["session", "--config", str(path), "--prompt", "pick the cube", *argv])
+
+
+# ---------------------------------------------------------------- one process, one bundle
+
+
+def test_two_trials_of_the_same_arm_load_the_bundle_once(tmp_path, rig, monkeypatch, capsys):
+    """The arm is composed lazily on first use and cached: the second trial reuses bundle and steering.
+    The header comes before the first prompt and each trial reports how many steps it ran."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, "frs", "frs", "quit")
+
+    assert _session(path, "--steps", "3") == 0
+
+    out = capsys.readouterr().out
+    assert "mars-franka session:" in out
+    assert out.count("session: frs: ran 3 steps") == 2
+    assert len(rig.loaded) == 1
+    assert len(rig.made) == 1
+    assert rig.station.resets == 2 and len(rig.station.actions) == 6
+
+
+def test_two_steered_arms_share_one_loaded_base_policy(tmp_path, rig, monkeypatch):
+    """``fc`` and ``frs`` wrap the same loaded policy: one load, two detached bundles with their own
+    caches and their own steering policies."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, "fc", "frs", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert len(rig.loaded) == 1
+    fc_bundle, fc_steering = rig.made[0]
+    frs_bundle, frs_steering = rig.made[1]
+    assert fc_bundle is not frs_bundle
+    assert fc_bundle.policy is frs_bundle.policy
+    assert fc_bundle._cache is not frs_bundle._cache
+    assert fc_steering is not frs_steering
+    assert len(rig.station.actions) == 2
+
+
+def test_arms_are_grouped_by_the_task_checkpoint_they_name(tmp_path, rig, monkeypatch):
+    """The session loads one bundle per distinct task checkpoint: two arms naming the same checkpoint
+    share it, and a third naming another loads its own."""
+    first = tmp_path / "task-a.pt"
+    first.write_bytes(b"a")
+    second = tmp_path / "task-b.pt"
+    second.write_bytes(b"b")
+    path = _config(
+        tmp_path,
+        f'\n[modes.mars-t]\nmode = "frs"\nadapter_task = "{first}"\n'
+        f'\n[modes.task-a]\nmode = "frs"\nadapter_task = "{first}"\n'
+        f'\n[modes.task-b]\nmode = "frs"\nadapter_task = "{second}"\n',
+    )
+    _operator(monkeypatch, "mars-t", "task-a", "task-b", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert [task for _, task, _ in rig.loaded] == [first, second]
+
+
+# ---------------------------------------------------------------- Ctrl-C and the endings
+
+
+def test_ctrl_c_stops_the_trial_prints_its_steps_and_the_next_command_runs(
+    tmp_path, rig, monkeypatch, capsys
+):
+    """Ctrl-C inside a run stops that trial only: the count is printed and the next command still runs
+    on the same loaded bundle."""
+    rig.station.interrupt_after = 3
+    path = _config(tmp_path)
+    _operator(monkeypatch, "frs", "frs", "quit")
+
+    assert _session(path, "--steps", "10") == 0
+
+    out = capsys.readouterr().out
+    assert "session: frs: stopped after 3 steps" in out
+    assert "session: frs: ran 10 steps" in out
+    assert len(rig.station.actions) == 3 + 10
+    assert len(rig.loaded) == 1
+    assert rig.station.closes == 1
+
+
+def test_ctrl_c_at_the_prompt_does_not_exit_and_teleop_loads_nothing(tmp_path, rig, monkeypatch):
+    """The prompt's Ctrl-C is a blank line: the session keeps reading, teleop runs without a bundle,
+    and the devices close at exit."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, KeyboardInterrupt(), "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert rig.loaded == []
+    assert len(rig.station.actions) == 1
+    assert rig.station.closes == 1 and rig.source.closes == 1
+
+
+@pytest.mark.parametrize("ending", ["quit", "q", None])
+def test_quit_q_and_eof_exit_zero_and_close_the_devices_once(ending, tmp_path, rig, monkeypatch):
+    """``quit``, ``q`` and EOF all exit 0 after one trial, run nothing after the ending, and close the
+    station and the source exactly once."""
+    path = _config(tmp_path)
+    commands = ("frs",) if ending is None else ("frs", ending, "frs")
+    _operator(monkeypatch, *commands)
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert len(rig.station.actions) == 1  # the command after the ending never ran
+    assert rig.station.closes == 1 and rig.source.closes == 1
+
+
+# ---------------------------------------------------------------- one line, still alive
+
+
+def test_an_unknown_command_prints_one_line_and_the_session_stays_alive(tmp_path, rig, monkeypatch, capsys):
+    path = _config(tmp_path)
+    _operator(monkeypatch, "fly", "frs", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    error = capsys.readouterr().err
+    assert error.count("\n") == 1
+    assert "unknown command 'fly'" in error
+    assert len(rig.station.actions) == 1 and len(rig.loaded) == 1
+
+
+def test_a_missing_task_checkpoint_prints_one_line_and_the_session_stays_alive(
+    tmp_path, rig, monkeypatch, capsys
+):
+    missing = tmp_path / "assets" / "task" / "pilot" / "task.pt"  # never written
+    path = _config(tmp_path, f'\n[modes.mars-t]\nmode = "frs"\nadapter_task = "{missing}"\n')
+    _operator(monkeypatch, "mars-t", "frs", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    error = capsys.readouterr().err
+    assert error.count("\n") == 1
+    assert str(missing) in error and "train-task" in error
+    assert len(rig.loaded) == 1  # the arm after the failure loaded; the failed one loaded nothing
+    assert len(rig.station.actions) == 1
+
+
+def test_help_lists_the_commands_without_running_a_trial(tmp_path, rig, monkeypatch, capsys):
+    path = _config(tmp_path)
+    _operator(monkeypatch, "help", "quit")
+
+    assert _session(path) == 0
+
+    assert COMMAND_LIST in capsys.readouterr().out
+    assert rig.station.resets == 0 and len(rig.station.actions) == 0
+
+
+# ---------------------------------------------------------------- the dry run
+
+
+def test_a_dry_run_session_builds_no_hardware_and_no_checkpoint(tmp_path, monkeypatch, capsys):
+    """``--dry-run`` runs the whole command list over ``FakeStation``/``FakeSource``/``fake_bundle``."""
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a dry run built a real object")
+
+    monkeypatch.setattr(cli, "C3poStation", forbidden)
+    monkeypatch.setattr(cli, "SpaceMouseSource", forbidden)
+    monkeypatch.setattr(cli, "load_bundle", forbidden)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "frs", "fc", "teleop", "quit")
+
+    assert _session(path, "--steps", "2", "--dry-run") == 0
+
+    assert capsys.readouterr().out.count("act[") == 6  # three trials of two traced steps

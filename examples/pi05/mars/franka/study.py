@@ -11,9 +11,12 @@ already recorded as the record.
 Every trial is one arm, composed by the CLI's own composition root (:func:`cli.compose_arm`), so an arm
 is a fixed session command (``autonomous``, ``teleop``, ``fc``, ``frs``, ``mars-f``, ``mars-u``,
 ``mars-t``, ``mars``) or a ``[modes.<name>]`` table -- including the S2 "policy + task module, no
-steering" anchor -- and a study needs no new composition. Each arm's bundle and steering policy are
-built **once per block** and reused; a new :class:`loop.Loop` is built per trial, which is cheap and
-gives the trial a fresh episode (the base policy's queues, the operator's latch, the readout's draw).
+steering" anchor -- and a study needs no new composition. The block's arms are grouped by the task
+checkpoint they name: one base bundle is loaded per distinct checkpoint and every arm of a group gets
+its ``detached()`` copy, so a two-arm block of task-free arms pays one ``load_bundle``. Each arm's
+bundle and steering policy are built **once per block** and reused; a new :class:`loop.Loop` is built
+per trial, which is cheap and gives the trial a fresh episode (the base policy's queues, the
+operator's latch, the readout's draw).
 
 A trial is: ``station.reset()``, a digest of that reset observation (the pairing key with ``pair``),
 ``Loop.run(prompt=..., max_steps=[study] max_steps, on_tick=rows, initial_obs=observation)``, the
@@ -367,13 +370,32 @@ class _Trial:
 
 
 def _compose(config: Config, config_path: Path | None, arms: list[str]) -> dict[str, cli.Arm]:
-    """Build each arm once, through the CLI's own composition root.
+    """Build each arm once, through the CLI's own composition root, sharing one bundle per checkpoint.
 
     A mode arm's table is resolved exactly as a session resolves it: the bundle (with the task
     checkpoint when the table names ``adapter_task``), the steering policy, and the
-    ``adapter_from_corruption`` name the loop resolves for a ``mars-f`` table.
+    ``adapter_from_corruption`` name the loop resolves for a ``mars-f`` table. Arms are grouped by the
+    task checkpoint they name -- the same grouping ``cli.arm_task_checkpoint`` gives a session -- so a
+    block loads one base policy per distinct checkpoint and every arm of the group gets it detached.
+    ``teleop`` has no bundle at all and is composed on its own.
     """
-    return {arm: cli.compose_arm(arm, config, config_path or DEFAULT_CONFIG) for arm in arms}
+    path = config_path or DEFAULT_CONFIG
+    composed = {arm: cli.compose_arm(arm, config, path) for arm in arms if arm == "teleop"}
+    for checkpoint, group in _checkpoint_groups(config, path, arms).items():
+        bundle = cli.load_bundle(config) if checkpoint is None else cli.load_bundle(config, task=checkpoint)
+        composed.update({arm: cli.compose_arm(arm, config, path, bundle=bundle) for arm in group})
+    return composed
+
+
+def _checkpoint_groups(config: Config, config_path: Path, arms: list[str]) -> dict[Path | None, list[str]]:
+    """The policy arms grouped by the task checkpoint their table names (``None`` = no checkpoint)."""
+    groups: dict[Path | None, list[str]] = {}
+    for arm in arms:
+        if arm == "teleop":
+            continue
+        checkpoint = cli.arm_task_checkpoint(arm, config, config_path)
+        groups.setdefault(checkpoint, []).append(arm)
+    return groups
 
 
 def _run_block(trial: _Trial, study: StudyConfig, run_dir: Path) -> None:
