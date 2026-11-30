@@ -635,8 +635,9 @@ def open_source(config: Config, dry_run: bool = False) -> Any:
 def print_source(source: Any) -> None:
     """The run header's device line: the node the source took and whether it tared (a fake names none).
 
-    The chosen node is only known after the search has opened the device, so this prints once the
-    source exists; the rest of the header is printed before the devices are opened.
+    With ``path = ""`` the selection is lazy, so the chosen node may not exist yet: the line then
+    names the candidates and says no translation report has arrived. The rest of the header is
+    printed before the devices are opened.
     """
     describe = getattr(source, "describe", None)
     if describe is not None:

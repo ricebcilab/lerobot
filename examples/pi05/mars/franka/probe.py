@@ -24,8 +24,11 @@ the translation triple at offset 1 and — for a payload of 12 bytes or more —
 offset 7. The verdict accepts both layouts: rotation is present when id 2 reports arrive (a SpaceMouse
 Pro and similar) or when the id 1 six-axis report's second triple moved beyond a few counts (a
 SpaceMouse Wireless through its Universal Receiver sends all six axes in one 13-byte report and never
-an id 2). Then it builds the real ``SpaceMouseSource`` and prints the node it picks, the rest
-six-vector and whether it tared.
+an id 2). A configured ``[spacemouse] path`` is checked against the 3Dconnexion nodes and the tally: a
+pin that is not the mouse, or that was silent while another node reported, is a FAIL naming the node
+that did report and the fix (leave ``path = ""`` to let the source search). Then it builds the real
+``SpaceMouseSource`` and prints the node it picks (or that none has reported yet, since selection is
+lazy), the rest six-vector it actually used and whether it tared.
 """
 
 from __future__ import annotations
@@ -395,9 +398,13 @@ class Tally:
 
 @dataclass(frozen=True)
 class SourceFacts:
-    """What the real ``SpaceMouseSource`` reported when the probe built one after the read window."""
+    """What the real ``SpaceMouseSource`` reported when the probe built one after the read window.
 
-    path: str
+    ``path`` is None when no translation report arrived in the probe's window, so the source left the
+    selection lazy; ``rest_assumed_zero`` says the tare captured zeros because nothing had reported.
+    """
+
+    path: str | None
     tare: bool
     rest: NDArray | None
     at_rest: NDArray
@@ -606,6 +613,60 @@ def _source_facts(config: Config) -> tuple[SourceFacts | None, Exception | None]
     return facts, None
 
 
+def _delivered_translation(tally: Tally, node: str) -> bool:
+    """Whether a node delivered a translation report (id 1); a button report alone does not count."""
+    return any(report == REPORT_TRANSLATION for report, _length in tally.seen.get(node, {}))
+
+
+def _translation_text(nodes: Sequence[str]) -> str:
+    """Name the nodes that delivered a translation report, the verb agreeing in number."""
+    verb = "delivered a translation report" if len(nodes) == 1 else "delivered translation reports"
+    return f"{', '.join(nodes)} {verb}"
+
+
+def _pinned_checks(lines: list[str], config: Config, tally: Tally, spacemice: Sequence[str] | None) -> int:
+    """Check a configured ``[spacemouse] path`` against the nodes that are 3Dconnexion and reported.
+
+    The tally reads every node, so it passes while the source would open a dead pinned one: the
+    configured path is checked here. "Reported" is a translation report, because that is what the
+    source reads: a pinned node that only delivered a button report carries no motion. With
+    ``path = ""`` there is nothing to check (the source searches); ``spacemice`` is None when the
+    caller has no node list.
+    """
+    pinned = config.spacemouse.path
+    if not pinned or spacemice is None:
+        return 0
+    reporting = [node for node in spacemice if _delivered_translation(tally, node)]
+    fix = '[spacemouse] path = "" to search'
+    if reporting:
+        fix += f' or path = "{reporting[0]}" to pin it'
+    if pinned not in spacemice:
+        others = (
+            _translation_text(reporting)
+            if reporting
+            else "no 3Dconnexion node delivered a translation report"
+        )
+        return _check(
+            lines,
+            False,
+            f"pinned node {pinned}",
+            f"not a 3Dconnexion node; the 3Dconnexion nodes are {', '.join(spacemice)}; {others}, so "
+            f"set {fix}",
+        )
+    if _delivered_translation(tally, pinned):
+        return _check(
+            lines, True, f"pinned node {pinned}", "delivered a translation report in the read window"
+        )
+    if reporting:
+        return _check(
+            lines,
+            False,
+            f"pinned node {pinned} reports",
+            f"silent in the read window; {_translation_text(reporting)}, so set {fix}",
+        )
+    return 0  # no translation report anywhere: the translation check already fails, the pin is unproven
+
+
 def _mouse_report(
     lines: list[str],
     failures: int,
@@ -613,12 +674,14 @@ def _mouse_report(
     tally: Tally,
     source: SourceFacts | None,
     source_error: Exception | None,
+    spacemice: Sequence[str] | None = None,
 ) -> tuple[list[str], int]:
     """The tallied report, the checks, the scales to copy, and the source's pick, rest and tare.
 
     Rotation is one check over both device layouts: id 2 reports are the pair layout's rotation
     (SpaceMouse Pro and similar), while the combined layout puts it in the id 1 six-axis report's
     second triple (SpaceMouse Wireless through its Universal Receiver) and sends no id 2 at all.
+    ``spacemice`` is the 3Dconnexion node list the configured path is checked against.
     """
     hi = lines.append
     lines.extend(_tally_lines(tally))
@@ -668,29 +731,44 @@ def _mouse_report(
         )
     source_map, sign = list(config.spacemouse.source), [float(value) for value in config.spacemouse.sign]
     hi(f"configured source {source_map}, sign {sign}; channels 0 x, 1 y, 2 z, 3 rx, 4 ry, 5 rz")
-    fallback = _rest_from_tally(tally, config)
+    failures += _pinned_checks(lines, config, tally, spacemice)
     if source is not None:
-        hi(f"source would pick: {source.path}")
-        hi(f"source tare: {'on' if source.tare else 'off'}")
-        if source.rest is not None and not source.rest_assumed_zero:
-            hi(
-                f"rest six-vector [x y z rx ry rz]: {_vec(source.rest)} "
-                "(captured at start, after the node reported and the stick settled)"
-            )
-            hi(f"at rest after tare: {_vec(source.at_rest)}")
+        if source.path is None:
+            hi("source would pick: none yet (no translation report in the read window)")
         else:
-            why = (
-                "rest assumed zero: the node has not reported"
-                if source.rest_assumed_zero
-                else "no tare captured"
-            )
-            hi(f"rest six-vector [x y z rx ry rz]: {_vec(fallback)} ({why}; last raw reports)")
+            hi(f"source would pick: {source.path}")
+        hi(f"source tare: {'on' if source.tare else 'off'}")
+        _rest_line(lines, source)
     else:
         failures += _check(lines, False, "source", _error(source_error))
         hi(
-            f"rest six-vector [x y z rx ry rz]: {_vec(fallback)} (from the last raw reports; the source is absent)"
+            f"rest six-vector [x y z rx ry rz]: {_vec(_rest_from_tally(tally, config))} "
+            "(from the last raw reports; the source is absent)"
         )
     return lines, failures
+
+
+def _rest_line(lines: list[str], source: SourceFacts) -> None:
+    """The rest six-vector the source actually used: never a vector it did not subtract.
+
+    Captured and assumed-zero are different findings and the report must not blur them; the tally's
+    fallback belongs to the absent-source case, where there is no offset to report at all.
+    """
+    if not source.tare:
+        lines.append("rest six-vector [x y z rx ry rz]: none (tare off: the source subtracts nothing)")
+    elif source.rest_assumed_zero:
+        lines.append(
+            f"rest six-vector [x y z rx ry rz]: {_vec(np.zeros(TWIST_DIMS))} "
+            "(rest assumed zero: the node has not reported; the source subtracts zero)"
+        )
+    elif source.rest is not None:
+        lines.append(
+            f"rest six-vector [x y z rx ry rz]: {_vec(source.rest)} "
+            "(captured at start, after the node reported and the stick settled)"
+        )
+        lines.append(f"at rest after tare: {_vec(source.at_rest)}")
+    else:
+        lines.append("rest six-vector [x y z rx ry rz]: none (no tare captured)")
 
 
 def spacemouse_section(config: Config, lines: list[str] | None = None) -> Report:
@@ -747,7 +825,7 @@ def spacemouse_section(config: Config, lines: list[str] | None = None) -> Report
             with contextlib.suppress(OSError):
                 os.close(fd)
     source, source_error = _source_facts(config)
-    lines, failures = _mouse_report(lines, failures, config, tally, source, source_error)
+    lines, failures = _mouse_report(lines, failures, config, tally, source, source_error, spacemice)
     return lines, failures, None
 
 

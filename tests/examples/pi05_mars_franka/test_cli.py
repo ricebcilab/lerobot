@@ -402,7 +402,7 @@ def test_the_shipped_config_is_the_study_config():
     assert config.spacemouse.source == (1, 0, 2, 4, 3, 5)
     assert config.spacemouse.sign == (1.0, 1.0, -1.0, 1.0, 1.0, -1.0)
     assert config.spacemouse.gain == (1.0, 1.0, 1.0, 1.0, 1.0, 1.5)
-    assert config.spacemouse.path == "/dev/hidraw8"
+    assert config.spacemouse.path == ""  # the search: the receiver's numbering moves across boots
     assert config.recording.dir == EXAMPLE_DIR / "outputs" / "mars_franka"
     # Phase B's tables: the study's calibration session and the trainer's loop
     assert config.user.states == EXAMPLE_DIR / "assets" / "states" / "pilot"
@@ -1191,17 +1191,19 @@ def test_the_run_header_names_the_source_and_its_tare(real_components, monkeypat
 
 
 def test_an_empty_spacemouse_path_means_search(real_components, tmp_path):
-    """The empty path is the search. The shipped config pins /dev/hidraw8, so a variant writes ""."""
+    """The empty path is the search: the source opens every 3Dconnexion node and uses the first
+    that reports."""
     path = _write(tmp_path, '[spacemouse]\npath = ""\nhid_id = ""\n')
     assert cli.main(["teleop", "--config", str(path), "--steps", "1"]) == 0
     mouse = real_components.instances[-1].kwargs["source"]
     assert mouse.kwargs["path"] is None and mouse.kwargs["hid_id"] is None
 
 
-def test_the_shipped_spacemouse_path_is_passed_through(real_components):
+def test_the_shipped_spacemouse_path_searches(real_components):
+    """The shipped config lets the source select: no pinned node to go stale."""
     assert cli.main(["teleop", "--config", str(SHIPPED), "--steps", "1"]) == 0
     mouse = real_components.instances[-1].kwargs["source"]
-    assert mouse.kwargs["path"] == "/dev/hidraw8" and mouse.kwargs["hid_id"] is None
+    assert mouse.kwargs["path"] is None and mouse.kwargs["hid_id"] is None
 
 
 @pytest.mark.parametrize(
