@@ -347,6 +347,55 @@ def test_flow_control_writes_the_command_into_tau_chunk_steps():
     np.testing.assert_allclose(policy.last_chunk[0, :, :3].numpy(), np.tile(expected, (CHUNK, 1)), atol=1e-6)
 
 
+def test_flow_control_writes_a_seven_dim_command_in_action_units():
+    # The Franka's steerable width is 7 (n_dims=7): command and statistics are both 7 wide and sliced to the
+    # commanded dims; dims outside them keep the noise (ones here, so an untouched dim is visible).
+    mean, std = np.linspace(-0.3, 0.3, 7), np.full(7, 0.5)
+    command = np.array([0.5, 0.1, -0.2, 0.3, 0.0, 0.05, -0.05])
+    policy = FakePolicy()
+    policy.noise = lambda: torch.ones(1, CHUNK, MAX_DIM)
+    wrapper = _fc(policy, tuple(command), postprocessor(mean=mean, std=std), dims=slice(0, 7))
+    wrapper.select_action({})
+    written = policy.last_chunk
+    expected = (command - mean) / std
+    np.testing.assert_allclose(written[0, :, :7].numpy(), np.tile(expected, (CHUNK, 1)), atol=1e-6)
+    torch.testing.assert_close(written[0, :, 7:], torch.ones(CHUNK, MAX_DIM - 7))
+
+
+def test_flow_control_writes_a_per_step_command():
+    # A (B, H, n) command is written step by step, each step's own command in the noise prior's units.
+    mean, std = np.zeros(7), np.full(7, 2.0)
+    commands = (np.arange(1.0, 22.0) / 10).reshape(1, 3, 7)  # (B=1, H=3, n=7)
+    policy = FakePolicy()
+    policy.noise = lambda: torch.ones(1, CHUNK, MAX_DIM)
+    wrapper = _fc(policy, post=postprocessor(mean=mean, std=std), dims=slice(0, 7), tau=3)
+    chunk, _ = wrapper.chunk_for({}, commands)
+    np.testing.assert_allclose(chunk[0, :3, :7].numpy(), commands[0] / std, atol=1e-6)
+    torch.testing.assert_close(chunk[0, 3:], torch.ones(CHUNK - 3, MAX_DIM))
+    torch.testing.assert_close(chunk[0, :3, 7:], torch.ones(3, MAX_DIM - 7))
+
+
+def test_flow_control_numeric_gain_writes_only_the_commanded_dims():
+    # The 3-dim arm is unchanged: ic_gain * command, no statistics; a wider command is sliced to dims and the
+    # other dims keep their noise.
+    policy = FakePolicy()
+    policy.noise = lambda: torch.ones(1, CHUNK, MAX_DIM)
+    wrapper = _fc(policy, (0.5, -0.25, 0.125), tau=2, lam=1, ic_gain=2.0)
+    wrapper.select_action({})
+    written = policy.last_chunk
+    np.testing.assert_allclose(written[0, :2, :3].numpy(), np.tile([1.0, -0.5, 0.25], (2, 1)), atol=1e-6)
+    torch.testing.assert_close(written[0, :2, 3:], torch.ones(2, MAX_DIM - 3))
+    torch.testing.assert_close(written[0, 2:], torch.ones(CHUNK - 2, MAX_DIM))
+
+    wide = FakePolicy()
+    wide.noise = lambda: torch.ones(1, CHUNK, MAX_DIM)
+    wrapper = _fc(wide, (0.5, -0.25, 0.125, 9.0, 9.0, 9.0, 9.0), dims=slice(0, 3), ic_gain=2.0)
+    wrapper.select_action({})
+    written = wide.last_chunk
+    np.testing.assert_allclose(written[0, :, :3].numpy(), np.tile([1.0, -0.5, 0.25], (CHUNK, 1)), atol=1e-6)
+    torch.testing.assert_close(written[0, :, 3:], torch.ones(CHUNK, MAX_DIM - 3))
+
+
 def test_flow_control_zeroes_the_named_dims_in_the_steered_steps():
     # Kao et al. on LIBERO (App. G.1): the dims the command does not set, there rotation, are 0 in the steered steps;
     # the gripper, the padding, the later steps and an idle row keep their noise.

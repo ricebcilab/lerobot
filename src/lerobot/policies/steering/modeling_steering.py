@@ -1322,7 +1322,8 @@ class FlowControlSteering(_ChunkSteering):
     only (Kao et al.'s method), 0 writes nothing (the policy alone), more keeps re-writing as the flow proceeds (the
     lab's earlier variant, whose ``n_guided_steps`` was this lambda, with the whole chunk written in action units).
     ``ic_gain="action"`` writes the command in the checkpoint's action units, ``(command - mean) / std`` (needs the
-    ``postprocessor``), which with ``tau`` = the whole chunk and ``lam`` 1 is the arm the recorded human study ran.
+    ``postprocessor``; its statistics are kept at full action width and sliced to the commanded ``dims``, as is the
+    command), which with ``tau`` = the whole chunk and ``lam`` 1 is the arm the recorded human study ran.
     Guidance is skipped while the input is inside ``deadband``, so idle input means pure policy. A command may also
     be a chunk of commands, one per step (B, H, n), written step by step.
     """
@@ -1345,8 +1346,7 @@ class FlowControlSteering(_ChunkSteering):
         )  # dims set to 0 where the command is written (Kao et al. on LIBERO: rotation)
         self._mean = self._std = None
         if postprocessor is not None:
-            mean, std = self.action_mean_std(postprocessor)
-            self._mean, self._std = mean[:3], std[:3]
+            self._mean, self._std = self.action_mean_std(postprocessor)
         self.tau = tau  # the setters validate against the policy's config
         self.lam = lam
         self.ic_gain = ic_gain
@@ -1432,11 +1432,11 @@ class FlowControlSteering(_ChunkSteering):
         if self._pending_target is None:  # in the noise prior's units: ic_gain x command, or the action units
             command = self._pending_command
             if self._ic_gain == "action":
-                written = (np.asarray(command, dtype=np.float64) - self._mean) / self._std
+                command = np.asarray(command, dtype=np.float64)[..., self._dims]
+                written = (command - self._mean[self._dims]) / self._std[self._dims]
             else:
-                written = self._ic_gain * (
-                    command if torch.is_tensor(command) else np.asarray(command, dtype=np.float64)
-                )
+                command = command if torch.is_tensor(command) else np.asarray(command, dtype=np.float64)
+                written = self._ic_gain * command[..., self._dims]
             target = torch.as_tensor(written, dtype=x_t.dtype, device=x_t.device)
             self._pending_target = (
                 target[:, None] if target.dim() == 2 else target
