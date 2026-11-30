@@ -15,6 +15,10 @@ it, and without it the run lasts until the operator stops it. Ctrl-C inside a tr
 (``KeyboardInterrupt`` reaches here, not the CLI) and prints its step count; Ctrl-C at the prompt is a
 blank line, and EOF or ``quit``/``q`` exits 0. The station and the source are closed once, on exit.
 
+A ``prompt <text>`` line changes the task text for the next trial, so the operator can retarget the
+VLA without paying the load again; the running trial is untouched (it reads the text when it starts),
+and the header and a bare ``prompt`` report the text in force.
+
 A line that is neither a fixed command nor one of this config's ``[modes.<name>]`` tables, and an arm
 that fails to compose (a missing mode table, a missing checkpoint), print one line and leave the
 session running.
@@ -36,10 +40,16 @@ PROMPT = "session> "
 EXIT_COMMANDS = ("quit", "q")
 """The commands that end the session; EOF ends it as well."""
 
-HELP = f"commands: {', '.join(('teleop', 'autonomous', *STEERED_COMMANDS, 'help', 'quit'))}"
+HELP_COMMANDS = ("teleop", "autonomous", *STEERED_COMMANDS, "prompt <text>", "help", "quit")
+"""The words ``help`` lists; ``prompt`` takes the rest of its line as the task text."""
+
+HELP = f"commands: {', '.join(HELP_COMMANDS)}; prompt <text> changes the task text for the next trial"
 """The one line ``help`` prints; the header only says that help exists."""
 
-HEADER = "session: type help for the commands, quit to exit"
+
+def _header(prompt: str) -> str:
+    """The session's first line: the task text in force, and where help and the exit are."""
+    return f"session: prompt {prompt!r}; type help for the commands, quit to exit"
 
 
 @dataclass(frozen=True)
@@ -66,8 +76,8 @@ def run(config: Config, options: Options) -> int:
         station = stack.enter_context(closing(cli.open_station(config, options.dry_run)))
         if options.dry_run:
             config = cli.dry_run_statistics(stack, config)
-        print(HEADER, flush=True)
-        return _Session(config, options, station, source).read_commands()
+        print(_header(options.prompt), flush=True)
+        return _Session(config, options, station, source, options.prompt).read_commands()
 
 
 class _Steps:
@@ -82,30 +92,37 @@ class _Steps:
 
 @dataclass
 class _Session:
-    """One long-lived process: the opened devices and the composed arms, reused across trials."""
+    """One long-lived process: the opened devices, the composed arms and the task text in force."""
 
     config: Config
     options: Options
     station: Any
     source: Any
+    prompt: str
     arms: dict[str, cli.Arm] = field(default_factory=dict)
     bundles: dict[Path | None, Any] = field(default_factory=dict)
 
     def read_commands(self) -> int:
         """Read one command per line until an ending (``quit``, ``q`` or EOF); return 0."""
         while True:
-            command = self._read()
-            if command is None or command in EXIT_COMMANDS:
+            line = self._read()
+            if line is None:
                 return 0
-            if not command:
+            word, _, rest = line.partition(" ")
+            if word in EXIT_COMMANDS:
+                return 0
+            if not word:
                 continue
-            if command == "help":
+            if word == "help":
                 print(HELP, flush=True)
                 continue
-            self._trial(command)
+            if word == "prompt":
+                self._change_prompt(rest.strip())
+                continue
+            self._trial(word)
 
     def _read(self) -> str | None:
-        """One command, stripped; None at EOF. Ctrl-C at the prompt is a blank line, not an exit."""
+        """One line, stripped; None at EOF. Ctrl-C at the prompt is a blank line, not an exit."""
         try:
             return input(PROMPT).strip()
         except EOFError:
@@ -113,6 +130,15 @@ class _Session:
         except KeyboardInterrupt:
             print(flush=True)
             return ""
+
+    def _change_prompt(self, text: str) -> None:
+        """Set the next trial's text, or with no text report the one in force and how to change it."""
+        if not text:
+            print(f"session: prompt {self.prompt!r}", flush=True)
+            print("type prompt <text> to change it", flush=True)
+            return
+        self.prompt = text
+        print(f"session: prompt now {text!r}", flush=True)
 
     def _trial(self, command: str) -> None:
         """One command as one trial: compose it (once), run one loop over it, report its steps."""
@@ -133,7 +159,7 @@ class _Session:
         )
         try:
             loop.run(
-                prompt=self.options.prompt,
+                prompt=self.prompt,
                 max_steps=self.options.steps,
                 trace=self.options.trace or self.options.dry_run,
                 on_tick=steps,
