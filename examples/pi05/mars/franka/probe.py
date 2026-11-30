@@ -613,22 +613,39 @@ def _source_facts(config: Config) -> tuple[SourceFacts | None, Exception | None]
     return facts, None
 
 
+def _delivered_translation(tally: Tally, node: str) -> bool:
+    """Whether a node delivered a translation report (id 1); a button report alone does not count."""
+    return any(report == REPORT_TRANSLATION for report, _length in tally.seen.get(node, {}))
+
+
+def _translation_text(nodes: Sequence[str]) -> str:
+    """Name the nodes that delivered a translation report, the verb agreeing in number."""
+    verb = "delivered a translation report" if len(nodes) == 1 else "delivered translation reports"
+    return f"{', '.join(nodes)} {verb}"
+
+
 def _pinned_checks(lines: list[str], config: Config, tally: Tally, spacemice: Sequence[str] | None) -> int:
     """Check a configured ``[spacemouse] path`` against the nodes that are 3Dconnexion and reported.
 
     The tally reads every node, so it passes while the source would open a dead pinned one: the
-    configured path is checked here. With ``path = ""`` there is nothing to check (the source
-    searches); ``spacemice`` is None when the caller has no node list.
+    configured path is checked here. "Reported" is a translation report, because that is what the
+    source reads: a pinned node that only delivered a button report carries no motion. With
+    ``path = ""`` there is nothing to check (the source searches); ``spacemice`` is None when the
+    caller has no node list.
     """
     pinned = config.spacemouse.path
     if not pinned or spacemice is None:
         return 0
-    reporting = [node for node in spacemice if tally.seen.get(node)]
+    reporting = [node for node in spacemice if _delivered_translation(tally, node)]
     fix = '[spacemouse] path = "" to search'
     if reporting:
         fix += f' or path = "{reporting[0]}" to pin it'
     if pinned not in spacemice:
-        others = f"{', '.join(reporting)} reported" if reporting else "no 3Dconnexion node reported"
+        others = (
+            _translation_text(reporting)
+            if reporting
+            else "no 3Dconnexion node delivered a translation report"
+        )
         return _check(
             lines,
             False,
@@ -636,16 +653,18 @@ def _pinned_checks(lines: list[str], config: Config, tally: Tally, spacemice: Se
             f"not a 3Dconnexion node; the 3Dconnexion nodes are {', '.join(spacemice)}; {others}, so "
             f"set {fix}",
         )
-    if tally.seen.get(pinned):
-        return _check(lines, True, f"pinned node {pinned}", "reported in the read window")
+    if _delivered_translation(tally, pinned):
+        return _check(
+            lines, True, f"pinned node {pinned}", "delivered a translation report in the read window"
+        )
     if reporting:
         return _check(
             lines,
             False,
             f"pinned node {pinned} reports",
-            f"silent in the read window; {', '.join(reporting)} reported, so set {fix}",
+            f"silent in the read window; {_translation_text(reporting)}, so set {fix}",
         )
-    return 0  # nothing reported anywhere: the translation check already fails, the pin is unproven
+    return 0  # no translation report anywhere: the translation check already fails, the pin is unproven
 
 
 def _mouse_report(

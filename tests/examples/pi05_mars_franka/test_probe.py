@@ -466,7 +466,7 @@ def test_a_pinned_node_that_is_not_3dconnexion_fails_and_names_the_reporting_nod
     assert failures == 2  # the stale pin and the missing rotation
     assert "[FAIL] pinned node /dev/hidraw8: not a 3Dconnexion node" in text
     assert "/dev/hidraw3, /dev/hidraw4, /dev/hidraw5, /dev/hidraw6, /dev/hidraw7" in text
-    assert "/dev/hidraw7 reported" in text
+    assert "/dev/hidraw7 delivered a translation report" in text
     assert 'set [spacemouse] path = "" to search' in text
     assert 'path = "/dev/hidraw7" to pin it' in text
 
@@ -484,7 +484,26 @@ def test_a_pinned_3dconnexion_node_that_stayed_silent_fails_and_names_the_report
     text = "\n".join(lines)
     assert failures == 2  # the silent pin and the missing rotation
     assert "[FAIL] pinned node /dev/hidraw3 reports: silent in the read window" in text
-    assert "/dev/hidraw7 reported" in text
+    assert "/dev/hidraw7 delivered a translation report" in text
+    assert 'set [spacemouse] path = "" to search' in text
+
+
+def test_a_pinned_node_with_only_a_button_report_fails_and_names_the_translation_node():
+    """A pin can land on the receiver's button interface: that node reports (a press), but never the
+    translation report the source reads, so a button report must not pass the check."""
+    tally = probe.Tally()
+    _tally(bytes([3, 1]), tally, "/dev/hidraw3")  # the pinned node: a button report only
+    _tally(_report(1, 350, -40, 12), tally, "/dev/hidraw7")  # the interface that carries the motion
+    lines, failures = _mouse_report(
+        tally,
+        source=_source_facts(path="/dev/hidraw3"),
+        config=_pinned_config("/dev/hidraw3"),
+        spacemice=SPACEMICE,
+    )
+    text = "\n".join(lines)
+    assert failures == 2  # the pinned node and the missing rotation
+    assert "[FAIL] pinned node /dev/hidraw3 reports: silent in the read window" in text
+    assert "/dev/hidraw7 delivered a translation report" in text
     assert 'set [spacemouse] path = "" to search' in text
 
 
@@ -496,7 +515,9 @@ def test_a_pinned_node_that_reported_passes_the_check():
         config=config,
         spacemice=SPACEMICE,
     )
-    assert "[PASS] pinned node /dev/hidraw7: reported in the read window" in "\n".join(lines)
+    assert "[PASS] pinned node /dev/hidraw7: delivered a translation report in the read window" in "\n".join(
+        lines
+    )
 
 
 def test_an_empty_path_adds_no_check():
