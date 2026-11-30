@@ -362,6 +362,29 @@ def test_flow_control_writes_a_seven_dim_command_in_action_units():
     torch.testing.assert_close(written[0, :, 7:], torch.ones(CHUNK, MAX_DIM - 7))
 
 
+def test_flow_control_action_units_write_a_tensor_command_without_numpy(monkeypatch):
+    # A GPU run hands flow control a device tensor, which has no NumPy view: the action-units write must stay in
+    # torch. The patch stands in for CUDA on the CPU (FakePolicy's noise and the command both live there).
+    mean, std = np.linspace(-0.3, 0.3, 7), np.full(7, 0.5)
+    values = np.array([0.5, 0.1, -0.2, 0.3, 0.0, 0.05, -0.05])
+    expected = torch.as_tensor((values - mean) / std, dtype=torch.float32).expand(CHUNK, 7)
+    policy = FakePolicy()
+    policy.noise = lambda: torch.ones(1, CHUNK, MAX_DIM)
+    wrapper = _fc(policy, post=postprocessor(mean=mean, std=std), dims=slice(0, 7))
+
+    def no_numpy(*_args, **_kwargs):
+        raise AssertionError("a tensor command must not be read through NumPy")
+
+    monkeypatch.setattr(torch.Tensor, "numpy", no_numpy)
+    monkeypatch.setattr(torch.Tensor, "__array__", no_numpy)
+    command = torch.as_tensor(values, dtype=torch.float32)  # the processor step's dtype
+    chunk, _ = wrapper.chunk_for({}, command[None])  # a tensor command: the torch arm
+    torch.testing.assert_close(chunk[0, :, :7], expected, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(chunk[0, :, 7:], torch.ones(CHUNK, MAX_DIM - 7))
+    chunk, _ = wrapper.chunk_for({}, values)  # the same values as a NumPy command: the NumPy arm is unchanged
+    torch.testing.assert_close(chunk[0, :, :7], expected, rtol=1e-6, atol=1e-6)
+
+
 def test_flow_control_writes_a_per_step_command():
     # A (B, H, n) command is written step by step, each step's own command in the noise prior's units.
     mean, std = np.zeros(7), np.full(7, 2.0)

@@ -1432,8 +1432,13 @@ class FlowControlSteering(_ChunkSteering):
         if self._pending_target is None:  # in the noise prior's units: ic_gain x command, or the action units
             command = self._pending_command
             if self._ic_gain == "action":
-                command = np.asarray(command, dtype=np.float64)[..., self._dims]
-                written = (command - self._mean[self._dims]) / self._std[self._dims]
+                mean, std = self._mean[self._dims], self._std[self._dims]
+                if torch.is_tensor(command):  # a GPU run's: statistics to it, and the write stays in torch
+                    mean = torch.as_tensor(mean, dtype=command.dtype, device=command.device)
+                    std = torch.as_tensor(std, dtype=command.dtype, device=command.device)
+                    written = (command[..., self._dims] - mean) / std
+                else:
+                    written = (np.asarray(command, dtype=np.float64)[..., self._dims] - mean) / std
             else:
                 command = command if torch.is_tensor(command) else np.asarray(command, dtype=np.float64)
                 written = self._ic_gain * command[..., self._dims]
