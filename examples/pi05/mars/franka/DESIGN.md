@@ -3,7 +3,7 @@
 Status: interface freeze for Phase A. Owner: lead. Implementers: subagents, one slice each, on their own
 branches. This file is the contract; a slice that must change it reports the change instead of making it.
 
-This example runs π0.5-DROID on an N-Droids Franka station through `c3po`, under teleop and five shared
+This example runs π0.5-DROID on an N-Droids Franka station through `c3po`, under teleop and six shared
 commands (`fc`, `frs`, `mars-f`, `mars-u`, `mars-t`, `mars`; the last three need checkpoints from Phases B/C).
 The methods are `lerobot.policies.steering`'s; this folder is plumbing. Replaces the `mars-franka` branch's
 example, which drove its own clock and was never brought up.
@@ -33,7 +33,7 @@ The first action of an episode is computed from the `reset()` observation.
 
 | quantity | unit |
 |---|---|
-| SpaceMouse axes | deflection in [-1, 1] (raw counts / full scale) |
+| SpaceMouse axes | deflection in [-1, 1] (raw counts / full scale, permuted by `source`, signed, scaled by `gain`) |
 | twist | 3 linear (m/s) + 3 angular (rad/s) |
 | joint velocity `qdot` | rad/s |
 | **action unit** | the checkpoint's action scale: one unit = 0.2 rad per control step at 15 Hz = **3 rad/s** |
@@ -66,12 +66,37 @@ SpaceMouse 6 axes  (translation: command.translation_gain m/s at full deflection
 - `J(q0)`'s linear block is rank 3 and the full 6-row block rank 6 (the arm is 7-DoF, one redundant dim).
 - **`gain`** (`command.gain = "auto" | float`): `auto` is `1 / ||F||_2` when corruption is on, else 1.0, so
   the corrupted command cannot clip. Clipping is a nonlinearity that would break the lifting argument.
-- **deadband** is in action units (`command.deadband`, default 0.02), not deflections: below it the operator
-  counts as idle and the row gets the policy's own chunk (`SteeringConfig.deadband`).
+- **deadband** is in action units (`command.deadband`, shipped 0.0), not deflections: below it the operator
+  counts as idle and the row gets the policy's own chunk (`SteeringConfig.deadband`). 0.0 means nothing is
+  idle, so the interface's noise is present at rest too; that is the experiment's premise, not a bug.
 - **`q0`** is `command.q0` (7 joint angles) when set, else the station's `reset()` pose, captured once at
   connect. `probe` prints it, and the session record names it.
 - The **gripper** is the operator's in teleop (button: open/close) and **the policy's** in every shared mode
   (it is dim 7 of an 8-wide action; the command covers dims 0-6 only and the steering core delegates 7+).
+
+### The interface is three layers
+
+The **device** layer is the raw hidraw report: one 13-byte id 1 report on `/dev/hidraw8`, translation at
+offset 1 and rotation at offset 7. The **interface** layer maps the device's six channels to the
+operator's twist: `[spacemouse]`'s `source` (the permutation), `sign` (strictly ±1 sensor semantics),
+`gain` (a per-channel sensitivity applied after the sign), `full_scale`/`rotation_full_scale` and
+`tare`, plus `[command]`'s `translation_gain`, `rotation_gain`, `twist_length`, `deadband` and `q0`. The
+**experiment** layer is `[readout]`'s corruption, noise and seed and the method knobs.
+
+The middle layer belongs to the experiment, not to comfort. The cue speeds are the recorded deflections
+× `translation_gain` (`cues.magnitudes`), and the trainer replays the readout from the config, so a
+different permutation, sign, per-channel gain, command gain or readout is a different condition.
+`interface.py` hashes those semantic fields; a states file records the digest, and `train-user` and
+`validate-user` refuse a file collected under another interface (Phase B).
+
+- **`translation_gain`** and **`rotation_gain`** (0.6 m/s and 1.0 rad/s shipped) set the command's
+  magnitude in action units at full deflection, and hence its signal-to-noise ratio against
+  `[readout] noise`. Freeze them per study.
+- **`twist_length`** is the mixed-unit scale of the 6-row solve. On this 7-DoF arm it is inert: the
+  damped solve's weighting cancels, `F7` is the same to float precision, and the command moves <0.1%
+  between 0.2 and 1.0 (`test_bridge` pins it). It is a unit, not a feel knob.
+- The per-channel **`gain`** is a sensitivity choice (the rz axis needed 1.5 on the shipped device),
+  while the **sign** stays strictly ±1: a sensitivity in the sign array would conflate the two.
 
 ## Files
 
@@ -86,7 +111,9 @@ examples/pi05/mars/franka/
   policy.py          pi0.5 loading, normalization-statistics install, SteeringPolicy per mode, teleop action
   source.py          the operator's device: the DeflectionSource port, the SpaceMouse and a fake
   loop.py            the one control loop, the record loop, the per-tick trace line
+  interface.py       pure: the semantic interface's SHA-256 (SpaceMouse mapping, [command], [readout])
   cli.py             `mars-franka <command>`: argument parsing, config load, composition root
+  session.py         one station, one source, one load per task checkpoint, one Loop per line
   probe.py           prints what the station and the checkpoint actually are; moves nothing
   configs/franka.toml  the study config (station, cameras, policy, command, readout, steering, [modes.*])
   assets/droid/norm_stats.json   gitignored (assets/.gitignore); from openpi-assets (see assets/README.md)
@@ -120,7 +147,9 @@ def nominal_pose(obs: dict, arm: str) -> NDArray       # (7,)
 twist are scaled by `length` (a symmetric weighting, `min ||S(J qdot - twist)||`), so metres and radians enter
 the least-squares with the same weight and `J qdot = twist` is unchanged. Damping (`lambda = 1e-2`) is used in
 `joint_velocity` only; `corruption_lift`/`lift_inverse` use the undamped Moore-Penrose right inverse of the
-same scaled Jacobian, because the exact-inverse property below needs `J J+ = I6`.
+same scaled Jacobian, because the exact-inverse property below needs `J J+ = I6`. On this 7-DoF arm the
+weighting cancels to float precision, so `length` is inert here: `F7` is the same and the command moves
+<0.1% between 0.2 and 1.0 (`test_bridge` pins it). It is a unit, not a feel knob.
 `matrix6_from_spec` accepts the repo's corruption grammar on the 3x3 translation block — `lerobot.teleoperators.readout.matrix_spec(spec, 3)`'s
 forms: `{rotation_z_deg: d}`, `{scale: [sx, sy, sz]}`, `{M: rows}` (or bare rows), and `{random: {...}}` drawn
 per trial from `rng` with LIBERO's semantics (`R(axis, angle) @ diag(gains)`, axis uniform on the sphere,
@@ -206,7 +235,8 @@ class DeflectionSource(Protocol):
     def reset(self) -> None           # a new episode: clear the latch
     def close(self) -> None
 class SpaceMouseSource:               # wraps SpaceMouseTwist on the node that reports motion;
-                                      # tared (rest six-vector subtracted); lerobot import is lazy
+                                      # tared (rest six-vector subtracted, or zero when the node is
+                                      # silent at rest); lerobot import is lazy
 class FakeSource:                     # tests and --dry-run
 class Loop:
     def __init__(self, *, config, station, mode: str, source=None, bundle=None, steering=None,
@@ -240,16 +270,48 @@ matrix, because that matrix *is* the session's corruption.
 ### `cli.py`
 
 ```
-mars-franka <command> [--config PATH] [--prompt TEXT] [--record NAME] [--steps N] [--trace] [--dry-run]
-commands: autonomous, teleop, fc, frs, mars-f, mars-u, mars-t, mars, probe
+mars-franka <command> [--config PATH] [--prompt TEXT] [--record NAME] [--record-states NAME]
+           [--steps N] [--trace] [--dry-run] [--corrupted]
+commands: autonomous, teleop, fc, frs, mars-f, mars-u, mars-t, mars, session, probe
+          (Phases B-D add train-user, validate-user, train-task, study, analyse)
 ```
 `teleop` without `--corrupted` uses the **clean** readout (no corruption, no noise): that is the
 demonstration-collection path. `teleop --corrupted` applies `[readout]`. Every shared mode applies
 `[readout]`. `--dry-run` uses `FakeStation` and never imports c3po or torch, and prints every action.
-`--config` defaults to `examples/pi05/mars/franka/configs/franka.toml`. `--prompt` is required by the seven
-policy commands and optional for `teleop`/`probe`; `--corrupted` is teleop's alone; `--record` works for every
-session command but `probe`; `--steps` caps a non-recording run only. A dry run with the shipped corrupted
-readout and no statistics file prints that it substituted a stand-in action std, and only there.
+`--config` defaults to `examples/pi05/mars/franka/configs/franka.toml`. `--prompt` is required by every
+command that runs a policy or a session (the seven policy commands and `session`) and optional for
+`teleop`/`probe`/`analyse`; `--corrupted` is teleop's alone; `--record` and `--record-states` work for
+every session command but `probe` and `session`; `--steps` caps a non-recording run, and a session caps
+each of its trials. A dry run with the shipped corrupted readout and no statistics file prints that it
+substituted a stand-in action std, and only there.
+
+### `session.py` — one load, many trials
+
+`mars-franka session` is the operator's compare-methods loop: `policy.load_bundle` is once per process
+per distinct task checkpoint, so a killed trial costs a prompt rather than a reload. It opens the
+station and the source once, composes each typed arm through `cli.compose_arm` lazily and caches it,
+and runs one `Loop` per line. A steered arm's bundle is the shared bundle's `detached()`: one loaded
+policy per task checkpoint, with each arm's own steering policy and plan. `teleop` composes no policy
+and loads nothing. Ctrl-C inside a trial stops that trial and prints its step count; Ctrl-C at the
+prompt is a blank line; `quit`/`q`/EOF exits 0. A `study` block also loads one base bundle per distinct
+task checkpoint, not one per arm.
+
+### `probe.py` — the command calibration at `q0`
+
+After its configuration summary and the noise sigma, `probe` prints a **command calibration at `q0`**:
+one row per full-deflection push (`±x, ±y, ±z` at `translation_gain`; `±rx, ±ry, ±rz` at
+`rotation_gain`) with the command in action units (`intent`), the served command after the corruption
+lift and gain (`served`), and the ratio to the noise floor (`SNR`). The noise floor is `0.35 × action
+std` (0.623 on the shipped statistics). A `[WARN]` line prints when the best full-deflection SNR is
+below 1.5, naming the fix: lower `[readout] noise` or raise the gains. It is a warning, not a failed
+check.
+
+The shipped interface sits at the noise floor: with `||F7||2 = 1.3846` and `gain = 0.7222`, a full push
+serves `+x 0.599 / 0.96`, `+y 0.430 / 0.69`, `+z 0.510 / 0.82`, `+rx 0.238 / 0.38`,
+`+ry 0.303 / 0.49`, `+rz 0.229 / 0.37` (served / SNR). A full push is statistically indistinguishable
+from the jitter, so the de-corruption comparison is only meaningful when the intent is above it. The
+operator chooses `[readout] noise` deliberately: near `0.1` the full-push SNR is about 3.4 and a half
+push about 1.7.
 
 ### What the checkpoint's own code settles (read from the artifact, [V])
 
@@ -281,28 +343,33 @@ These were checked against `lerobot/pi05_droid`'s `config.json`, the cached pre/
 [cameras]   exterior = "scene_zed" ; wrist = "wrist_zed"        # third: absent = omit the third image key
 [policy]    path = "lerobot/pi05_droid" ; stats = "assets/droid/norm_stats.json" ; device = "cuda"
             n_action_steps = 8 ; dtype = "bfloat16"
-[command]   translation_gain = 0.11 ; rotation_gain = 0.5 ; twist_length = 0.2
-            deadband = 0.02 ; gain = "auto" ; q0 = []
+[command]   translation_gain = 0.6 ; rotation_gain = 1.0 ; twist_length = 0.2
+            deadband = 0.0 ; gain = "auto"
+            q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]   # the probe's reset pose
 [readout]   corruption = {rotation_z_deg = 20} ; noise = 0.35 ; seed = 0
             # built-in defaults are neutral: corruption off, noise 0.0, seed 0. The values above are the
             # shipped study config's, written out; a variant file overrides them and writes "none" to clear.
 [steering]  n_reversal_steps = 10 ; pinned_steps = 8
-[modes.fc]      mode = "flow_control" ; tau = 8 ; lam = 1 ; ic_gain = 15.0
+[modes.fc]      mode = "flow_control" ; tau = 8 ; lam = 1 ; ic_gain = "action"
 [modes.frs]     mode = "frs"
 [modes.mars-f]  mode = "frs" ; adapter_matrix = "corruption"     # or "corruption_inverse" or 7x7 rows
 [modes.mars-u]  mode = "frs" ; adapter_user = "assets/user/<condition>/user.pt"
 [modes.mars-t]  mode = "frs" ; adapter_task = "assets/task/<task>/task.pt"
 [modes.mars]    mode = "frs" ; adapter_user = ... ; adapter_task = ...
-[spacemouse] path = "" ; hid_id = "" ; full_scale = 350.0 ; rotation_full_scale = 350.0
-             source = [0, 1, 2, 3, 4, 5] ; sign = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0] ; tare = true
-             # rotation_full_scale is a guess until the probe measures it; empty path/hid_id = search
-             # for the node that delivers translation reports (one device exposes several nodes)
-             # tare subtracts the rest six-vector: captured after reports arrive and the stick settles
+[spacemouse] path = "/dev/hidraw8" ; hid_id = "" ; full_scale = 350.0 ; rotation_full_scale = 350.0
+             source = [1, 0, 2, 4, 3, 5] ; sign = [1, 1, -1, 1, 1, -1]
+             gain = [1, 1, 1, 1, 1, 1.5] ; tare = true
+             # path "" = search for the node that delivers translation reports; the shipped value pins it
+             # sign is strictly +1/-1; gain is the per-channel sensitivity, applied after the sign
+             # tare subtracts the rest six-vector, or reads a silent-at-rest node as a zero offset
 [recording] dir = "outputs/mars_franka"
 ```
-Unknown keys are rejected. Values are the method's own defaults unless the file sets them: FC's `tau=8`,
-`ic_gain=15.0` are Kao et al.'s DROID numbers (flow-steering's constants); FRS's `n_reversal_steps=10` is
-the full reversal and `pinned_steps=8` the executed prefix (Tang et al.'s pin-executed ratio).
+Unknown keys are rejected. Values are the method's own defaults unless the file sets them: FC's `tau=8`
+and `lam=1` are Kao et al.'s DROID numbers (flow-steering's constants), and `ic_gain = "action"` writes
+`(command - mean) / std` (a numeric gain is in the noise prior's sigma, not action units); FRS's
+`n_reversal_steps=10` is the full reversal and `pinned_steps=8` the executed prefix (Tang et al.'s
+pin-executed ratio). The `[command]` gains are the 2026-11-30 calibration: the experiment's interface,
+not comfort settings (see "The interface is three layers").
 
 ### The station's action contract [V-R]
 
@@ -353,7 +420,8 @@ and leaves the gripper (dim 7) and the padding to the policy.
 - **Hardware (you, chopper), in this order:** `probe` -> `autonomous --prompt ...` -> `teleop` (6-DoF, low
   gain) -> `teleop --corrupted` -> `fc` -> `frs` -> `mars-f`; then `teleop --record <name>` for demos.
   The probe prints the station manifest, `q0`, `F`, the checkpoint facts, the action statistics, the chunk
-  time on the 5090, and the third-camera convention, so the session record names what it ran under.
+  time on the 5090, the command calibration at `q0` (with its SNR warning), and the third-camera
+  convention, so the session record names what it ran under.
 
 ## Decisions record
 
@@ -362,13 +430,28 @@ and leaves the gripper (dim 7) and the padding to the policy.
    shared modes and the button's in teleop.
 3. Corruption is applied in command space and lifted once through `J(q0)` to a fixed invertible 7x7, so
    MARS's user module has a well-posed target. Stick-space corruption was rejected as pose-dependent.
-4. Study defaults: translation-only operator command (LIBERO-comparable); 6-DoF for teleop and demos.
+4. Study defaults: the full 6-DoF operator command (translation and rotation) for teleop, demos and the
+   study arms; the 7-DoF arm's redundant dim comes from the IK, not from a dropped axis.
 5. Arms: `fc`, `frs`, `mars-f`, `mars-u`, `mars-t`, `mars` (composed), plus `autonomous` and `teleop`
    anchors; two study blocks (S1 de-corruption, S2 task module).
 6. Phase B: cue-based target-command calibration on states from pilot rollouts; loss on all 7 dims.
 7. Phase C: task module on teleop demonstrations, `n_dims = 8` (the gripper is dim 7), `vlm_image` scene
    tokens first.
 8. Branch `mars-franka-v2` off `origin/main`; `origin/mars-franka` stays as the archive of the old attempt.
+9. The interface is three layers (device, interface, experiment). The mapping (source/sign/gain/scales,
+   the command gains, `twist_length`, `deadband`, `q0`) is part of the experiment because the cue speeds
+   and the replayed readout depend on it; `interface.py` hashes the semantic fields and a states file
+   collected under another interface is refused.
+10. FC writes in action units (`ic_gain = "action"`): `(command - mean) / std`. A numeric `ic_gain` is a
+    gain in the noise prior's sigma, and the shipped command is already in action units, so `15` wrote
+    ~15 sigma and saturated the station's clip.
+11. `twist_length` is a unit on this arm, not a feel knob: the damped solve's weighting cancels and the
+    command moves <0.1% between 0.2 and 1.0.
+12. `session` and `study` pay one `load_bundle` per distinct task checkpoint, not one per trial or arm;
+    the load prints its total and five phases, and π0.5 prints its own build/read/copy line.
+13. `probe` prints the command calibration at `q0` and warns when the best full-deflection SNR is below
+    1.5. The shipped interface sits at the noise floor, so `[readout] noise` is a deliberate experiment
+    choice, not a comfort setting.
 
 ---
 
@@ -403,10 +486,13 @@ exact. The module models the *readout*, not a person: it is trained from cues, n
    dims (our operator commands every joint; LIBERO's translation-only loss is not ours).
 A faithful command leaves `U` the identity: a zero-initialised module is plain FRS.
 
-**Two fail-closed rules the trainer enforces.** It replays *this config's* `[readout]` over the states, so it
-refuses a states file whose recorded readout (corruption, noise, seed, and the `q0` when one is configured)
-differs from the config's — training on a file from another condition would silently learn that condition's
-inverse. And its active-row weight is `[command] deadband`, the same threshold the control loop steers by,
+**Two fail-closed rules the trainer enforces.** It refuses a states file collected under a different
+**interface**: `interface.py` hashes the semantic interface fields (`[spacemouse]` source/sign/gain/scales;
+`[command]` gains, `twist_length`, `deadband`, `q0`; `[readout]` corruption/noise/seed), the states meta
+records the digest, and a file without it warns once and proceeds. Training on a file from another condition
+would silently learn that condition's inverse; the mapping is part of the condition because the cue speeds
+are the recorded deflections × `translation_gain` (`cues.magnitudes`) and the readout is replayed from the
+config. And its active-row weight is `[command] deadband`, the same threshold the control loop steers by,
 not the readout module's default.
 
 **State collection.** `mars-franka <any session command> --record-states NAME` writes chunk-boundary states
@@ -415,8 +501,8 @@ station records. It adds no control behaviour. Format (frozen; numpy, no pickle)
 `image_exterior`/`image_wrist` `(N,3,224,224) uint8`, `joint_position` `(N,7)`, `gripper` `(N,1)`,
 `deflection` `(N,6)`, `served` `(N,7)`, `q0` `(7,)` (an `add` argument: only the loop knows the reset pose),
 `episode`/`tick` `(N,) int32`, `prompt`/`mode` `(N,)` str, `meta` (JSON: policy path, stats path, station,
-corruption spec, config path and digest, noise, seed, timestamp, format version). A re-recorded take retracts
-its rows (`Recorder.drop_episode`).
+corruption spec, config path and digest, noise, seed, the interface and its SHA-256, timestamp, format
+version). A re-recorded take retracts its rows (`Recorder.drop_episode`).
 
 **Validation (offline, no arm, no env).** The trainer's own held-out split; one fresh cue per held-out state
 (seed `[seed, 2]`, sigma fixed at the middle of `[user] sigma`); for each FRS depth in `val_depths`, every arm
@@ -426,12 +512,13 @@ module) — measured as the mean cosine between the executed translation (the ex
 `J(q)` at the state) and the cue's intent twist. Written to `<[user] out>/validation.json` and printed as a
 table; no exit status encodes the verdict, because the reader's gate is: **the module is worth the study only
 where it moves the heading from `none` toward `clean`** (`|user - clean| < |none - clean|`). The checkpoint
-must record the same `--prompt` it was trained under, and its file's readout must match the config's.
+must record the same `--prompt` it was trained under, and its file's interface must match the config's.
 
-**Files.** `readout.py` (the session's readout as a value: `F`, gain, σ, `serve`, `resolve`; the loop uses
-it), `cues.py` (a pilot's command lengths, cue twists on the sphere, and their IK'd commands; pure), `statefiles.py`
-(write/read the npz above), `train_user.py` (labels, the loss, the loop, `AdapterModules.save_module`),
-`validate.py` (the offline comparison), and their tests. The reference vector is the *steering core's own*
+**Files.** `interface.py` (the semantic interface's digest; pure), `readout.py` (the session's readout as a
+value: `F`, gain, σ, `serve`, `resolve`; the loop uses it), `cues.py` (a pilot's command lengths, cue twists
+on the sphere, and their IK'd commands; pure), `statefiles.py` (write/read the npz above), `train_user.py`
+(labels, the loss, the loop, `AdapterModules.save_module`), `validate.py` (the offline comparison), and their
+tests. The reference vector is the *steering core's own*
 `reference_chunk` (`reference_step = 1.0`), not a re-implementation. The CLI gains `--record-states NAME`,
 `train-user` and `validate-user`; `[states] dir` says where a session's states land.
 
@@ -548,14 +635,16 @@ is the command in force (None under autonomous). Nothing else in the loop change
 **Authority.** Per step, with `a` the executed action, `p` the policy's plan and `r` the served command, all in
 action units:
 `authority = clip(<a - p, r - p> / ||r - p||^2, 0, 1)` on the steps where the command is above the deadband
-(0 where it is idle). Phase A's command is the same 7 numbers the operator's stick produced, so this needs no
-Cartesian mapping. A trial reports the mean over its engaged steps: the measured authority the depth knobs are
-supposed to buy.
+(0 where it is idle). With the shipped `deadband = 0.0` nothing is idle: the noise makes the command nonzero
+at rest, so the engaged fraction is near 1 and the metric includes that contribution. Phase A's command is
+the same 7 numbers the operator's stick produced, so this needs no Cartesian mapping. A trial reports the
+mean over its engaged steps: the measured authority the depth knobs are supposed to buy.
 
 **Records.** `<out>/<run>/trials.jsonl`, one line per trial: `run, arm, pair, prompt, success, steps,
 duration_s, authority, engaged_fraction, mean_r` (the mean command L2 norm), `q0, scene_hash, config,
-config_sha256, timestamp`; `<out>/<run>/config.toml` (a byte copy), `run.json` (config path + digest, git HEAD
-and dirty flag, timestamp, arms/trials/order, completed/aborted), and `<out>/<run>/trials/` with the per-tick npz.
+config_sha256, timestamp`; `<out>/<run>/config.toml` (a byte copy), `run.json` (config path + digest, the
+interface's SHA-256, git HEAD and dirty flag, timestamp, arms/trials/order, completed/aborted), and
+`<out>/<run>/trials/` with the per-tick npz.
 `study` resets the station **once** per trial, digests that observation, and hands it to `Loop.run` as
 `initial_obs`, so the pairing key provably describes the first observation the trial's first action used.
 
