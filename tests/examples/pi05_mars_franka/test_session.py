@@ -8,6 +8,9 @@ operator's commands are a monkeypatched ``input``. The loaded bundle is the real
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,13 +20,18 @@ import pytest
 from policy import fake_bundle
 from source import FakeSource
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+EXAMPLE_DIR = REPO_ROOT / "examples" / "pi05" / "mars" / "franka"
+"""The worktree's own source tree and example directory: a subprocess must not see the main checkout."""
+
 JOINT = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, 0.75])
 """A DROID-like pose: every reset and step returns it, so every trial starts from the same scene."""
 
 DEFLECTION = np.array([0.5, -0.5, 0.4, 0.0, 0.0, 0.0])
 
 COMMAND_LIST = (
-    "commands: teleop, autonomous, fc, frs, mars-f, mars-u, mars-t, mars, prompt <text>, help, quit"
+    "commands: teleop [--corrupted], autonomous, fc, frs, mars-f, mars-u, mars-t, mars, "
+    "prompt <text>, help, quit"
 )
 
 HEADER = "session: prompt 'pick the cube'; type help for the commands, quit to exit"
@@ -91,6 +99,7 @@ def rig(monkeypatch):
     source = _Source()
     loaded: list[tuple[object, Path | None, object]] = []
     made: list[tuple[object, object]] = []
+    composed: list[tuple[str, bool]] = []
 
     def load(config, task=None):
         bundle = fake_bundle()
@@ -101,11 +110,18 @@ def rig(monkeypatch):
         made.append((bundle, steering_cfg))
         return _steering()
 
+    compose_arm = cli.compose_arm
+
+    def compose(command, *args, corrupted=False, **kwargs):
+        composed.append((command, corrupted))
+        return compose_arm(command, *args, corrupted=corrupted, **kwargs)
+
     monkeypatch.setattr(cli, "C3poStation", lambda *args: station)
     monkeypatch.setattr(cli, "SpaceMouseSource", lambda **kwargs: source)
     monkeypatch.setattr(cli, "load_bundle", load)
     monkeypatch.setattr(cli, "make_steering", make)
-    return SimpleNamespace(station=station, source=source, loaded=loaded, made=made)
+    monkeypatch.setattr(cli, "compose_arm", compose)
+    return SimpleNamespace(station=station, source=source, loaded=loaded, made=made, composed=composed)
 
 
 def _operator(monkeypatch, *commands: str | BaseException) -> None:
@@ -122,6 +138,24 @@ def _operator(monkeypatch, *commands: str | BaseException) -> None:
         return value
 
     monkeypatch.setattr("builtins.input", read)
+
+
+def _operator_recording_loads(monkeypatch, loaded: list, *commands: str | BaseException) -> list[int]:
+    """Like ``_operator``, and records how many bundles had loaded when each prompt was read."""
+    seen: list[int] = []
+    pending = list(commands)
+
+    def read(prompt: str = "") -> str:
+        seen.append(len(loaded))
+        if not pending:
+            raise EOFError
+        value = pending.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    monkeypatch.setattr("builtins.input", read)
+    return seen
 
 
 def _record_prompts(monkeypatch) -> list[str]:
@@ -205,7 +239,132 @@ def test_arms_are_grouped_by_the_task_checkpoint_they_name(tmp_path, rig, monkey
 
     assert _session(path, "--steps", "1") == 0
 
-    assert [task for _, task, _ in rig.loaded] == [first, second]
+    assert [task for _, task, _ in rig.loaded] == [None, first, second]
+
+
+# ---------------------------------------------------------------- teleop's two readouts
+
+
+def test_teleop_corrupted_and_teleop_compose_and_cache_separate_arms(tmp_path, rig, monkeypatch, capsys):
+    """``teleop --corrupted`` applies ``[readout]`` and plain ``teleop`` is clean: two arms, each
+    composed once and reused, and every report names what was typed."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, "teleop --corrupted", "teleop", "teleop --corrupted", "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    out = capsys.readouterr().out
+    assert rig.composed == [("teleop", True), ("teleop", False)]
+    assert out.count("session: teleop --corrupted: ran 1 step") == 2
+    assert out.count("session: teleop: ran 1 step") == 2
+    assert len(rig.station.actions) == 4
+
+
+def test_a_teleop_flag_other_than_corrupted_prints_one_line_and_runs_no_trial(
+    tmp_path, rig, monkeypatch, capsys
+):
+    path = _config(tmp_path)
+    _operator(monkeypatch, "teleop --bogus", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert capsys.readouterr().err.splitlines() == [
+        "session: teleop: unknown flag '--bogus' (teleop takes --corrupted)"
+    ]
+    assert rig.composed == [] and len(rig.station.actions) == 0
+
+
+@pytest.mark.parametrize("command", ["autonomous", "fc", "frs"])
+def test_corrupted_is_refused_on_a_non_teleop_arm(command, tmp_path, rig, monkeypatch, capsys):
+    """``--corrupted`` is teleop's alone: a steered arm applies ``[readout]`` anyway, so the flag is
+    refused rather than silently ignored."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, f"{command} --corrupted", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    error = capsys.readouterr().err
+    assert error.count("\n") == 1 and "--corrupted is teleop only" in error
+    assert rig.composed == [] and len(rig.station.actions) == 0
+
+
+# ---------------------------------------------------------------- the base policy before the prompt
+
+
+def test_the_base_policy_is_loaded_before_the_first_prompt_and_a_policy_arm_reuses_it(
+    tmp_path, rig, monkeypatch, capsys
+):
+    """The no-checkpoint bundle is loaded before the prompt header; the first policy arm reuses it."""
+    path = _config(tmp_path)
+    seen = _operator_recording_loads(monkeypatch, rig.loaded, "frs", "frs", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    out = capsys.readouterr().out
+    assert seen == [1, 1, 1]  # loaded before the first line was read, and no load after it
+    assert len(rig.loaded) == 1 and rig.loaded[0][1] is None
+    assert out.index("session: base policy ready") < out.index(HEADER)
+
+
+def test_a_teleop_only_session_pays_exactly_the_one_preload(tmp_path, rig, monkeypatch):
+    """Teleop composes no policy, but the session still loads the base bundle once before the prompt."""
+    path = _config(tmp_path)
+    seen = _operator_recording_loads(monkeypatch, rig.loaded, "teleop", "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert seen == [1, 1, 1]
+    assert len(rig.loaded) == 1
+    assert rig.composed == [("teleop", False)]
+    assert len(rig.station.actions) == 2
+
+
+def test_a_failed_preload_prints_one_line_and_the_next_policy_command_retries(
+    tmp_path, rig, monkeypatch, capsys
+):
+    """A preload failure leaves the prompt up and the lazy path in place: teleop runs, and the first
+    policy command retries the load (and fails or succeeds then)."""
+    attempts: list[Path | None] = []
+
+    def flaky_load(config, task=None):
+        attempts.append(task)
+        if len(attempts) == 1:
+            raise RuntimeError("no CUDA device")
+        return fake_bundle()
+
+    monkeypatch.setattr(cli, "load_bundle", flaky_load)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "teleop", "frs", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    error = capsys.readouterr().err
+    assert error.splitlines() == ["session: base policy: RuntimeError: no CUDA device"]
+    assert attempts == [None, None]  # the preload, then the policy arm's retry
+    assert len(rig.made) == 1  # the retry loaded and frs steered
+    assert len(rig.station.actions) == 2  # teleop after the failure, then frs
+
+
+def test_a_dry_run_preloads_the_fake_bundle_and_touches_no_checkpoint(tmp_path, monkeypatch, capsys):
+    """``--dry-run`` preloads ``fake_bundle`` like the lazy path did: no ``load_bundle``, no checkpoint."""
+    fakes: list[int] = []
+    fake = fake_bundle
+
+    def counting_fake():
+        fakes.append(1)
+        return fake()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a dry run called load_bundle")
+
+    monkeypatch.setattr(cli, "fake_bundle", counting_fake)
+    monkeypatch.setattr(cli, "load_bundle", forbidden)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "help", "quit")
+
+    assert _session(path, "--dry-run") == 0
+
+    assert len(fakes) == 1
 
 
 # ---------------------------------------------------------------- Ctrl-C and the endings
@@ -230,15 +389,15 @@ def test_ctrl_c_stops_the_trial_prints_its_steps_and_the_next_command_runs(
     assert rig.station.closes == 1
 
 
-def test_ctrl_c_at_the_prompt_does_not_exit_and_teleop_loads_nothing(tmp_path, rig, monkeypatch):
-    """The prompt's Ctrl-C is a blank line: the session keeps reading, teleop runs without a bundle,
-    and the devices close at exit."""
+def test_ctrl_c_at_the_prompt_does_not_exit_and_teleop_runs(tmp_path, rig, monkeypatch):
+    """The prompt's Ctrl-C is a blank line: the session keeps reading, teleop runs (and composes no
+    policy), and the devices close at exit."""
     path = _config(tmp_path)
     _operator(monkeypatch, KeyboardInterrupt(), "teleop", "quit")
 
     assert _session(path, "--steps", "1") == 0
 
-    assert rig.loaded == []
+    assert rig.composed == [("teleop", False)] and len(rig.made) == 0
     assert len(rig.station.actions) == 1
     assert rig.station.closes == 1 and rig.source.closes == 1
 
@@ -390,13 +549,14 @@ def test_the_header_and_help_name_the_prompt_command_and_the_current_text(tmp_pa
 
 
 def test_a_prompt_line_composes_no_arm_and_loads_nothing(tmp_path, rig, monkeypatch):
-    """``prompt`` is not an arm: it never composes, loads or resets anything."""
+    """``prompt`` is not an arm: it never composes, loads or resets anything beyond the one preload."""
     path = _config(tmp_path)
     _operator(monkeypatch, "prompt put the block in the bowl", "quit")
 
     assert _session(path) == 0
 
-    assert rig.loaded == [] and rig.made == []
+    assert rig.composed == [] and rig.made == []
+    assert len(rig.loaded) == 1  # the preload, not a load the prompt asked for
     assert rig.station.resets == 0 and len(rig.station.actions) == 0
 
 
@@ -418,3 +578,25 @@ def test_a_dry_run_session_builds_no_hardware_and_no_checkpoint(tmp_path, monkey
     assert _session(path, "--steps", "2", "--dry-run") == 0
 
     assert capsys.readouterr().out.count("act[") == 6  # three trials of two traced steps
+
+
+# ---------------------------------------------------------------- the prompt's editing
+
+
+def test_importing_the_session_module_enables_readline_for_input():
+    """``input()`` gets its arrow keys and history from the module's guarded ``readline`` import.
+
+    A fresh interpreter importing only ``session`` is the check: nothing else may import readline for it.
+    """
+    script = "import sys, session; print('readline' in sys.modules)"
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([str(REPO_ROOT / "src"), str(EXAMPLE_DIR)]),
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=300
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "True"

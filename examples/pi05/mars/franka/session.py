@@ -8,7 +8,15 @@ checkpoint, and runs one trial per line, so a killed trial costs a prompt rather
 Every arm is composed through :func:`cli.compose_arm` -- the one composition root -- lazily on first
 use and cached for the process. A steered arm's bundle is the shared group bundle's ``detached()``:
 the same loaded policy, with its own steering policy and plan (so a session shares one load per task
-checkpoint, never the mutable per-arm state). ``teleop`` composes no policy and loads nothing.
+checkpoint, never the mutable per-arm state). ``teleop`` composes no policy; its two readouts, plain
+and ``teleop --corrupted``, are two distinct arms. Every other arm applies the file's ``[readout]``
+already, so a flag on one is refused with one line rather than silently ignored.
+
+The no-task-checkpoint base bundle is loaded once before the prompt (``cli.load_bundle(config)``, or
+``cli.fake_bundle()`` under ``--dry-run``), so the first ``autonomous``/``fc``/``frs``/``mars-*`` is
+instant; a teleop-only session pays that one load. A failed preload is one stderr line with the
+prompt still up: the lazy path retries on the first policy command, and ``teleop`` still runs. An arm
+whose table names a task checkpoint loads its own bundle on first use.
 
 A trial is exactly one :class:`loop.Loop` run, which resets the station at the start; ``--steps`` caps
 it, and without it the run lasts until the operator stops it. Ctrl-C inside a trial stops that trial
@@ -27,7 +35,7 @@ session running.
 from __future__ import annotations
 
 import sys
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,12 +43,15 @@ from typing import Any
 import cli
 from config import SESSION_COMMANDS, STEERED_COMMANDS, Config
 
+with suppress(ImportError):  # gives input() its line editing and history
+    import readline  # noqa: F401
+
 PROMPT = "session> "
 
 EXIT_COMMANDS = ("quit", "q")
 """The commands that end the session; EOF ends it as well."""
 
-HELP_COMMANDS = ("teleop", "autonomous", *STEERED_COMMANDS, "prompt <text>", "help", "quit")
+HELP_COMMANDS = ("teleop [--corrupted]", "autonomous", *STEERED_COMMANDS, "prompt <text>", "help", "quit")
 """The words ``help`` lists; ``prompt`` takes the rest of its line as the task text."""
 
 HELP = f"commands: {', '.join(HELP_COMMANDS)}; prompt <text> changes the task text for the next trial"
@@ -76,8 +87,10 @@ def run(config: Config, options: Options) -> int:
         station = stack.enter_context(closing(cli.open_station(config, options.dry_run)))
         if options.dry_run:
             config = cli.dry_run_statistics(stack, config)
+        session = _Session(config, options, station, source, options.prompt)
+        session.preload()
         print(_header(options.prompt), flush=True)
-        return _Session(config, options, station, source, options.prompt).read_commands()
+        return session.read_commands()
 
 
 class _Steps:
@@ -88,6 +101,43 @@ class _Steps:
 
     def __call__(self, *args: Any) -> None:
         self.count += 1
+
+
+class _BadArmLineError(Exception):
+    """A typed arm line the session refuses before composing anything: one line, no trial."""
+
+
+@dataclass(frozen=True)
+class _TypedArm:
+    """One typed arm: its command word and, for teleop, the readout it asked for."""
+
+    command: str
+    corrupted: bool = False
+
+    def typed(self) -> str:
+        """The line as typed: the arm cache key and the report's prefix."""
+        return f"{self.command} --corrupted" if self.corrupted else self.command
+
+
+def _parse_arm(command: str, rest: str) -> _TypedArm:
+    """The typed arm: a bare command word, or teleop's one flag ``--corrupted``.
+
+    Only teleop has two readouts; every other arm already applies the file's ``[readout]``, so a flag
+    on one is refused instead of silently dropped.
+    """
+    tokens = rest.split()
+    if not tokens:
+        return _TypedArm(command)
+    if command != "teleop":
+        if "--corrupted" in tokens:
+            raise _BadArmLineError(
+                f"{command}: --corrupted is teleop only: the shared modes always apply [readout]"
+            )
+        raise _BadArmLineError(f"{command}: unknown flag {tokens[0]!r} ({command} takes no flags)")
+    unknown = [token for token in tokens if token != "--corrupted"]
+    if unknown:
+        raise _BadArmLineError(f"teleop: unknown flag {unknown[0]!r} (teleop takes --corrupted)")
+    return _TypedArm(command, corrupted=True)
 
 
 @dataclass
@@ -101,6 +151,19 @@ class _Session:
     prompt: str
     arms: dict[str, cli.Arm] = field(default_factory=dict)
     bundles: dict[Path | None, Any] = field(default_factory=dict)
+
+    def preload(self) -> None:
+        """Load the no-checkpoint base bundle before the prompt, so the first policy arm reuses it.
+
+        A failure is one stderr line and the prompt: the bundle is left out of the cache, so the lazy
+        path retries on the first policy command, and ``teleop`` still runs.
+        """
+        try:
+            self.bundles[None] = self._load(None)
+        except Exception as error:
+            print(f"session: base policy: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+            return
+        print("session: base policy ready", flush=True)
 
     def read_commands(self) -> int:
         """Read one command per line until an ending (``quit``, ``q`` or EOF); return 0."""
@@ -119,7 +182,7 @@ class _Session:
             if word == "prompt":
                 self._change_prompt(rest.strip())
                 continue
-            self._trial(word)
+            self._trial(word, rest)
 
     def _read(self) -> str | None:
         """One line, stripped; None at EOF. Ctrl-C at the prompt is a blank line, not an exit."""
@@ -140,15 +203,21 @@ class _Session:
         self.prompt = text
         print(f"session: prompt now {text!r}", flush=True)
 
-    def _trial(self, command: str) -> None:
-        """One command as one trial: compose it (once), run one loop over it, report its steps.
+    def _trial(self, command: str, rest: str) -> None:
+        """One typed line as one trial: compose it (once), run one loop over it, report its steps.
 
-        A command that fails to compose (a missing mode table, a missing checkpoint, a checkpoint
-        config draccus cannot decode) is one stderr line and the prompt again: the session may already
-        hold a loaded model, so a bad command must not end it. A fault from ``loop.run`` still surfaces.
+        A line that names a bad flag, or a command that fails to compose (a missing mode table, a
+        missing checkpoint, a checkpoint config draccus cannot decode), is one stderr line and the
+        prompt again: the session may already hold a loaded model, so a bad line must not end it. A
+        fault from ``loop.run`` still surfaces.
         """
         try:
-            arm = self._arm(command)
+            self._known(command)
+            typed = _parse_arm(command, rest)
+            arm = self._arm(typed)
+        except _BadArmLineError as refusal:
+            print(f"session: {refusal}", file=sys.stderr, flush=True)
+            return
         except Exception as error:
             print(f"session: {command}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
             return
@@ -170,24 +239,25 @@ class _Session:
                 on_tick=steps,
             )
         except KeyboardInterrupt:
-            _report(command, steps.count, stopped=True)
+            _report(typed.typed(), steps.count, stopped=True)
         else:
-            _report(command, steps.count, stopped=False)
+            _report(typed.typed(), steps.count, stopped=False)
 
-    def _arm(self, command: str) -> cli.Arm:
-        """The command's arm, composed on first use and cached: later trials reuse bundle and steering."""
-        if command not in self.arms:
-            self._known(command)
-            bundle = None if command == "teleop" else self._bundle(command)
-            self.arms[command] = cli.compose_arm(
-                command,
+    def _arm(self, typed: _TypedArm) -> cli.Arm:
+        """The typed arm, composed on first use and cached: later trials reuse bundle and steering."""
+        key = typed.typed()
+        if key not in self.arms:
+            bundle = None if typed.command == "teleop" else self._bundle(typed.command)
+            self.arms[key] = cli.compose_arm(
+                typed.command,
                 self.config,
                 self.options.config_path,
                 dry_run=self.options.dry_run,
+                corrupted=typed.corrupted,
                 bundle=bundle,
             )
-            print(f"session: {command}: ready", flush=True)
-        return self.arms[command]
+            print(f"session: {key}: ready", flush=True)
+        return self.arms[key]
 
     def _known(self, command: str) -> None:
         """Refuse a line that is neither a fixed session command nor one of this config's mode tables."""
