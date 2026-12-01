@@ -15,6 +15,8 @@
 # limitations under the License.
 
 import builtins
+import contextlib
+import inspect
 import logging
 import math
 import time
@@ -365,6 +367,17 @@ def get_gemma_config(variant: str) -> GemmaConfig:  # see openpi `gemma.py: get_
         raise ValueError(f"Unknown variant: {variant}")
 
 
+FLOAT32_PARAMETERS = (
+    "vision_tower",
+    "multi_modal_projector",
+    "input_layernorm",
+    "post_attention_layernorm",
+    "model.norm",
+)
+"""The submodel's parameters the precision mix keeps float32: the full vision path and the layernorms
+(openpi's ``to_bfloat16_for_selected_params``; the fast load restores the same mix)."""
+
+
 class PaliGemmaWithExpertModel(
     nn.Module
 ):  # see openpi `gemma_pytorch.py: PaliGemmaWithExpertModel` this class is almost a exact copy of PaliGemmaWithExpertModel in openpi
@@ -438,13 +451,7 @@ class PaliGemmaWithExpertModel(
 
         # Keep full vision path in float32 so we never toggle (toggle causes optimizer
         # "same dtype" error). Saves memory vs full float32; more memory than only 3 params.
-        params_to_keep_float32 = [
-            "vision_tower",
-            "multi_modal_projector",
-            "input_layernorm",
-            "post_attention_layernorm",
-            "model.norm",
-        ]
+        params_to_keep_float32 = FLOAT32_PARAMETERS
 
         for name, param in self.named_parameters():
             if any(selector in name for selector in params_to_keep_float32):
@@ -978,6 +985,207 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         return self.action_out_proj(suffix_out)
 
 
+FAST_LOAD_SAMPLES = (
+    ("vision tower", "vision_tower.vision_model.embeddings.position_embedding.weight"),
+    ("language model", "paligemma.model.language_model.layers.0.self_attn.q_proj.weight"),
+    ("action expert", "gemma_expert.model.layers.0.self_attn.q_proj.weight"),
+    ("outer linear", "model.action_in_proj.weight"),
+)
+"""One small parameter per part of the model the dtype mix treats differently, for the self-check."""
+
+OUTER_LINEARS = ("action_in_proj", "action_out_proj", "time_mlp_in", "time_mlp_out")
+"""PI05Pytorch's four linears, built after the submodel's dtype cast: float32 in both load paths."""
+
+
+def _fast_load_reason(config: PI05Config) -> str | None:
+    """Why the direct load cannot run here, or None when it can.
+
+    The checkpoint is read straight into device memory, so the target must be an available CUDA
+    device, and ``safetensors.load_file`` and torch must both support the primitives the fast path
+    relies on. Anything else is the standard load's job.
+    """
+    target = torch.device(config.device)
+    if target.type != "cuda" or not torch.cuda.is_available():
+        return f"the target device {config.device!r} is not an available CUDA device"
+    from safetensors.torch import load_file
+
+    if "device" not in inspect.signature(load_file).parameters:
+        return "this safetensors' load_file cannot read into a device"
+    load_parameters = inspect.signature(nn.Module.load_state_dict).parameters
+    if not hasattr(nn.Module, "to_empty") or "assign" not in load_parameters:
+        return "this torch cannot build on meta and assign a checkpoint"
+    return None
+
+
+def _target_torch_device(target: str) -> torch.device:
+    """``target`` with an index: a bare "cuda" means the current device, where ``to_empty`` lands."""
+    device = torch.device(target)
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+def _build_on_meta(policy_cls: builtins.type[T], config: PI05Config, build_kwargs: dict) -> T:
+    """The policy with meta parameters: shapes and no allocation, no random initialization.
+
+    ``config.device`` is "meta" only while the constructor runs, so its one device move
+    (``self.model.to(config.device)``) is a no-op; the caller's device is restored in ``finally``.
+    """
+    target = config.device
+    config.device = "meta"
+    try:
+        with torch.device("meta"):
+            return policy_cls(config, **build_kwargs)
+    finally:
+        config.device = target
+
+
+def _rebuild_buffer(module: nn.Module, name: str, device: torch.device) -> Tensor:
+    """One non-persistent buffer's value, recomputed the way its owning module's ``__init__`` set it.
+
+    A meta construction never computes these (its tensor factories return meta tensors) and a
+    checkpoint cannot restore them (non-persistent buffers are absent from ``state_dict``), so the
+    fast path rebuilds them. An owner this does not know is an error: the caller then falls back to
+    the standard load rather than serve a model with an uninitialized buffer.
+    """
+    from transformers.models.gemma.modeling_gemma import (
+        GemmaRotaryEmbedding,
+        GemmaTextScaledWordEmbedding,
+    )
+    from transformers.models.siglip.modeling_siglip import SiglipVisionEmbeddings
+
+    if isinstance(module, GemmaRotaryEmbedding):
+        return getattr(type(module)(module.config, device=device), name)
+    if isinstance(module, GemmaTextScaledWordEmbedding) and name == "embed_scale":
+        return torch.tensor(module.scalar_embed_scale, device=device)
+    if isinstance(module, SiglipVisionEmbeddings) and name == "position_ids":
+        return torch.arange(module.num_positions, device=device).expand((1, -1))
+    raise RuntimeError(f"the fast load cannot rebuild {name!r} on {type(module).__name__}")
+
+
+def _restore_meta_buffers(model: nn.Module, device: torch.device) -> None:
+    """Fill the non-persistent buffers ``to_empty`` left uninitialized."""
+    for module in model.modules():
+        for name in module._non_persistent_buffers_set:
+            setattr(module, name, _rebuild_buffer(module, name, device))
+
+
+def _prefixed_state_dict(fixed_state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
+    """The checkpoint's tensors under the ``model.`` prefix this policy's own parameters use."""
+    return {
+        key if key.startswith("model.") else f"model.{key}": value for key, value in fixed_state_dict.items()
+    }
+
+
+def _resolve_weights(pretrained_name_or_path: str | Path, load_kwargs: dict) -> str | None:
+    """The checkpoint's ``model.safetensors``, resolved with the kwargs the standard path passes."""
+    from transformers.utils import cached_file
+
+    return cached_file(
+        pretrained_name_or_path,
+        "model.safetensors",
+        cache_dir=load_kwargs.get("cache_dir"),
+        force_download=load_kwargs.get("force_download", False),
+        resume_download=load_kwargs.get("resume_download"),
+        proxies=load_kwargs.get("proxies"),
+        token=load_kwargs.get("token"),
+        revision=load_kwargs.get("revision"),
+        local_files_only=load_kwargs.get("local_files_only", False),
+    )
+
+
+def _read_checkpoint(model: nn.Module, resolved_file: str | None, device: torch.device) -> dict[str, Tensor]:
+    """The checkpoint read straight into device memory, fixed and prefixed for assignment."""
+    from safetensors.torch import load_file
+
+    loaded = load_file(resolved_file, device=str(device))
+    fixed = model._fix_pytorch_state_dict_keys(loaded, model.config)
+    return _prefixed_state_dict(fixed)
+
+
+def _sample_checkpoint(checkpoint: dict[str, Tensor], model: nn.Module) -> list[tuple[str, str, Tensor]]:
+    """One checkpoint tensor per part of the model the dtype mix treats differently (copies, a few MB)."""
+    parameters = dict(model.named_parameters())
+    samples = []
+    for label, marker in FAST_LOAD_SAMPLES:
+        name = next((key for key in sorted(checkpoint) if marker in key), None)
+        if name is None or name not in parameters:
+            raise RuntimeError(f"the fast load has no {label} parameter to check")
+        samples.append((label, name, checkpoint[name].detach().clone()))
+    return samples
+
+
+def _restore_dtype_mix(model: nn.Module) -> None:
+    """Give the assigned tensors the precision mix the standard construction produces.
+
+    The standard path casts the whole submodel to ``config.dtype`` and then casts the named
+    parameters back to float32. On assigned checkpoint tensors that round trip would round the
+    checkpoint's float32 vision tower through bfloat16, so this casts each parameter once, to the
+    dtype it ends in, and casts the submodel's floating buffers to ``config.dtype``.
+    """
+    precision = model.config.dtype
+    if precision not in ("bfloat16", "float32"):
+        raise ValueError(f"Invalid precision: {precision}")
+    submodel = model.model.paligemma_with_expert
+    if precision == "float32":
+        submodel.to(dtype=torch.float32)
+        return
+    for name, param in submodel.named_parameters():
+        keep_float32 = any(selector in name for selector in FLOAT32_PARAMETERS)
+        param.data = param.data.to(torch.float32 if keep_float32 else torch.bfloat16)
+    for buffer in submodel.buffers():
+        if buffer.is_floating_point():
+            buffer.data = buffer.data.to(torch.bfloat16)
+
+
+def _outer_linears_to_float32(model: nn.Module) -> None:
+    """The four linears built after the submodel's cast: float32 in both load paths."""
+    for name in OUTER_LINEARS:
+        getattr(model.model, name).to(dtype=torch.float32)
+
+
+def _check_assigned(model: nn.Module, samples: list[tuple[str, str, Tensor]], device: torch.device) -> None:
+    """Every parameter and buffer on ``device`` and none on meta; each sampled part is the checkpoint's."""
+    off_device = [
+        name
+        for name, tensor in list(model.named_parameters()) + list(model.named_buffers())
+        if tensor.is_meta or tensor.device != device
+    ]
+    if off_device:
+        raise RuntimeError(f"the fast load left {off_device[0]} off {device}")
+    parameters = dict(model.named_parameters())
+    for label, name, expected in samples:
+        actual = parameters[name]
+        expected = expected.to(device=actual.device, dtype=actual.dtype)
+        if not torch.allclose(actual, expected, rtol=0.0, atol=0.0):
+            raise RuntimeError(f"the fast load left the {label} ({name}) different from the checkpoint")
+
+
+def _assign_checkpoint(model: nn.Module, checkpoint: dict[str, Tensor], device: torch.device) -> None:
+    """Take the checkpoint's tensors as the parameters, apply the precision mix and verify the result.
+
+    ``checkpoint`` is consumed: its tensors become the parameters (``assign=True`` shares their
+    storage), and the sampled tensors are copied out before the dict is dropped so the self-check
+    still has the checkpoint's own values.
+    """
+    _restore_meta_buffers(model, device)
+    model.load_state_dict(checkpoint, strict=True, assign=True)
+    samples = _sample_checkpoint(checkpoint, model)
+    checkpoint.clear()
+    _restore_dtype_mix(model)
+    _outer_linears_to_float32(model)
+    _check_assigned(model, samples, device)
+
+
+def _release_failed_fast(model: nn.Module | None) -> None:
+    """Drop the device memory a failed fast load holds, so the standard load can allocate its own."""
+    with contextlib.suppress(Exception):
+        if model is not None:
+            model.to("meta")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 class PI05Policy(PreTrainedPolicy):
     """PI05 Policy for LeRobot."""
 
@@ -1024,9 +1232,17 @@ class PI05Policy(PreTrainedPolicy):
         local_files_only: bool = False,
         revision: str | None = None,
         strict: bool = True,
+        fast_load: bool = False,
         **kwargs,
     ) -> T:
-        """Override the from_pretrained method to handle key remapping and display important disclaimer."""
+        """Override the from_pretrained method to handle key remapping and display important disclaimer.
+
+        ``fast_load`` builds the model on the meta device, reads the checkpoint straight into device
+        memory and assigns its tensors, instead of random-initializing 3 billion parameters and then
+        copying the checkpoint over them; the result is the same model. It needs a CUDA target and
+        falls back to the standard load on any failure (one warning line). The default keeps the
+        standard load for every other caller.
+        """
         print(
             "The PI05 model is a direct port of the OpenPI implementation. \n"
             "This implementation follows the original OpenPI structure for compatibility. \n"
@@ -1048,6 +1264,20 @@ class PI05Policy(PreTrainedPolicy):
                 revision=revision,
                 **kwargs,
             )
+
+        if fast_load:
+            reason = _fast_load_reason(config)
+            if reason is not None:
+                print(f"pi05 fast load skipped ({reason}); using the standard load")
+            else:
+                try:
+                    return cls._from_pretrained_fast(pretrained_name_or_path, config, kwargs)
+                except Exception as error:
+                    print(
+                        f"pi05 fast load failed ({type(error).__name__}: {error}); "
+                        "falling back to the standard load"
+                    )
+                    del error
 
         # Initialize model without loading weights
         # Check if dataset_stats were provided in kwargs
@@ -1145,6 +1375,54 @@ class PI05Policy(PreTrainedPolicy):
                 f"(build {build_seconds:.1f}, read {read_seconds:.1f}, copy {copy_seconds:.1f})"
             )
 
+        return model
+
+    @classmethod
+    def _from_pretrained_fast(
+        cls: builtins.type[T],
+        pretrained_name_or_path: str | Path,
+        config: PreTrainedConfig,
+        build_kwargs: dict,
+    ) -> T:
+        """The meta build and direct-to-device assignment; raises on anything it cannot do.
+
+        Phases timed for the ``pi05 load`` line: build is the meta skeleton plus its allocation,
+        read is the checkpoint file read straight to the device, and copy is the assignment, the
+        precision mix and the self-check.
+        """
+        started = time.perf_counter()
+        device = _target_torch_device(config.device)
+        model = None
+        try:
+            print(f"Loading model from: {pretrained_name_or_path}")
+            build_started = time.perf_counter()
+            model = _build_on_meta(cls, config, build_kwargs)
+            model.to_empty(device=device)
+            build_seconds = time.perf_counter() - build_started
+
+            read_started = time.perf_counter()
+            resolved_file = _resolve_weights(pretrained_name_or_path, build_kwargs)
+            checkpoint = _read_checkpoint(model, resolved_file, device)
+            read_seconds = time.perf_counter() - read_started
+            print("✓ Loaded state dict from model.safetensors")
+
+            copy_started = time.perf_counter()
+            _assign_checkpoint(model, checkpoint, device)
+            copy_seconds = time.perf_counter() - copy_started
+        except Exception:
+            _release_failed_fast(model)
+            raise
+
+        model.load_timings = {
+            "build": build_seconds,
+            "read": read_seconds,
+            "copy": copy_seconds,
+        }
+        print(
+            f"pi05 load: {time.perf_counter() - started:.1f} s "
+            f"(build {build_seconds:.1f}, read {read_seconds:.1f}, copy {copy_seconds:.1f})"
+        )
+        model.eval()
         return model
 
     def _fix_pytorch_state_dict_keys(

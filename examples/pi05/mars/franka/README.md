@@ -711,6 +711,15 @@ copy ...)` before it. The load is once per process, not once per trial: a `sessi
 no-checkpoint bundle before its prompt (a teleop-only session pays that one load) and pays one more
 load per distinct task checkpoint, and a `study` pays once per distinct task checkpoint.
 
+`[policy] fast_load = true` is the shipped study setting. It builds π0.5's 3 B parameters on the meta
+device (shapes only, no random initialization), reads `model.safetensors` straight into GPU memory and
+assigns those tensors as the parameters, then restores the standard precision mix and checks a sample
+against the checkpoint. The expected split is a few seconds of build instead of the probe's ~47 s, and
+the probe's `pi05 load:` line will show it. It needs a CUDA target and falls back to the standard load
+on any failure (one line, `pi05 fast load failed (<Type>: <message>); falling back to the standard
+load`), so the result is the same either way; `fast_load = false` is the A/B, and the built-in default
+for callers other than this config.
+
 ## Configuration
 
 One config file per session: unknown keys are rejected, an absent key keeps the built-in default,
@@ -721,7 +730,7 @@ A variant file overrides individual keys, so a study condition is a file the rep
 | --- | --- |
 | `[station]` | `host`/`port` (`10.42.0.1:9090`), `arm` (must be the single arm the probe prints), `rate = 15.0` |
 | `[cameras]` | `exterior`/`wrist`/`third`: the feed names the probe's manifest prints. Absent `third` omits the image key, and the model fills it with a zero mask |
-| `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 8`, `dtype = "bfloat16"` |
+| `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 8`, `dtype = "bfloat16"`, `fast_load = true` |
 | `[command]` | `translation_gain = 0.6`, `rotation_gain = 1.0`, `twist_length = 0.2`, `deadband = 0.0`, `gain = "auto"`, `q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]` |
 | `[readout]` | `corruption = {rotation_z_deg = 20}`, `noise = 0.35`, `seed = 0` |
 | `[steering]` | `n_reversal_steps = 10`, `pinned_steps = 8` |
