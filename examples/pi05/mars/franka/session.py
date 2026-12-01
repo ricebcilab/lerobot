@@ -141,11 +141,16 @@ class _Session:
         print(f"session: prompt now {text!r}", flush=True)
 
     def _trial(self, command: str) -> None:
-        """One command as one trial: compose it (once), run one loop over it, report its steps."""
+        """One command as one trial: compose it (once), run one loop over it, report its steps.
+
+        A command that fails to compose (a missing mode table, a missing checkpoint, a checkpoint
+        config draccus cannot decode) is one stderr line and the prompt again: the session may already
+        hold a loaded model, so a bad command must not end it. A fault from ``loop.run`` still surfaces.
+        """
         try:
             arm = self._arm(command)
-        except (ValueError, OSError, ImportError) as error:
-            print(f"session: {error}", file=sys.stderr, flush=True)
+        except Exception as error:
+            print(f"session: {command}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
             return
         steps = _Steps()
         loop = cli.Loop(
@@ -181,6 +186,7 @@ class _Session:
                 dry_run=self.options.dry_run,
                 bundle=bundle,
             )
+            print(f"session: {command}: ready", flush=True)
         return self.arms[command]
 
     def _known(self, command: str) -> None:

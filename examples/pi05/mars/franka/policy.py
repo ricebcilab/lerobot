@@ -269,14 +269,22 @@ def _model_and_weights(policy: Any, policy_seconds: float) -> tuple[float, float
     return timings["build"], timings["read"] + timings["copy"]
 
 
+def _target_device(cfg: Config, device: str | None) -> str:
+    """The device a load runs on: the call's override, or the config's."""
+    return str(device if device is not None else cfg.policy.device)
+
+
 def _policy_config(cfg: Config, device: str | None) -> Any:
     """The checkpoint's own config with this run's path, device, dtype and chunk length put on it."""
+    # The checkpoint's "type" is a draccus choice class that only exists once lerobot.policies has
+    # imported every policy's config module, and the session's first policy command imports nothing else.
+    import lerobot.policies  # noqa: F401
     from lerobot.configs.policies import PreTrainedConfig
 
     path = str(cfg.policy.path)
     policy_cfg = PreTrainedConfig.from_pretrained(path)
     policy_cfg.pretrained_path = path
-    policy_cfg.device = str(device if device is not None else cfg.policy.device)
+    policy_cfg.device = _target_device(cfg, device)
     policy_cfg.dtype = cfg.policy.dtype
     policy_cfg.n_action_steps = cfg.policy.n_action_steps
     return policy_cfg
@@ -327,8 +335,9 @@ def load_bundle(cfg: Config, device: str | None = None, task: Path | None = None
     openpi asset is gitignored): the shared modes then refuse to build in ``make_steering`` and
     ``Bundle.action`` refuses to act, and teleop never comes here at all.
 
-    Every call also prints one line, the wall-clock total and the five phases (``format_load_line``),
-    so a reload's cost can be read off the station's log; the return value is the same either way.
+    Every call first prints one line naming the checkpoint and device (what the wait is), then the
+    wall-clock total and the five phases (``format_load_line``), so a reload's cost can be read off
+    the station's log; the return value is the same either way.
 
     ``task`` is a MARS task module's checkpoint (``AdapterModules.save_module``'s format). Its recorded
     scene (``scene.from_checkpoint``: the token source and render size no module or weights are
@@ -343,6 +352,10 @@ def load_bundle(cfg: Config, device: str | None = None, task: Path | None = None
     offline test environment (it runs on the station, ``probe`` first).
     """
     started = time.perf_counter()
+    print(
+        f"load_bundle: loading {cfg.policy.path} on {_target_device(cfg, device)} (the phase times follow)",
+        flush=True,
+    )
     scene = None
     if task is not None:
         from scene import from_checkpoint

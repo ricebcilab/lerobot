@@ -5,16 +5,67 @@ the three loading seams the way ``test_policy.py``'s ``_fake_loading`` does, so 
 tokenizer is needed. ``test_policy.py`` owns what the loader composes; this file owns what it measures.
 """
 
+import os
 import re
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 from policy import LOAD_PHASES, _model_and_weights, format_load_line, load_bundle
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+EXAMPLE_DIR = REPO_ROOT / "examples" / "pi05" / "mars" / "franka"
+"""The worktree's own source tree and example directory: the subprocess must not see the main checkout."""
 
 LOAD_LINE = re.compile(
     r"^load_bundle: \d+\.\d s \(config \d+\.\d, model \d+\.\d, weights \d+\.\d, "
     r"processors \d+\.\d, stats \d+\.\d\)$"
 )
 """The line's shape: the numbers are wall clock, so only the shape can be pinned to a literal."""
+
+
+def test_a_checkpoint_config_parses_in_a_fresh_interpreter(tmp_path):
+    """``_policy_config`` registers the checkpoint's ``type`` before draccus decodes it.
+
+    The session's first policy command never imports the steering package, so this subprocess
+    deliberately imports nothing but ``policy``: before the fix, ``PreTrainedConfig.from_pretrained``
+    raises ``DecodingError`` because ``pi05`` is not a registered choice yet.
+    """
+    checkpoint = tmp_path / "pi05ck"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text('{"type": "pi05"}\n', encoding="utf-8")
+    script = (
+        "import policy\n"
+        "from types import SimpleNamespace\n"
+        "cfg = SimpleNamespace(policy=SimpleNamespace(\n"
+        f"    path={str(checkpoint)!r}, device='cpu', dtype='bfloat16', n_action_steps=8))\n"
+        "print(policy._policy_config(cfg, 'cpu').type)\n"
+    )
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([str(REPO_ROOT / "src"), str(EXAMPLE_DIR)]),
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=300
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "pi05"
+
+
+def test_load_bundle_says_what_it_loads_before_the_phase_line(monkeypatch, capsys):
+    """The one line an operator sees while the ~57 s load runs, then the phase timings after it."""
+    cfg = _patch_loading(monkeypatch, _FakePolicy({"build": 1.0, "read": 2.0, "copy": 3.0}))
+
+    load_bundle(cfg, device="cpu")
+
+    lines = capsys.readouterr().out.splitlines()
+    loading = next(index for index, line in enumerate(lines) if line.startswith("load_bundle: loading "))
+    phases = next(index for index, line in enumerate(lines) if LOAD_LINE.match(line))
+    assert loading < phases
+    assert lines[loading] == ("load_bundle: loading lerobot/pi05_droid on cpu (the phase times follow)")
 
 
 class _FakePolicy:
@@ -95,7 +146,7 @@ def test_load_bundle_prints_exactly_one_phase_line(monkeypatch, capsys):
 
     bundle = load_bundle(cfg, device="cpu")
 
-    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("load_bundle:")]
+    lines = [line for line in capsys.readouterr().out.splitlines() if LOAD_LINE.match(line)]
     assert len(lines) == 1
     assert LOAD_LINE.match(lines[0]), lines[0]
     # the split is the loader's own report: construction, then the file read plus the state dict copy
