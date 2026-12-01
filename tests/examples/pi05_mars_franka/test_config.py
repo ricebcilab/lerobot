@@ -130,6 +130,15 @@ def test_the_shipped_schema_parses_to_the_documented_tree(tmp_path):
     assert cfg.study.seed == 0
 
 
+def test_the_fast_load_flag_is_a_boolean_defaulting_off(tmp_path):
+    """The meta/direct load is opt-in: an absent key keeps the shared policy class's standard load."""
+    assert _load(tmp_path, "").policy.fast_load is False
+    assert _load(tmp_path, "[policy]\nfast_load = true\n").policy.fast_load is True
+    assert _load(tmp_path, "[policy]\nfast_load = false\n").policy.fast_load is False
+    with pytest.raises(ValueError, match="fast_load"):
+        _load(tmp_path, "[policy]\nfast_load = 1\n")
+
+
 def test_an_empty_or_minimal_file_has_the_neutral_readout(tmp_path):
     """A library default must be the harmless one: no corruption, no noise. The shipped study
     config (a later slice) spells its corruption and noise explicitly."""

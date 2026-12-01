@@ -116,6 +116,11 @@ class PolicyConfig:
     device: str = "cuda"
     n_action_steps: int = 8
     dtype: str = "bfloat16"
+    # pi0.5 only: build on the meta device and read the checkpoint straight to the GPU, instead of
+    # random-initializing 3 B parameters and copying the checkpoint over them. Any failure falls back
+    # to the standard load with one warning line; `false` keeps it for the A/B (the default: other
+    # callers and the shared policy class keep the standard load).
+    fast_load: bool = False
 
 
 @dataclass(frozen=True)
@@ -530,7 +535,14 @@ def _policy(table: Any) -> PolicyConfig:
     return _build(
         PolicyConfig,
         table,
-        {"path": _text, "stats": _path, "device": _text, "n_action_steps": _integer, "dtype": _text},
+        {
+            "path": _text,
+            "stats": _path,
+            "device": _text,
+            "n_action_steps": _integer,
+            "dtype": _text,
+            "fast_load": _flag,
+        },
         "[policy]",
     )
 

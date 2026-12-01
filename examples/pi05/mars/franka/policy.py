@@ -290,11 +290,17 @@ def _policy_config(cfg: Config, device: str | None) -> Any:
     return policy_cfg
 
 
-def _load_policy(policy_cfg: Any) -> Any:
-    """The checkpoint's model, built and evaluated; its weights load inside ``from_pretrained``."""
+def _load_policy(policy_cfg: Any, fast_load: bool) -> Any:
+    """The checkpoint's model, built and evaluated; its weights load inside ``from_pretrained``.
+
+    ``fast_load`` is pi0.5's meta/direct load: it falls back to the standard load on any failure, so
+    the returned policy is the same either way.
+    """
     from lerobot.policies.factory import get_policy_class
 
-    policy = get_policy_class(policy_cfg.type).from_pretrained(policy_cfg.pretrained_path, config=policy_cfg)
+    policy = get_policy_class(policy_cfg.type).from_pretrained(
+        policy_cfg.pretrained_path, config=policy_cfg, fast_load=fast_load
+    )
     policy.eval()
     return policy
 
@@ -337,7 +343,9 @@ def load_bundle(cfg: Config, device: str | None = None, task: Path | None = None
 
     Every call first prints one line naming the checkpoint and device (what the wait is), then the
     wall-clock total and the five phases (``format_load_line``), so a reload's cost can be read off
-    the station's log; the return value is the same either way.
+    the station's log; the return value is the same either way. ``[policy] fast_load`` selects pi0.5's
+    meta/direct load for the model phase (one line says so, and a failure prints one warning line
+    before the standard load runs); the default keeps the standard load.
 
     ``task`` is a MARS task module's checkpoint (``AdapterModules.save_module``'s format). Its recorded
     scene (``scene.from_checkpoint``: the token source and render size no module or weights are
@@ -352,8 +360,10 @@ def load_bundle(cfg: Config, device: str | None = None, task: Path | None = None
     offline test environment (it runs on the station, ``probe`` first).
     """
     started = time.perf_counter()
+    fast_load = bool(getattr(cfg.policy, "fast_load", False))
+    detail = "fast load; the phase times follow" if fast_load else "the phase times follow"
     print(
-        f"load_bundle: loading {cfg.policy.path} on {_target_device(cfg, device)} (the phase times follow)",
+        f"load_bundle: loading {cfg.policy.path} on {_target_device(cfg, device)} ({detail})",
         flush=True,
     )
     scene = None
@@ -370,7 +380,7 @@ def load_bundle(cfg: Config, device: str | None = None, task: Path | None = None
     phases["config"] = time.perf_counter() - phase_started
 
     phase_started = time.perf_counter()
-    policy = _load_policy(policy_cfg)
+    policy = _load_policy(policy_cfg, fast_load)
     phases["model"], phases["weights"] = _model_and_weights(policy, time.perf_counter() - phase_started)
 
     phase_started = time.perf_counter()

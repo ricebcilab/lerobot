@@ -21,6 +21,11 @@ stats = "assets/droid/norm_stats.json" # openpi's statistics; gitignored, see as
 device = "cuda"
 n_action_steps = 8
 dtype = "bfloat16"
+# pi0.5's fast load: build the 3 B parameters on the meta device (shapes only) and read the checkpoint
+# straight to the GPU, then assign its tensors, instead of random-initializing and copying them. It
+# needs a CUDA target and falls back to the standard load on any failure (one warning line). `false`
+# is the A/B; the probe's `pi05 load:` line shows the split either way.
+fast_load = true
 
 [command]
 # The 2026-11-30 natural-feel calibration. These gains turn stick deflection into a twist (m/s,

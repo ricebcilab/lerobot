@@ -383,6 +383,7 @@ def test_the_shipped_config_is_the_study_config():
         "cuda",
         8,
     )
+    assert config.policy.fast_load is True  # the study ships pi0.5's meta/direct load
     assert config.command.translation_gain == 0.6 and config.command.gain == "auto"
     assert (config.command.rotation_gain, config.command.twist_length) == (1.0, 0.2)
     assert config.command.deadband == 0.0  # never idle: the command source's jitter is the premise
