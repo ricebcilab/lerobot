@@ -260,6 +260,40 @@ def test_quit_q_and_eof_exit_zero_and_close_the_devices_once(ending, tmp_path, r
 # ---------------------------------------------------------------- one line, still alive
 
 
+def test_the_first_use_of_an_arm_prints_ready_and_later_trials_do_not(tmp_path, rig, monkeypatch, capsys):
+    """A load costs a minute: the arm says it is ready once composed, and a cached arm is silent."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, "frs", "frs", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert capsys.readouterr().out.count("session: frs: ready") == 1
+
+
+def test_a_command_that_fails_to_compose_prints_one_line_and_the_session_stays_up(
+    tmp_path, rig, monkeypatch, capsys
+):
+    """A bad composition (the checkpoint's config did not decode) is one stderr line, not an exit:
+    the next command still runs in the same process and the session exits 0."""
+    compose = cli.compose_arm
+
+    def compose_with_a_bad_frs(command, *args, **kwargs):
+        if command == "frs":
+            raise RuntimeError("the checkpoint config did not decode")
+        return compose(command, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "compose_arm", compose_with_a_bad_frs)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "frs", "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    error = capsys.readouterr().err
+    assert error.count("\n") == 1
+    assert "frs" in error and "RuntimeError" in error and "did not decode" in error
+    assert len(rig.station.actions) == 1  # the teleop after the failure ran
+
+
 def test_an_unknown_command_prints_one_line_and_the_session_stays_alive(tmp_path, rig, monkeypatch, capsys):
     path = _config(tmp_path)
     _operator(monkeypatch, "fly", "frs", "quit")

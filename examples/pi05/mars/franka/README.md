@@ -287,9 +287,11 @@ the trial that is running keeps the text it started with -- and a bare `prompt` 
 force. Ctrl-C stops the trial that is running and returns to the prompt without reloading the
 model, and the line it prints says how many steps the trial ran; Ctrl-C at the prompt does nothing.
 Leave `--steps` off to run each trial until Ctrl-C. The first policy arm pays the load once (one load
-per distinct task checkpoint for the whole session); `teleop` never loads anything. The arms are
-composed lazily, so a bad line -- an unknown command, a missing checkpoint -- prints one line and the
-session keeps going.
+per distinct task checkpoint for the whole session), and it says so: `load_bundle: loading <checkpoint>
+on <device> (the phase times follow)` before the work, the `load_bundle: <total> s (...)` cost line
+after it, and `session: <arm>: ready` once the arm is composed; `teleop` never loads anything. The arms
+are composed lazily, so a bad line -- an unknown command, a missing checkpoint, a checkpoint config
+that does not decode -- prints one line and leaves the session up, with the model it already has.
 
 ## Phase B: train and validate the user module
 
