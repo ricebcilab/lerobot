@@ -289,12 +289,17 @@ substituted a stand-in action std, and only there.
 
 `mars-franka session` is the operator's compare-methods loop: `policy.load_bundle` is once per process
 per distinct task checkpoint, so a killed trial costs a prompt rather than a reload. It opens the
-station and the source once, composes each typed arm through `cli.compose_arm` lazily and caches it,
-and runs one `Loop` per line. A steered arm's bundle is the shared bundle's `detached()`: one loaded
-policy per task checkpoint, with each arm's own steering policy and plan. `teleop` composes no policy
-and loads nothing. Ctrl-C inside a trial stops that trial and prints its step count; Ctrl-C at the
-prompt is a blank line; `quit`/`q`/EOF exits 0. A `study` block also loads one base bundle per distinct
-task checkpoint, not one per arm.
+station and the source once and loads the no-checkpoint base bundle before the prompt
+(`load_bundle: loading ...`, then `session: base policy ready`), so a teleop-only session pays that one
+load and the first policy command is instant; an arm whose table names a task checkpoint still loads
+its own bundle on first use. It composes each typed arm through `cli.compose_arm` lazily and caches it,
+runs one `Loop` per line, and prints `session: <arm>: ready` when an arm is first composed. A steered
+arm's bundle is the shared bundle's `detached()`: one loaded policy per task checkpoint, with each
+arm's own steering policy and plan. `teleop` composes no policy and has two readouts, plain (clean) and
+`teleop --corrupted` (the file's `[readout]`), cached as two arms; a flag on any other arm is refused.
+The prompt uses readline, so arrow keys and line history work. Ctrl-C inside a trial stops that trial
+and prints its step count; Ctrl-C at the prompt is a blank line; `quit`/`q`/EOF exits 0. A `study`
+block also loads one base bundle per distinct task checkpoint, not one per arm.
 
 ### `probe.py` — the command calibration at `q0`
 
