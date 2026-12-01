@@ -280,18 +280,21 @@ uv run --extra pi mars-franka session --prompt "put the red block in the bowl" -
 ```
 
 This runs the study's config; add `--config /tmp/mars-franka-shared.toml` for a noise-free first look.
-At the `session>` prompt type `teleop`, `autonomous`, `fc`, `frs`, `mars-f`, `mars-u`, `mars-t`,
-`mars` (or a `[modes.<name>]` table of the config), one per trial; `help` lists them and `quit` (or
-Ctrl-D) exits. `prompt <text>` changes the task text for the next trial without reloading the model --
-the trial that is running keeps the text it started with -- and a bare `prompt` prints the text in
-force. Ctrl-C stops the trial that is running and returns to the prompt without reloading the
-model, and the line it prints says how many steps the trial ran; Ctrl-C at the prompt does nothing.
-Leave `--steps` off to run each trial until Ctrl-C. The first policy arm pays the load once (one load
-per distinct task checkpoint for the whole session), and it says so: `load_bundle: loading <checkpoint>
-on <device> (the phase times follow)` before the work, the `load_bundle: <total> s (...)` cost line
-after it, and `session: <arm>: ready` once the arm is composed; `teleop` never loads anything. The arms
-are composed lazily, so a bad line -- an unknown command, a missing checkpoint, a checkpoint config
-that does not decode -- prints one line and leaves the session up, with the model it already has.
+At the `session>` prompt type `teleop [--corrupted]`, `autonomous`, `fc`, `frs`, `mars-f`, `mars-u`,
+`mars-t`, `mars` (or a `[modes.<name>]` table of the config), one per trial; `help` lists them and
+`quit` (or Ctrl-D) exits, and the prompt has arrow-key line editing and history. Plain `teleop` is the
+clean readout and `teleop --corrupted` applies `[readout]`, as the CLI's flag does. `prompt <text>`
+changes the task text for the next trial without reloading the model -- the trial that is running keeps
+the text it started with -- and a bare `prompt` prints the text in force. Ctrl-C stops the trial that
+is running and returns to the prompt without reloading the model, and the line it prints says how many
+steps the trial ran; Ctrl-C at the prompt does nothing. Leave `--steps` off to run each trial until
+Ctrl-C. The base policy is loaded before the prompt -- `load_bundle: loading <checkpoint> on <device>
+(the phase times follow)`, then `session: base policy ready` -- so the first policy command is instant;
+a teleop-only session pays that one load. An arm that names a task checkpoint (`mars-t`, `mars`, a
+`[modes.*]` table with `adapter_task`) still loads its own bundle on first use, and `session: <arm>:
+ready` says when an arm is composed. The arms are composed lazily, so a bad line -- an unknown command,
+a bad flag, a missing checkpoint, a checkpoint config that does not decode -- prints one line and leaves
+the session up, with the model it already has.
 
 ## Phase B: train and validate the user module
 
@@ -704,8 +707,9 @@ records.
 
 Every run that loads a checkpoint prints its cost once: `load_bundle: <total> s (config ..., model ...,
 weights ..., processors ..., stats ...)`, and π0.5's own `pi05 load: <total> s (build ..., read ...,
-copy ...)` before it. The load is once per process, not once per trial: a `session` and a `study` pay it
-once per distinct task checkpoint, and a session's `teleop` never loads anything.
+copy ...)` before it. The load is once per process, not once per trial: a `session` preloads the
+no-checkpoint bundle before its prompt (a teleop-only session pays that one load) and pays one more
+load per distinct task checkpoint, and a `study` pays once per distinct task checkpoint.
 
 ## Configuration
 
