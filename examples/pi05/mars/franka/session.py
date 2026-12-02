@@ -19,9 +19,11 @@ prompt still up: the lazy path retries on the first policy command, and ``teleop
 whose table names a task checkpoint loads its own bundle on first use.
 
 A trial is exactly one :class:`loop.Loop` run, which resets the station at the start; ``--steps`` caps
-it, and without it the run lasts until the operator stops it. Ctrl-C inside a trial stops that trial
-(``KeyboardInterrupt`` reaches here, not the CLI) and prints its step count; Ctrl-C at the prompt is a
-blank line, and EOF or ``quit``/``q`` exits 0. The station and the source are closed once, on exit.
+it, and without it the run lasts until the operator stops it. A ``reset`` line homes the arm at the
+prompt and prints the pose it returned. Ctrl-C inside a trial stops that trial and prints its step
+count; Ctrl-C at the prompt is a blank line, during a ``reset`` one line -- every trial resets the
+station itself, so an interrupted reset cannot corrupt the next trial, and the session's other Ctrl-C
+paths also keep it alive. EOF or ``quit``/``q`` exits 0 and closes the station and the source once.
 
 A ``prompt <text>`` line changes the task text for the next trial, so the operator can retarget the
 VLA without paying the load again; the running trial is untouched (it reads the text when it starts),
@@ -51,7 +53,7 @@ PROMPT = "session> "
 EXIT_COMMANDS = ("quit", "q")
 """The commands that end the session; EOF ends it as well."""
 
-HELP_COMMANDS = ("teleop [--corrupted]", "autonomous", *STEERED_COMMANDS, "prompt <text>", "help", "quit")
+HELP_COMMANDS = ("teleop [--corrupted]", "autonomous", *STEERED_COMMANDS, "reset", "prompt", "help", "quit")
 """The words ``help`` lists; ``prompt`` takes the rest of its line as the task text."""
 
 HELP = f"commands: {', '.join(HELP_COMMANDS)}; prompt <text> changes the task text for the next trial"
@@ -167,22 +169,19 @@ class _Session:
 
     def read_commands(self) -> int:
         """Read one command per line until an ending (``quit``, ``q`` or EOF); return 0."""
-        while True:
-            line = self._read()
-            if line is None:
-                return 0
+        while (line := self._read()) is not None:
             word, _, rest = line.partition(" ")
             if word in EXIT_COMMANDS:
                 return 0
-            if not word:
-                continue
             if word == "help":
                 print(HELP, flush=True)
-                continue
-            if word == "prompt":
+            elif word == "prompt":
                 self._change_prompt(rest.strip())
-                continue
-            self._trial(word, rest)
+            elif word == "reset":
+                self._reset()
+            elif word:
+                self._trial(word, rest)
+        return 0
 
     def _read(self) -> str | None:
         """One line, stripped; None at EOF. Ctrl-C at the prompt is a blank line, not an exit."""
@@ -202,6 +201,19 @@ class _Session:
             return
         self.prompt = text
         print(f"session: prompt now {text!r}", flush=True)
+
+    def _reset(self) -> None:
+        """Home the arm at the prompt; a fault or Ctrl-C costs one line, not the session."""
+        try:
+            observation = self.station.reset()
+            arm = self.station.arm
+            pose = " ".join(f"{value:+.3f}" for value in observation[f"{arm}/joint_position"])
+            grip = observation[f"{arm}/gripper_position"][0]
+            print(f"session: reset: q[{pose}] grip {grip:.2f}", flush=True)
+        except KeyboardInterrupt:
+            print("session: reset: interrupted", flush=True)
+        except Exception as error:
+            print(f"session: reset: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
     def _trial(self, command: str, rest: str) -> None:
         """One typed line as one trial: compose it (once), run one loop over it, report its steps.
