@@ -29,6 +29,24 @@ obs (already in hand) -> command source -> method -> action8 -> obs = station.st
 ```
 The first action of an episode is computed from the `reset()` observation.
 
+**One action per cycle is the contract, and the drain keeps it.** The station applies at most one action
+per cycle (`action = self.latest_action; self.latest_action = None`) and sends the observation *before*
+applying that cycle's action, so the observation a client receives cannot reflect the action it sent to
+get it: one cycle of inherent latency. `c3po.Robot.step` used to return the oldest observation queued
+while the caller computed a chunk, so callers ran ahead and fired 3-5 actions within a millisecond
+(8 after the first chunk); the station kept the last and dropped the rest, and the policy steered from a
+2-5-cycle-old state. c3po's `fresh-step` branch makes `step` keep the contract: it drains the
+observations queued before the send, sends one action, and returns the first observation received after
+it. The loop relies on that guarantee.
+
+**The chunk boundary is a pause in the command stream.** Computing a chunk takes 135 ms (autonomous),
+260 ms (`fc`) or 322 ms (`frs`; the reversal adds ~60 ms), and the arm holds its last target for that
+time. At `n_action_steps = 8` the pause comes every 533 ms. The checkpoint's own chunk is 15, so
+`n_action_steps = 15` halves the pause frequency and doubles the compute budget (1000 ms of actions
+instead of 533); the steered modes pin 8 of the executed steps, so their mix changes with it. The
+shipped default stays 8, and the loop does not hide the pause (no prefetch, no compile, no real-time
+chunking).
+
 ## Units and the signal chain
 
 | quantity | unit |
@@ -36,7 +54,7 @@ The first action of an episode is computed from the `reset()` observation.
 | SpaceMouse axes | deflection in [-1, 1] (raw counts / full scale, permuted by `source`, signed, scaled by `gain`) |
 | twist | 3 linear (m/s) + 3 angular (rad/s) |
 | joint velocity `qdot` | rad/s |
-| **action unit** | the checkpoint's action scale: one unit = 0.2 rad per control step at 15 Hz = **3 rad/s** |
+| **action unit** | the checkpoint's action scale: one unit commands a 0.2 rad target delta per control step at 15 Hz (a 3 rad/s target); the impedance loop realises 0.2-0.28 of that delta |
 | normalized action | `(action - mean) / std`, the checkpoint's internal space (steering cores only) |
 
 ```
@@ -132,7 +150,7 @@ tests/examples/pi05_mars_franka/     offline tests, one file per module above
 ```python
 ARM_DIMS = 7
 TWIST_DIMS = 6
-ACTION_UNIT = 3.0  # rad/s per action unit: 0.2 rad per control step at 15 Hz
+ACTION_UNIT = 3.0  # rad/s per action unit: a 0.2 rad target delta per control step at 15 Hz
 
 def geometric_jacobian(q: NDArray) -> NDArray          # (6, 7), linear rows then angular
 def flange_pose(q: NDArray) -> NDArray                 # (3,), the Jacobian's reference point
@@ -399,6 +417,15 @@ logs are the source of the plant measurements in `flow-steering/docs/plant.md` (
 unit as `q_d = q + 0.2 v`). The probe prints the manifest's own `action_keys` on every session, so a station that
 disagrees is named before anything moves. The camera feed names (`[cameras]`), the gripper's physical ends and
 whether `reset()` restores the scene remain probe facts.
+
+**That 0.2 is a target delta, not the realised move.** The executor writes `q_d = q_live + 0.2·v`
+(`MAX_JOINT_DELTA = 0.2`, `impedance_loop.py`), holds that target for one 15 Hz cycle and lets DROID's
+1 kHz impedance loop chase it. That loop realises 0.2-0.28 of the delta per cycle *by design* — it is the
+recorded DROID plant's ratio, and the executor is calibrated to 0.92-1.08x of it — so one action unit
+moves the arm ~0.04-0.056 rad in a cycle. The "0.2 rad per unit" in "Units and the signal chain" is the
+target, not the displacement to expect; reading the realised motion against it is what made the
+operator's first traces look like a 5x attenuation. `jog.py` measures the realised speed directly with
+a constant command.
 
 ## The one `src/` change
 

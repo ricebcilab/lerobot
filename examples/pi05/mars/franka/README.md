@@ -783,11 +783,13 @@ The provenance of the numbers, because the runbook is also the record:
   calibration [R]. They are the experiment's interface, not comfort settings: they set the command's
   magnitude in action units and hence its SNR against `[readout] noise`. Freeze them per study; a states
   file records the interface they belong to and `train-user`/`validate-user` refuse another.
-  `twist_length = 0.2` is the plant's 0.2 rad per action unit [V], measured from the previous project's
-  hardware logs and recorded in `flow-steering/docs/plant.md` (beside the lerobot checkout, not in this
-  repository). On this 7-DoF arm it is inert: the damped solve's weighting cancels, `F7` is the same to
-  float precision, and the command moves <0.1% between 0.2 and 1.0 (`test_bridge` pins it), so it is a
-  unit, not a feel knob.
+  `twist_length = 0.2` is the mixed-unit scale of the bridge's 6-row solve (metres and radians weighted
+  alike), not the plant's gain. The action unit's target delta is separate: `q_d = q + 0.2·v`, and the
+  impedance loop realises 0.2-0.28 of it per cycle, so one unit moves the arm ~0.04-0.056 rad, not 0.2
+  (`DESIGN.md`, "The station's action contract"). The measured plant profile is in
+  `flow-steering/docs/plant.md` (beside the lerobot checkout, not in this repository). On this 7-DoF arm
+  `twist_length` is inert: the damped solve's weighting cancels, `F7` is the same to float precision, and
+  the command moves <0.1% between 0.2 and 1.0 (`test_bridge` pins it), so it is a unit, not a feel knob.
 - `[command] deadband = 0.0` action units means the operator is never idle: the interface's noise is
   present at rest too. That is the experiment's premise, not a bug, and it makes every training row
   active.
@@ -929,20 +931,38 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   bytes, and its second triple is the rotation. Fix a direction with `[spacemouse] source`/`sign`
   after a low-gain jog; put a per-axis sensitivity in `[spacemouse] gain`, not in the sign, which is
   strictly +1/-1. The probe cannot see a sign because that needs motion.
-- **A pause every chunk** — expected in Phase A. The probe's `chunk time` is how long the
-  pre-processor plus one denoising pass takes; when it exceeds one control period you get a pause
-  every `n_action_steps` actions. The station measured **640 ms** (prepare 6 + act 634) for the
-  autonomous chunk on the 5090, and at `n_action_steps = 8` the window is only 533 ms of actions, so
-  the pause is already ~107 ms per chunk. The probe now also prints `steered chunk time fc` and
-  `steered chunk time frs` after the autonomous chunk: each is the same prepare plus the mode's
-  chunk-boundary act, and FRS's reversal does roughly twice the velocity evaluations, so those are
-  the numbers that decide whether the 15 Hz loop stalls. The loop does not hide the pause (no
-  prefetch, no compile, no real-time chunking in Phase A); it is a measured session fact, so compare
-  a run's behaviour with the probe's numbers before looking for a fault. If the pause matters, raise
-  `[policy] n_action_steps` toward the checkpoint's 15: the same chunk cost then spans 15 control
-  periods instead of 8 (1000 ms instead of 533 ms), at the cost of a longer executed prefix before
-  the operator's next command is read; `[modes.*] pinned_steps` (FRS's executed reversal prefix)
-  follows it up so the same prefix is pinned.
+- **The arm starts and stops at every replan** — the chunk-boundary pause, not a control fault. The
+  operator's traces measure the client at 135 ms (autonomous), 260 ms (`fc`) or 322 ms (`frs`; the
+  reversal adds ~60 ms) per chunk, and the arm holds its last target meanwhile: at
+  `n_action_steps = 8` that is a 135-322 ms hold every 533 ms. The loop does not hide it (no prefetch,
+  no compile, no real-time chunking). Check that c3po's `fresh-step` branch is installed first: an
+  older `Robot.step` returns the oldest queued observation, so the client bursts 3-5 actions into one
+  cycle and the station keeps only the last; reinstall it editable from that branch with
+  `uv pip install -e ../c3po`. If the pause itself matters, copy the config and set
+  `[policy] n_action_steps = 15` (the checkpoint's own chunk): the same chunk cost then spans 1000 ms of
+  actions instead of 533 ms, halving the pause frequency, at the cost of a longer executed prefix
+  before the operator's next command is read. The steered modes pin 8 of the executed steps
+  (`[modes.*] pinned_steps`), so their mix changes; raise `pinned_steps` with it. The probe prints this
+  cost once as `chunk time` and `steered chunk time fc`/`frs`.
+- **The arm moves about a fifth of what I ask** — expected, not a scale fault. A `joint_velocity`
+  action is a target delta (`q_d = q + 0.2·v`), and DROID's 1 kHz impedance loop realises only
+  0.2-0.28 of it per cycle, so one action unit moves the arm ~0.04-0.056 rad per 15 Hz cycle, not 0.2.
+  The `0.2 rad per unit` in `DESIGN.md` is the target. `jog.py` holds one constant command and reports
+  the realised speed; a ratio of 0.2-0.28 to the convention is the design, not a fault. The jog also
+  prints the reset hold separately: `reset()` homes the arm with a blocking slew, so a trial's first
+  ~0.5 s is the tail of that motion, not a response to the command.
+- **The wrist hovers and does not move** — partly the hardware. r2d2's controller notes a ~0.045 rad
+  stiction deadband on joint 7 that swallows fine wrist corrections, mitigated by raising K7 from 10
+  to 30 (which shrinks the deadband to ~0.015 rad) and trimming the elbow and wrist action gains to
+  0.7 and 0.6 (`station.droid.yaml`). Some of the apparent hover was also the dropped commands above.
+  The same jog with `--joint 6` measures the joint.
+
+Two throwaway scripts measure these directly, from this folder: `python diagnose.py --config
+configs/franka.toml --mode frs --steps 200 --prompt "pick the cube" --out /tmp/diag_frs.npz` then
+`python diagnose.py --report /tmp/diag_frs.npz` prints one run's plant, gripper and step-clock report,
+and `python jog.py --config configs/franka.toml --joint 3 --amplitudes 0.05 0.1 0.2 0.35 --seconds 0.8
+--settle 0.4 --out /tmp/jog.npz` holds one joint at a constant command. Neither is a runbook command.
+
 - **`train-user`/`validate-user` refuse a states file collected under a different interface** — the
   states meta records the interface's SHA-256 (the `[spacemouse]` mapping and scales, the `[command]`
   gains, `twist_length`, `deadband` and `q0`, and `[readout]`); a file from another mapping is a

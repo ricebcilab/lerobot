@@ -23,6 +23,10 @@ from jog_analysis import (
     SegmentMetrics,
 )
 
+IMPEDANCE_REALISED = (0.2, 0.28)
+"""The impedance loop's designed realisation of the 0.2 rad/unit target delta. A measured ratio in this
+band is the executor working as designed, not a scale fault."""
+
 
 @dataclass(frozen=True)
 class Verdict:
@@ -92,7 +96,7 @@ def _cap(analysis: JogAnalysis, moving: list[AmplitudeResponse]) -> Verdict:
 
 
 def _scale(analysis: JogAnalysis, moving: list[AmplitudeResponse]) -> Verdict:
-    """Ratios roughly constant: one scale, and the documented convention if that scale is 1.0."""
+    """Ratios roughly constant: one scale, the convention at 1.0, the impedance design at 0.2-0.28."""
     ratios = np.array([response.ratio for response in moving])
     median_ratio = float(np.median(ratios))
     spread = float(np.max(ratios) - np.min(ratios)) / abs(median_ratio) if median_ratio else float("inf")
@@ -115,8 +119,19 @@ def _scale(analysis: JogAnalysis, moving: list[AmplitudeResponse]) -> Verdict:
             f"(|ratio - 1| <= FAITHFUL_TOL = {FAITHFUL_TOL:g})"
         )
     else:
-        text += f"; the arm moves {median_ratio:.2f} x as far as the client asks, roughly constant"
+        text += _scale_note(median_ratio)
     return Verdict("constant_scale", text + _rate_note(analysis), scale, median_ratio)
+
+
+def _scale_note(ratio: float) -> str:
+    """Name the impedance design when the ratio is its, else the plain constant attenuation."""
+    if IMPEDANCE_REALISED[0] <= ratio <= IMPEDANCE_REALISED[1]:
+        return (
+            f"; consistent with the impedance executor's designed realisation "
+            f"({IMPEDANCE_REALISED[0]:g}-{IMPEDANCE_REALISED[1]:g} of the {STEP_RADIANS:g} rad/unit "
+            "target delta); not a scale fault"
+        )
+    return f"; the arm moves {ratio:.2f} x as far as the client asks, roughly constant"
 
 
 def _aborted(analysis: JogAnalysis) -> Verdict:
