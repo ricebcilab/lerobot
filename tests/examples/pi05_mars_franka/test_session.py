@@ -31,7 +31,7 @@ DEFLECTION = np.array([0.5, -0.5, 0.4, 0.0, 0.0, 0.0])
 
 COMMAND_LIST = (
     "commands: teleop [--corrupted], autonomous, fc, frs, mars-f, mars-u, mars-t, mars, "
-    "prompt <text>, help, quit"
+    "reset, prompt, help, quit"
 )
 
 HEADER = "session: prompt 'pick the cube'; type help for the commands, quit to exit"
@@ -414,6 +414,87 @@ def test_quit_q_and_eof_exit_zero_and_close_the_devices_once(ending, tmp_path, r
 
     assert len(rig.station.actions) == 1  # the command after the ending never ran
     assert rig.station.closes == 1 and rig.source.closes == 1
+
+
+# ---------------------------------------------------------------- reset: home without leaving
+
+
+def test_reset_calls_the_station_once_and_prints_the_returned_pose(tmp_path, rig, monkeypatch, capsys):
+    """``reset`` homes the arm once and prints the pose the station's reset returned, in the trace format."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, "reset", "quit")
+
+    assert _session(path) == 0
+
+    assert rig.station.resets == 1
+    out = capsys.readouterr().out
+    assert "session: reset: q[+0.000 -0.500 +0.000 -2.000 +0.000 +1.500 +0.750] grip 0.00" in out
+
+
+def test_reset_composes_no_arm_and_loads_no_bundle(tmp_path, rig, monkeypatch):
+    """``reset`` touches only the station: no arm, no bundle, no trial, and nothing else loaded."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, "reset", "quit")
+
+    assert _session(path) == 0
+
+    assert rig.composed == [] and rig.made == []
+    assert len(rig.loaded) == 1  # the preload, not a load the reset asked for
+    assert len(rig.station.actions) == 0
+
+
+def test_a_failing_reset_is_one_stderr_line_and_the_next_trial_runs(tmp_path, rig, monkeypatch, capsys):
+    """A device fault during ``reset`` is one stderr line; the session keeps its model and teleop runs."""
+    original = rig.station.reset
+    calls: list[int] = []
+
+    def refuse_the_typed_reset() -> dict[str, np.ndarray]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConnectionError("c3po: the station did not answer")
+        return original()
+
+    monkeypatch.setattr(rig.station, "reset", refuse_the_typed_reset)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "reset", "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    error = capsys.readouterr().err
+    assert error.splitlines() == ["session: reset: ConnectionError: c3po: the station did not answer"]
+    assert len(rig.station.actions) == 1  # the teleop after the failure ran
+
+
+def test_ctrl_c_during_reset_prints_one_line_and_the_session_stays(tmp_path, rig, monkeypatch, capsys):
+    """Ctrl-C during the blocking reset is one line, and the next command still runs."""
+    original = rig.station.reset
+    calls: list[int] = []
+
+    def interrupt_the_typed_reset() -> dict[str, np.ndarray]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return original()
+
+    monkeypatch.setattr(rig.station, "reset", interrupt_the_typed_reset)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "reset", "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert "session: reset: interrupted" in capsys.readouterr().out
+    assert len(rig.station.actions) == 1
+
+
+def test_help_lists_reset_without_resetting_anything(tmp_path, rig, monkeypatch, capsys):
+    """``help`` names ``reset`` among the fixed commands, and reading it homes nothing."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, "help", "quit")
+
+    assert _session(path) == 0
+
+    assert "reset" in capsys.readouterr().out
+    assert rig.station.resets == 0
 
 
 # ---------------------------------------------------------------- one line, still alive

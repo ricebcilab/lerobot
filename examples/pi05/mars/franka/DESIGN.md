@@ -297,9 +297,12 @@ runs one `Loop` per line, and prints `session: <arm>: ready` when an arm is firs
 arm's bundle is the shared bundle's `detached()`: one loaded policy per task checkpoint, with each
 arm's own steering policy and plan. `teleop` composes no policy and has two readouts, plain (clean) and
 `teleop --corrupted` (the file's `[readout]`), cached as two arms; a flag on any other arm is refused.
-The prompt uses readline, so arrow keys and line history work. Ctrl-C inside a trial stops that trial
-and prints its step count; Ctrl-C at the prompt is a blank line; `quit`/`q`/EOF exits 0. A `study`
-block also loads one base bundle per distinct task checkpoint, not one per arm.
+The prompt uses readline, so arrow keys and line history work. A `reset` line homes the arm at the
+prompt and prints the pose the station's reset returned, `session: reset: q[...] grip 0.00`; a fault
+there is one stderr line and the prompt. Ctrl-C inside a trial stops that trial and prints its step
+count; Ctrl-C at the prompt is a blank line; Ctrl-C during a reset is one line too, and cannot corrupt
+the next trial, which resets the station itself; `quit`/`q`/EOF exits 0. A `study` block also loads one
+base bundle per distinct task checkpoint, not one per arm.
 
 ### `probe.py` — the command calibration at `q0`
 
