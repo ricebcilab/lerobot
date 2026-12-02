@@ -25,6 +25,7 @@ from diagnose_report import (
     MOTION_FLOOR_RAD,
     PLANT_R2_MIN,
     PLANT_SCALE_TOL,
+    STEP_RADIANS,
     GripperStats,
     PlantFit,
     Report,
@@ -33,6 +34,10 @@ from diagnose_report import (
     load_trace,
     timing_stats,
 )
+
+IMPEDANCE_REALISED = (0.2, 0.28)
+"""The impedance loop's designed realisation of the 0.2 rad/unit target delta. A fitted scale in this
+band is the executor working as designed, not a scale fault."""
 
 
 def _plant_verdict(fit: PlantFit) -> str:
@@ -51,6 +56,12 @@ def _plant_verdict(fit: PlantFit) -> str:
         verdict += (
             f" Lag {fit.lag} means either the station applies each action one tick late or step returns "
             "the observation taken before the action; jog one joint by hand and compare executed with q."
+        )
+    if IMPEDANCE_REALISED[0] <= fit.scale <= IMPEDANCE_REALISED[1]:
+        verdict += (
+            f" The scale is the impedance loop's designed realisation of the {STEP_RADIANS:g} rad/unit "
+            f"target delta ({IMPEDANCE_REALISED[0]:g}-{IMPEDANCE_REALISED[1]:g} of it per cycle), not a "
+            "scale fault; jog.py measures the plant directly with a constant command."
         )
     return verdict
 
