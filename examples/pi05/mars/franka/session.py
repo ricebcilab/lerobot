@@ -8,9 +8,13 @@ checkpoint, and runs one trial per line, so a killed trial costs a prompt rather
 Every arm is composed through :func:`cli.compose_arm` -- the one composition root -- lazily on first
 use and cached for the process. A steered arm's bundle is the shared group bundle's ``detached()``:
 the same loaded policy, with its own steering policy and plan (so a session shares one load per task
-checkpoint, never the mutable per-arm state). ``teleop`` composes no policy; its two readouts, plain
-and ``teleop --corrupted``, are two distinct arms. Every other arm applies the file's ``[readout]``
-already, so a flag on one is refused with one line rather than silently ignored.
+checkpoint, never the mutable per-arm state). ``teleop`` composes no policy.
+
+Every line runs the **clean** readout (no corruption, no noise) unless it asks for the config's
+``[readout]`` with ``--corrupted``; ``session --corrupted`` makes that the default for every line, and
+a line may carry the flag too. A line's flag is or-ed with the session's, so there is no per-line way
+to force clean in a corrupted session. The typed line is the arm's cache key, so ``frs`` and
+``frs --corrupted`` are two arms with two loop configs, composed once each.
 
 The no-task-checkpoint base bundle is loaded once before the prompt (``cli.load_bundle(config)``, or
 ``cli.fake_bundle()`` under ``--dry-run``), so the first ``autonomous``/``fc``/``frs``/``mars-*`` is
@@ -53,27 +57,34 @@ PROMPT = "session> "
 EXIT_COMMANDS = ("quit", "q")
 """The commands that end the session; EOF ends it as well."""
 
-HELP_COMMANDS = ("teleop [--corrupted]", "autonomous", *STEERED_COMMANDS, "reset", "prompt", "help", "quit")
+HELP_COMMANDS = ("teleop", "autonomous", *STEERED_COMMANDS, "reset", "prompt <text>", "help", "quit")
 """The words ``help`` lists; ``prompt`` takes the rest of its line as the task text."""
 
-HELP = f"commands: {', '.join(HELP_COMMANDS)}; prompt <text> changes the task text for the next trial"
+HELP = (
+    f"commands: {', '.join(HELP_COMMANDS)}; any arm takes --corrupted (the config's [readout], else "
+    f"the clean one); prompt <text> changes the task text for the next trial"
+)
 """The one line ``help`` prints; the header only says that help exists."""
 
 
-def _header(prompt: str) -> str:
-    """The session's first line: the task text in force, and where help and the exit are."""
-    return f"session: prompt {prompt!r}; type help for the commands, quit to exit"
+def _header(prompt: str, corrupted: bool) -> str:
+    """The session's first line: the task text, the readout its lines inherit, and where help is."""
+    condition = (
+        "the config's [readout] (--corrupted)" if corrupted else "clean unless a line adds --corrupted"
+    )
+    return f"session: prompt {prompt!r}; readout {condition}; type help for the commands, quit to exit"
 
 
 @dataclass(frozen=True)
 class Options:
-    """One session's fixed inputs: the session flags, the prompt and the config file they came with."""
+    """One session's fixed inputs: the session flags (its readout condition included) and the prompt."""
 
     prompt: str
     config_path: Path
     steps: int | None = None
     dry_run: bool = False
     trace: bool = False
+    corrupted: bool = False
 
 
 def run(config: Config, options: Options) -> int:
@@ -87,11 +98,11 @@ def run(config: Config, options: Options) -> int:
         source = stack.enter_context(closing(cli.open_source(config, options.dry_run)))
         cli.print_source(source)
         station = stack.enter_context(closing(cli.open_station(config, options.dry_run)))
-        if options.dry_run:
+        if options.dry_run:  # prepared for any line that asks for a noisy readout
             config = cli.dry_run_statistics(stack, config)
         session = _Session(config, options, station, source, options.prompt)
         session.preload()
-        print(_header(options.prompt), flush=True)
+        print(_header(options.prompt, options.corrupted), flush=True)
         return session.read_commands()
 
 
@@ -111,7 +122,7 @@ class _BadArmLineError(Exception):
 
 @dataclass(frozen=True)
 class _TypedArm:
-    """One typed arm: its command word and, for teleop, the readout it asked for."""
+    """One typed arm: its command word and the readout condition it asked for (or inherited)."""
 
     command: str
     corrupted: bool = False
@@ -121,25 +132,19 @@ class _TypedArm:
         return f"{self.command} --corrupted" if self.corrupted else self.command
 
 
-def _parse_arm(command: str, rest: str) -> _TypedArm:
-    """The typed arm: a bare command word, or teleop's one flag ``--corrupted``.
+def _parse_arm(command: str, rest: str, session_corrupted: bool) -> _TypedArm:
+    """The typed arm and its readout condition: a line's ``--corrupted`` or-ed with the session's.
 
-    Only teleop has two readouts; every other arm already applies the file's ``[readout]``, so a flag
-    on one is refused instead of silently dropped.
+    Every arm runs the clean readout unless the line or the session asks for the file's ``[readout]``,
+    so the flag is accepted on any arm and is never silently dropped. It is or-ed rather than replaced:
+    a line in a corrupted session inherits the condition, because a per-line "force clean" would be a
+    second switch for one bit. Any other flag is refused, one line, before anything composes.
     """
     tokens = rest.split()
-    if not tokens:
-        return _TypedArm(command)
-    if command != "teleop":
-        if "--corrupted" in tokens:
-            raise _BadArmLineError(
-                f"{command}: --corrupted is teleop only: the shared modes always apply [readout]"
-            )
-        raise _BadArmLineError(f"{command}: unknown flag {tokens[0]!r} ({command} takes no flags)")
     unknown = [token for token in tokens if token != "--corrupted"]
     if unknown:
-        raise _BadArmLineError(f"teleop: unknown flag {unknown[0]!r} (teleop takes --corrupted)")
-    return _TypedArm(command, corrupted=True)
+        raise _BadArmLineError(f"{command}: unknown flag {unknown[0]!r} ({command} takes --corrupted)")
+    return _TypedArm(command, corrupted=session_corrupted or "--corrupted" in tokens)
 
 
 @dataclass
@@ -225,7 +230,7 @@ class _Session:
         """
         try:
             self._known(command)
-            typed = _parse_arm(command, rest)
+            typed = _parse_arm(command, rest, self.options.corrupted)
             arm = self._arm(typed)
         except _BadArmLineError as refusal:
             print(f"session: {refusal}", file=sys.stderr, flush=True)

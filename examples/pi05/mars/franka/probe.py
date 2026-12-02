@@ -242,7 +242,7 @@ def configuration_section(
             adapters.append(f"task {mode.adapter_task}")
         adapter = f", adapter {', '.join(adapters)}" if adapters else ""
         modes.append(f"{name}={mode.mode}({knobs}{adapter})")
-    hi("modes: " + "; ".join(modes) + "; plain teleop is clean, --corrupted/shared use [readout]")
+    hi(f"modes: {'; '.join(modes)}; every session is clean unless --corrupted selects [readout]")
     q0, source = None, None
     if cmd.q0:
         q0, source = np.asarray(cmd.q0, dtype=np.float64), "from [command] q0"

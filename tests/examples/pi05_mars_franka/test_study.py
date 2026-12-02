@@ -20,7 +20,7 @@ import interface
 import numpy as np
 import pytest
 import study
-from config import load_config
+from config import Config, load_config
 from source import FakeSource
 
 JOINT = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, 0.75])
@@ -102,9 +102,11 @@ def _observation(frame_value: int = 0) -> dict[str, np.ndarray]:
 
 
 class _Bundle:
-    """The bundle as the loop reads it: the fixed action, the plan before it, and the two counters."""
+    """The bundle as the loop reads it: the fixed action, the plan, the statistics and the counters."""
 
     scene = None
+    std = np.full(8, 0.3)
+    """The action standard deviations, 8 wide: what a noisy readout's sigma is expressed in."""
 
     def __init__(self, action: np.ndarray = ACTION, plan: np.ndarray | None = PLAN) -> None:
         self.action = np.asarray(action, dtype=np.float64)
@@ -199,6 +201,29 @@ def _operator(monkeypatch, *answers: str | BaseException) -> None:
         return value
 
     monkeypatch.setattr("builtins.input", answer)
+
+
+def _record_loop_configs(monkeypatch) -> list[Config]:
+    """The runner's own ``Loop``, subclassed to record the config each trial ran under."""
+    configs: list[Config] = []
+    loop = study.Loop
+
+    class _RecordingLoop(loop):
+        def __init__(self, **kwargs) -> None:
+            configs.append(kwargs["config"])
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(study, "Loop", _RecordingLoop)
+    return configs
+
+
+def _corrupted(path: Path) -> Path:
+    """The same config with the study's corrupted condition, the way the shipped file writes it."""
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        f"{text}\n[readout]\ncorruption = {{rotation_z_deg = 20}}\nnoise = 0.35\n", encoding="utf-8"
+    )
+    return path
 
 
 def _config(
@@ -331,7 +356,10 @@ def test_a_trial_records_one_jsonl_line_one_npz_and_the_run_provenance(tmp_path,
     assert provenance["run"] == run_dir.name
     assert provenance["config_path"] == str(path)
     assert provenance["config_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
-    assert provenance["interface_sha256"] == interface.digest_of(load_config(path))  # the block's mapping
+    # The interface is the effective (clean) one the arms ran, not the file's readout.
+    clean = cli.loop_config(False, load_config(path))
+    assert provenance["interface_sha256"] == interface.digest_of(clean)
+    assert provenance["readout"] == {"corrupted": False, "corruption": None, "noise": 0.0}
     assert provenance["arms"] == ["autonomous", "frs"]
     assert (provenance["trials"], provenance["order"], provenance["seed"]) == (2, "shuffled", 0)
     assert provenance["max_steps"] == 2 and provenance["prompt"] == "pick the cube"
@@ -341,6 +369,43 @@ def test_a_trial_records_one_jsonl_line_one_npz_and_the_run_provenance(tmp_path,
     assert (provenance["completed"], provenance["aborted"]) == (4, False)
     assert (run_dir / "config.toml").read_bytes() == path.read_bytes()
     assert rig.station.closed
+
+
+def test_a_block_without_the_flag_composes_clean_arms_and_says_so(tmp_path, rig, monkeypatch):
+    """The default block is the faithfulness baseline: every trial's loop config has the corruption off
+    and noise 0, and ``run.json`` records that condition beside the effective interface's digest."""
+    path = _corrupted(_config(tmp_path, ["frs"], trials=1))  # a file whose [readout] is the corrupted one
+    configs = _record_loop_configs(monkeypatch)
+    _operator(monkeypatch, "y")
+
+    run_dir = study.run(load_config(path), prompt="pick", config_path=path)
+
+    assert [(config.readout.corruption, config.readout.noise) for config in configs] == [(None, 0.0)]
+    provenance = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert provenance["readout"] == {"corrupted": False, "corruption": None, "noise": 0.0}
+    assert provenance["interface_sha256"] == interface.digest_of(cli.loop_config(False, load_config(path)))
+    assert provenance["interface_sha256"] != interface.digest_of(load_config(path))
+
+
+def test_a_corrupted_block_composes_the_files_readout_for_every_arm(tmp_path, rig, monkeypatch):
+    """``corrupted=True`` (the command's ``--corrupted``) is the block's condition: every trial's loop
+    config is the file's ``[readout]``, and ``run.json`` records the spec."""
+    path = _corrupted(_config(tmp_path, ["frs", "mars-f"], trials=1))
+    configs = _record_loop_configs(monkeypatch)
+    _operator(monkeypatch, "y", "y")
+
+    run_dir = study.run(load_config(path), prompt="pick", config_path=path, corrupted=True)
+
+    assert [(config.readout.corruption, config.readout.noise) for config in configs] == [
+        ({"rotation_z_deg": 20}, 0.35)
+    ] * 2
+    provenance = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert provenance["readout"] == {
+        "corrupted": True,
+        "corruption": {"rotation_z_deg": 20},
+        "noise": 0.35,
+    }
+    assert provenance["interface_sha256"] == interface.digest_of(load_config(path))
 
 
 def test_the_group_bundle_and_steering_are_built_once_and_a_new_loop_per_trial(tmp_path, rig, monkeypatch):

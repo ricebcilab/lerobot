@@ -4,8 +4,8 @@ This is the only place real objects are built. ``--dry-run`` builds the fakes in
 ``station.FakeStation`` of synthesized observations for the configured arm and camera feeds, a
 ``source.FakeSource`` and ``policy.fake_bundle()``), never imports c3po or torch and never loads a
 checkpoint; it always traces, so every action the loop would send is printed. It also needs no
-statistics asset: if ``[policy] stats`` is absent, teleop's noise uses a generated stand-in std and
-the run says so (a real run still fails on the missing file).
+statistics asset: if ``[policy] stats`` is absent, a corrupted teleop's noise uses a generated
+stand-in std and the run says so (a real run still fails on the missing file).
 
 ``--record-states NAME`` keeps the chunk-boundary states a session visits, in
 ``<config.states.dir>/NAME/states.npz`` (``statefiles.Recorder``): the recorder is handed to the loop,
@@ -30,11 +30,15 @@ has.
 A mode that names ``adapter_task`` hands that checkpoint to ``policy.load_bundle(config, task=...)``,
 so the bundle carries the task module's recorded scene step and the loop adds the scene camera's
 frame to every chunk's batch; a mode without one loads the bundle exactly as before. ``--prompt`` is
-required by every policy command, optional for teleop and probe. ``teleop`` without ``--corrupted`` uses the
-**clean** readout (no corruption, no noise), the demonstration-collection path; ``teleop --corrupted``
-and every shared command use the config's ``[readout]``. The loop owns the readout and prints what it
-resolves; this module only chooses the config. ``--record NAME`` switches to
-``Loop.run_recording`` and prints the dataset path it returns.
+required by every policy command, optional for teleop and probe.
+
+Every session command runs the **clean** readout (no corruption, no noise) unless it asks for the
+config's ``[readout]`` with ``--corrupted``. Clean is the faithfulness baseline first: with the
+corruption off, ``command.gain = "auto"`` resolves to 1.0, a clean teleop needs no statistics file at
+all, and each steering arm behaves as its algorithm claims before the corrupted condition is layered
+on. ``--corrupted`` selects ``[readout]`` unchanged. The loop owns the readout and prints what it
+resolves; this module only chooses the config. ``--record NAME`` switches to ``Loop.run_recording``
+and prints the dataset path it returns.
 
 ``train-user`` and ``validate-user`` (DESIGN.md's Phase B) and ``train-task`` (Phase C) are the
 trainers and the offline validator, not sessions: they take ``--config`` and ``--prompt`` only and read
@@ -49,20 +53,24 @@ Phase D adds the two commands that read a block instead of running one session. 
 trial, and the run's records under ``<[study] out>/<timestamp>_<config stem>/`` (``trials.jsonl``, one
 ``trials/<arm>-<pair>.npz`` per trial, the config copy and ``run.json``). ``study.main`` builds every
 arm here (:func:`compose_arm`), so an arm is a fixed session command or a ``[modes.<name>]`` table and
-nothing new; a new ``Loop`` per trial reuses the arm's bundle. ``analyse`` reads one or more run
-directories (or a directory holding them) and prints and writes the per-arm table and the paired
-tests; it needs no config, so its only flag is its own repeatable ``--run``. Neither command is a
-session: ``--steps``, ``--record``, ``--record-states``, ``--trace``, ``--dry-run`` and ``--corrupted``
-are refused (the block comes from ``[study]``, the runs from ``--run``), and their imports are lazy.
+nothing new; a new ``Loop`` per trial reuses the arm's bundle. ``--corrupted`` runs the whole block
+under the config's ``[readout]``, as it does one session; without it every trial is clean. ``analyse``
+reads one or more run directories (or a directory holding them) and prints and writes the per-arm
+table and the paired tests; it needs no config, so its only flag is its own repeatable ``--run``.
+Neither command is a session: ``study`` refuses ``--steps``, ``--record``, ``--record-states``,
+``--trace`` and ``--dry-run`` (the block comes from ``[study]``), ``analyse`` refuses every session
+flag including ``--corrupted`` (the runs come from ``--run``), and their imports are lazy.
 
-``probe`` is a later slice: its import is lazy, and it records nothing, so ``--record`` is
-refused. ``session`` is the long-lived variant of a session command: it opens the station and the
-source once, loads one base bundle per distinct task checkpoint, and runs one trial per typed arm
-command (``teleop``, ``autonomous``, the steered commands, or a ``[modes.<name>]`` table), so a killed
-trial costs a prompt rather than a reload. ``--steps`` caps each of its trials, and Ctrl-C inside a
-trial stops that trial; Ctrl-C among the commands, and EOF, leave it. Its import is lazy like the
-study's, and it records nothing (``--record``/``--record-states`` are refused). Ctrl-C is caught here,
-and only here, after the station and the source are closed; 130 is
+``probe`` is a later slice: its import is lazy, and it records nothing, so ``--record`` is refused.
+It resolves the config's ``[readout]`` as the interface calibration, not as a run condition, so it
+refuses ``--corrupted`` too. ``session`` is the long-lived variant of a session command: it opens the
+station and the source once, loads one base bundle per distinct task checkpoint, and runs one trial
+per typed arm command (``teleop``, ``autonomous``, the steered commands, or a ``[modes.<name>]``
+table), so a killed trial costs a prompt rather than a reload. ``--steps`` caps each of its trials,
+``--corrupted`` is its default for every line (a line may carry it too, and a line's flag is or-ed
+with the session's), and Ctrl-C inside a trial stops that trial; Ctrl-C among the commands, and EOF,
+leave it. Its import is lazy like the study's, and it records nothing (``--record``/``--record-states``
+are refused). Ctrl-C is caught here, and only here, after the station and the source are closed; 130 is
 returned. A user-facing failure (config, composition, a missing device/asset, missing c3po) prints one
 line to stderr and exits 2; any other exception keeps its traceback, because that one is a bug.
 """
@@ -84,7 +92,15 @@ from typing import Any
 import interface
 import numpy as np
 from bridge import ARM_DIMS
-from config import STEERED_COMMANDS, Config, ReadoutConfig, SteeringConfig, load_config, mode_tables
+from config import (
+    SESSION_COMMANDS,
+    STEERED_COMMANDS,
+    Config,
+    ReadoutConfig,
+    SteeringConfig,
+    load_config,
+    mode_tables,
+)
 from loop import Loop
 from numpy.typing import NDArray
 from policy import fake_bundle, load_bundle, make_steering
@@ -114,8 +130,11 @@ COMMANDS = (
 _PROMPT_OPTIONAL = ("teleop", "probe", "analyse")
 """The commands that run without a task text; every other command requires ``--prompt``."""
 
-_SESSION_FLAGS = ("record", "record_states", "steps", "trace", "corrupted", "dry_run")
-"""The flags a session's run reads; every command that is not a session refuses them."""
+_RUN_FLAGS = ("record", "record_states", "steps", "trace", "dry_run")
+"""The flags a session's run reads; every command that is not a session (or a study) refuses them."""
+
+_CONDITION_FLAGS = (*_RUN_FLAGS, "corrupted")
+"""A session's run flags plus its readout condition switch: the trainers and the analysis refuse all of them."""
 
 _NON_SESSION_SECTION = {"train-task": "[task]"}
 """The config table a non-session command's input and output come from (``[user]`` when not named)."""
@@ -203,7 +222,7 @@ def _parse_args(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpar
     parser.add_argument(
         "--corrupted",
         action="store_true",
-        help="teleop only: apply [readout]; plain teleop commands a clean readout",
+        help="run with the config's [readout] instead of the clean one (every session command and study)",
     )
     parser.add_argument(
         "--run",
@@ -240,7 +259,7 @@ def _check_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
     if args.command in COMMANDS and args.command not in _PROMPT_OPTIONAL and args.prompt is None:
         parser.error(f"--prompt is required for {args.command!r}")
     if args.command in NON_SESSION_COMMANDS:
-        given = [f"--{name.replace('_', '-')}" for name in _SESSION_FLAGS if getattr(args, name)]
+        given = [f"--{name.replace('_', '-')}" for name in _CONDITION_FLAGS if getattr(args, name)]
         if given:
             section = _NON_SESSION_SECTION.get(args.command, "[user]")
             parser.error(
@@ -248,14 +267,14 @@ def _check_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
                 f"{section} names its input and its output"
             )
     if args.command == "study":
-        given = [f"--{name.replace('_', '-')}" for name in _SESSION_FLAGS if getattr(args, name)]
+        given = [f"--{name.replace('_', '-')}" for name in _RUN_FLAGS if getattr(args, name)]
         if given:
             parser.error(
-                f"study takes --config and --prompt only ({given[0]} is not one): [study] names the "
-                f"block, its rounds and its cap"
+                f"study takes --config, --prompt and --corrupted only ({given[0]} is not one): [study] "
+                f"names the block, its rounds and its cap"
             )
     if args.command == "analyse":
-        given = [f"--{name.replace('_', '-')}" for name in _SESSION_FLAGS if getattr(args, name)]
+        given = [f"--{name.replace('_', '-')}" for name in _CONDITION_FLAGS if getattr(args, name)]
         if args.config_explicit:
             given.insert(0, "--config")
         if args.prompt is not None:
@@ -267,8 +286,11 @@ def _check_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
             )
         if not args.run:
             parser.error("analyse needs --run DIR (repeatable): the run directories to read")
-    if args.corrupted and args.command != "teleop":
-        parser.error("--corrupted is teleop only: the shared modes always apply [readout]")
+    if args.corrupted and args.command == "probe":
+        parser.error(
+            "probe takes no --corrupted: it resolves the config's [readout] as the interface "
+            "calibration and moves nothing"
+        )
     if args.command == "probe" and (args.record is not None or args.record_states is not None):
         parser.error("probe records nothing: it prints the station and checkpoint facts and moves nothing")
     if args.command == "session" and (args.record is not None or args.record_states is not None):
@@ -376,6 +398,7 @@ def _session(args: argparse.Namespace, config: Config) -> int:
         steps=args.steps,
         dry_run=args.dry_run,
         trace=args.trace,
+        corrupted=args.corrupted,
     )
     return session.run(config, options)
 
@@ -385,13 +408,17 @@ def _study(args: argparse.Namespace) -> int:
 
     Phase D's runner is its own module (``study.py``): the block, the outcome entry and the records are
     not a session's concerns, and its import is lazy so only this command's path pulls it. The command
-    hands it the same config file and prompt the session commands take; everything else -- the arms,
-    the round count, the cap, the output parent -- is the ``[study]`` table's. The runner returns 130
-    when the operator stopped the block early (its records are complete for the trials it finished).
+    hands it the same config file, prompt and readout condition the session commands take; everything
+    else -- the arms, the round count, the cap, the output parent -- is the ``[study]`` table's. The
+    runner returns 130 when the operator stopped the block early (its records are complete for the
+    trials it finished).
     """
     import study
 
-    return study.main(["--config", str(args.config), "--prompt", args.prompt])
+    argv = ["--config", str(args.config), "--prompt", args.prompt]
+    if args.corrupted:
+        argv.append("--corrupted")
+    return study.main(argv)
 
 
 def _analyse(args: argparse.Namespace) -> int:
@@ -415,7 +442,7 @@ def _analyse(args: argparse.Namespace) -> int:
 class Arm:
     """One command composed as the loop runs it: the loop's mode, its config, and its policy pieces.
 
-    ``loop_config`` is the config the loop runs under (plain teleop's clean readout, everything else
+    ``loop_config`` is the config the loop runs under (the clean readout unless ``corrupted`` asked for
     the file's), ``adapter_from_corruption`` the name a ``mars-f`` table's 7x7 is resolved by, and
     ``bundle``/``steering`` the policy objects (None for teleop, None steering for autonomous). A CLI
     run builds one arm; a study or a session builds each arm once and runs a new ``Loop`` over it per
@@ -444,10 +471,11 @@ def compose_arm(
     A study's or a session's arm is a command name, and DESIGN.md freezes that it is "composed
     exactly as the CLI composes it"; this function is that sentence. ``dry_run`` builds the fake
     bundle and steering and never touches a checkpoint (the CLI's dry runs); a study never asks for it.
-    ``corrupted`` is teleop's clean-readout choice: a session's flag, and the study's arms are always
-    the file's readout. ``bundle`` is an already-loaded bundle to share instead of loading one: the
-    arm gets ``bundle.detached()`` -- the same policy, with its own steering policy and plan -- so a
-    session pays one load per task checkpoint and every arm still steers its own copy.
+    ``corrupted`` is the arm's readout condition: the clean baseline unless the operator asked for the
+    file's ``[readout]`` (a session's flag or a line's, or the study block's). ``bundle`` is an
+    already-loaded bundle to share instead of loading one: the arm gets ``bundle.detached()`` -- the
+    same policy, with its own steering policy and plan -- so a session pays one load per task
+    checkpoint and every arm still steers its own copy.
     """
     method = _method(command, config, config_path)
     if method.loop_mode == "teleop":
@@ -462,7 +490,7 @@ def compose_arm(
     return Arm(
         command=command,
         loop_mode=method.loop_mode,
-        loop_config=_loop_config(command, corrupted=corrupted, config=config),
+        loop_config=loop_config(corrupted, config),
         bundle=arm_bundle,
         steering=steering,
         adapter_from_corruption=method.adapter,
@@ -674,15 +702,18 @@ def _dry_observations(config: Config) -> list[dict[str, NDArray]]:
     return [observation]
 
 
-def _loop_config(command: str, corrupted: bool, config: Config) -> Config:
-    """The config the loop runs under: plain teleop's clean readout, everything else the file's.
+def loop_config(corrupted: bool, config: Config) -> Config:
+    """The config the loop runs under: the clean readout, or the file's ``[readout]`` for ``--corrupted``.
 
-    The loop always applies ``config.readout``; plain teleop is the demonstration-collection path, so
-    the CLI hands it the explicit off state rather than relying on the file's opinion.
+    Clean is the explicit off state (``corruption=None``, ``noise=0.0``), not the file's opinion: every
+    session command and every study block is a faithfulness baseline unless it asks for the corrupted
+    condition. Its gain is 1.0 (``auto`` needs no ``||F||``), its seed does nothing (noise 0), and a
+    clean teleop reads no statistics file. Public because the study's provenance and any caller that
+    describes "the config that ran" must name the effective one, not the file's.
     """
-    if command == "teleop" and not corrupted:
-        return replace(config, readout=ReadoutConfig(corruption=None, noise=0.0))
-    return config
+    if corrupted:
+        return config
+    return replace(config, readout=ReadoutConfig(corruption=None, noise=0.0))
 
 
 def _recorder(args: argparse.Namespace, config: Config, loop_config: Config) -> Recorder | None:
@@ -695,8 +726,8 @@ def _recorder(args: argparse.Namespace, config: Config, loop_config: Config) -> 
 def _states_meta(config_path: Path, config: Config, loop_config: Config) -> dict[str, object]:
     """The provenance a states file carries: what replaying its rows has to be reproduced against.
 
-    The readout is ``loop_config``'s -- the effective one the loop ran -- because plain teleop runs the
-    clean readout even though the file's ``[readout]`` may say otherwise. The interface is
+    The readout is ``loop_config``'s -- the effective one the loop ran -- because a run without
+    ``--corrupted`` is clean even though the file's ``[readout]`` may say otherwise. The interface is
     ``loop_config``'s for the same reason: its digest is what a trainer compares, and the fields are
     recorded beside it so a mismatch can name the field that changed. The digest of the config file's
     bytes is separate, so a file can be matched to the exact config that collected it.
@@ -764,7 +795,7 @@ def _stand_in_stats() -> dict:
 
 
 def _print_session(args: argparse.Namespace, config: Config) -> None:
-    """The session header: what this run is, before anything moves."""
+    """The session header: what this run is and the readout condition, before anything moves."""
     prompt = "(none)" if args.prompt is None else repr(args.prompt)
     policy = "fake_bundle (no checkpoint)" if args.dry_run else str(config.policy.path)
     print(
@@ -773,13 +804,24 @@ def _print_session(args: argparse.Namespace, config: Config) -> None:
         f"policy {policy} on {config.policy.device}, n_action_steps {config.policy.n_action_steps}",
         flush=True,
     )
-    if args.command == "teleop":
-        readout = (
-            "the config's [readout] (--corrupted)" if args.corrupted else "clean (no corruption, no noise)"
-        )
-        print(f"readout: {readout}", flush=True)
+    if _is_session_command(args.command, config):
+        print(f"readout: {_readout_text(args.corrupted)}", flush=True)
     if args.dry_run:
         print(
             "dry run: FakeStation + FakeSource + fake_bundle; trace is on, every action is printed",
             flush=True,
         )
+
+
+def _is_session_command(command: str, config: Config) -> bool:
+    """Whether the command runs a loop, so its header states the readout condition.
+
+    ``session`` runs many loops and states its default; a generic ``[modes.<name>]`` name runs one like
+    ``fc`` does. The Phase B/C trainers and the two Phase D tools do not run a loop.
+    """
+    return command in SESSION_COMMANDS or command == "session" or command in config.modes
+
+
+def _readout_text(corrupted: bool) -> str:
+    """The one header line's value: the condition as the operator chose it."""
+    return "the config's [readout] (--corrupted)" if corrupted else "clean (no corruption, no noise)"
