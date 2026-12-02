@@ -12,12 +12,14 @@ renders the verdicts.
 Live capture (from this directory; ``--dry-run`` runs the same path on FakeStation/FakeSource/fake
 bundle, with no hardware and no checkpoint):
 
-    python diagnose.py --config configs/franka.toml --mode frs --steps 200 \\
+    python diagnose.py --config configs/franka.toml --mode frs --steps 200 --corrupted \\
         --prompt "pick the cube" --out /tmp/diag_frs.npz
     python diagnose.py --config configs/franka.toml --mode autonomous --steps 200 \\
         --prompt "pick the cube" --out /tmp/diag_autonomous.npz
     python diagnose.py --config configs/franka.toml --mode frs --steps 5 --dry-run \\
         --out /tmp/diag_dry.npz
+
+Add ``--corrupted`` to reproduce the config's ``[readout]`` (the old default); omit it for a clean run.
 
 Report (one or more files; the last block subtracts the replan costs):
 
@@ -51,8 +53,7 @@ if TYPE_CHECKING:
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = EXAMPLE_DIR / "configs" / "franka.toml"
-TWIST_DIMS = 6
-"""The deflection's width, saved but not analysed: the command that produced ``served``."""
+TWIST_DIMS = 6  # the deflection's width: saved but not analysed
 
 
 class TimedStation:
@@ -259,13 +260,12 @@ def capture(args: argparse.Namespace) -> int:
     from config import load_config
 
     config = load_config(args.config)
-    arm = cli.compose_arm(args.mode, config, args.config, dry_run=args.dry_run)
+    arm = cli.compose_arm(args.mode, config, args.config, dry_run=args.dry_run, corrupted=args.corrupted)
     station, ticks, code = _run_capture(args, config, arm)
     trace = build_trace(capture_meta(args, config, arm, station), station, ticks, station.arm)
     path = save_trace(Path(args.out), trace)
-    print(f"diagnose: wrote {path} ({len(trace.tick)} steps)", flush=True)
-    if code:
-        print("diagnose: interrupted; the partial trace is saved", flush=True)
+    note = " (interrupted)" if code else ""
+    print(f"diagnose: wrote {path} ({len(trace.tick)} steps){note}", flush=True)
     return code
 
 
@@ -278,6 +278,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompt", default="", help="the task prompt the policy runs")
     parser.add_argument("--out", type=Path, help="where the live capture writes its .npz")
     parser.add_argument("--dry-run", action="store_true", help="FakeStation + FakeSource + fake_bundle")
+    parser.add_argument("--corrupted", action="store_true", help="apply [readout] instead of clean")
     return parser
 
 

@@ -90,6 +90,10 @@ def test_a_one_step_late_plant_fits_lag_one(command):
     assert fit.lag == 1
     assert fit.scale == pytest.approx(1.0)
     assert fit.r2 == pytest.approx(1.0)
+    verdict = _plant_verdict(fit)
+    assert "one tick late" in verdict
+    assert "before the action" in verdict
+    assert "jog one joint" in verdict
 
 
 def test_the_step_clock_puts_the_compute_spike_at_the_chunk_boundary(command):
@@ -127,6 +131,31 @@ def test_a_constant_dry_run_trace_has_no_motion_verdict(command):
     assert not fit.has_motion
     assert "no motion" in _plant_verdict(fit)
     assert any("no motion" in line for line in format_report(Path("dry.npz"), analyse(trace)))
+
+
+def test_corrupted_reaches_compose_arm(monkeypatch, tmp_path):
+    """The flag reproduces the old corrupted-default runs; it must reach the composition root."""
+    import cli
+    import diagnose
+    from config import load_config
+
+    seen = {}
+    compose_arm = cli.compose_arm
+
+    def compose(command, config, path, **kwargs):
+        seen.update(kwargs)
+        return compose_arm(command, config, path, **kwargs)
+
+    monkeypatch.setattr(cli, "compose_arm", compose)
+    config = load_config(SHIPPED)
+    station = diagnose.TimedStation(cli.open_station(config, dry_run=True), 1)
+    ticks = diagnose.TickRecorder(1, None)
+    monkeypatch.setattr(diagnose, "_run_capture", lambda args, config, arm: (station, ticks, 0))
+    args = diagnose._parser().parse_args(
+        ["--dry-run", "--corrupted", "--steps", "1", "--out", str(tmp_path / "corrupted.npz")]
+    )
+    assert diagnose.capture(args) == 0
+    assert seen["corrupted"] is True
 
 
 def test_a_dry_run_capture_writes_an_npz_the_report_reads(tmp_path, capsys):
