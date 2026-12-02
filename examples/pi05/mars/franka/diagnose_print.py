@@ -43,10 +43,16 @@ def _plant_verdict(fit: PlantFit) -> str:
         return f"plant: no command above |v| {ACTIVE_ACTION_UNITS:g} action units; cannot fit"
     faithful = fit.lag == 0 and abs(fit.scale - 1.0) <= PLANT_SCALE_TOL and fit.r2 >= PLANT_R2_MIN
     label = "faithful" if faithful else "NOT faithful"
-    return (
+    verdict = (
         f"plant: {label} (lag {fit.lag}, scale {fit.scale:.2f}, R² {fit.r2:.2f}; thresholds lag 0, "
         f"|scale-1| <= {PLANT_SCALE_TOL:g}, R² >= {PLANT_R2_MIN:g})"
     )
+    if fit.lag > 0:
+        verdict += (
+            f" Lag {fit.lag} means either the station applies each action one tick late or step returns "
+            "the observation taken before the action; jog one joint by hand and compare executed with q."
+        )
+    return verdict
 
 
 def _gripper_verdict(gripper: GripperStats) -> str:
