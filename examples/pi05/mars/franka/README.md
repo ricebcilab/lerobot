@@ -142,7 +142,7 @@ Copy the report's hardware facts into the config while the report is fresh:
 | rest six-vector | `rest six-vector [x y z rx ry rz]` and `at rest after tare`, or `rest assumed zero: the node has not reported` | the session record; the device reports only when the stick changes, so a stick already at rest reads as a zero offset after the bounded wait, and a captured offset is a device property (the session measured `x = +0.154`); `[spacemouse] tare = true` subtracts it |
 | command calibration | `command calibration at q0 ... axis intent served SNR` and the `[WARN]` line below SNR 1.5 | check the full-push SNR against `[readout] noise`; the warning names the fix |
 | reset pose | `reset pose q (...)` | `[command] q0` is pinned to the measured session pose; `[]` would take the station's reset pose each session |
-| the lift and the gain | `q0:`, `F7 (7x7, ...)`, `gain:` | the session record; with `--corrupted` these are the readout the run applies |
+| the lift and the gain | `q0:`, `F7 (7x7, ...)`, `gain:` | the session record: this is the file's `[readout]`, which a run applies only when it passes `--corrupted` |
 | noise sigma | `noise sigma (8 dims: 7 command dims + gripper; the loop's noise is the first 7)` | check it against `[readout] noise`; the loop's command is 7 wide, the gripper is not noised |
 | gripper ends | by hand at the first teleop: which `gripper_position` value closes the jaws | the session record; `1.0` is the closed end in `station.action_dict` |
 | third image | `third camera: omitted ...` or `present` | `[cameras] third` |
