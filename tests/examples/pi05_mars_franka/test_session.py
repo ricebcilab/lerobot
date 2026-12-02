@@ -34,7 +34,7 @@ COMMAND_LIST = (
 )
 
 HEADER = (
-    "session: prompt 'pick the cube'; readout clean unless a line adds --corrupted; "
+    "session: prompt 'pick the cube'; readout: clean unless a line adds --corrupted; "
     "type help for the commands, quit to exit"
 )
 """The header a test's ``--prompt pick the cube`` produces; it names the text and the readout default."""
@@ -303,7 +303,7 @@ def test_a_corrupted_session_runs_every_line_with_the_files_readout(tmp_path, ri
 
     assert rig.composed == [("frs", True), ("fc", True)]
     assert readouts == [({"rotation_z_deg": 20}, 0.35)] * 3
-    assert "readout the config's [readout] (--corrupted)" in capsys.readouterr().out
+    assert "readout: the config's [readout] on every line" in capsys.readouterr().out
 
 
 def test_a_teleop_flag_other_than_corrupted_prints_one_line_and_runs_no_trial(

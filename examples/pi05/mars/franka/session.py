@@ -70,9 +70,9 @@ HELP = (
 def _header(prompt: str, corrupted: bool) -> str:
     """The session's first line: the task text, the readout its lines inherit, and where help is."""
     condition = (
-        "the config's [readout] (--corrupted)" if corrupted else "clean unless a line adds --corrupted"
+        "the config's [readout] on every line" if corrupted else "clean unless a line adds --corrupted"
     )
-    return f"session: prompt {prompt!r}; readout {condition}; type help for the commands, quit to exit"
+    return f"session: prompt {prompt!r}; readout: {condition}; type help for the commands, quit to exit"
 
 
 @dataclass(frozen=True)
