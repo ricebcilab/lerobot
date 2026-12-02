@@ -142,7 +142,7 @@ Copy the report's hardware facts into the config while the report is fresh:
 | rest six-vector | `rest six-vector [x y z rx ry rz]` and `at rest after tare`, or `rest assumed zero: the node has not reported` | the session record; the device reports only when the stick changes, so a stick already at rest reads as a zero offset after the bounded wait, and a captured offset is a device property (the session measured `x = +0.154`); `[spacemouse] tare = true` subtracts it |
 | command calibration | `command calibration at q0 ... axis intent served SNR` and the `[WARN]` line below SNR 1.5 | check the full-push SNR against `[readout] noise`; the warning names the fix |
 | reset pose | `reset pose q (...)` | `[command] q0` is pinned to the measured session pose; `[]` would take the station's reset pose each session |
-| the lift and the gain | `q0:`, `F7 (7x7, ...)`, `gain:` | the session record; these are the readout the shared modes run |
+| the lift and the gain | `q0:`, `F7 (7x7, ...)`, `gain:` | the session record; with `--corrupted` these are the readout the run applies |
 | noise sigma | `noise sigma (8 dims: 7 command dims + gripper; the loop's noise is the first 7)` | check it against `[readout] noise`; the loop's command is 7 wide, the gripper is not noised |
 | gripper ends | by hand at the first teleop: which `gripper_position` value closes the jaws | the session record; `1.0` is the closed end in `station.action_dict` |
 | third image | `third camera: omitted ...` or `present` | `[cameras] third` |
@@ -153,8 +153,10 @@ once more. The second report is the session's; copy it to the last table.
 
 ## Bring-up order
 
-Do these in order, with the e-stop in reach. The first command that moves the arm has the most
-runbook risk, so its gain is low and its readout clean.
+Do these in order, with the e-stop in reach. **Every command here runs the clean readout** (no
+corruption, no noise) unless it says `--corrupted`: clean is the faithfulness baseline, the condition
+in which each method should behave as its algorithm claims. The first command that moves the arm has
+the most runbook risk, so its gain is low.
 
 ### 1. Teleop at a low gain
 
@@ -184,7 +186,7 @@ devices.
 
 This copy is for the first teleop only: the low gain is a first-motion safety setting, not the study's
 interface. It scales the intent but not `[readout] noise`, so do not run it with `--corrupted`; the
-shared modes below use a copy with the shipped gains.
+corrupted passes below use a copy with the shipped gains.
 
 ### 2. Autonomous
 
@@ -192,15 +194,17 @@ shared modes below use a copy with the shipped gains.
 uv run --extra pi mars-franka autonomous --prompt "put the red block in the bowl" --trace
 ```
 
-The policy alone, no operator. It should move toward the object and pause once per chunk; the probe's
+The policy alone, no operator, and nothing to serve a command against: the readout is not involved.
+It should move toward the object and pause once per chunk; the probe's
 `chunk time` says how long that pause is. An arm that barely moves, or moves somewhere unrelated,
 has a prompt, a camera or a state-vector problem, not a steering one: check the camera frames and the
 probe's brightness numbers before changing anything.
 
-### 3. Teleop with the corrupted readout
+### 3. Teleop with the corrupted readout (explicit)
 
-Make a second copy of the shipped config for the shared-mode passes, and set `[readout] noise = 0.0`
-in it, keeping the corruption:
+This is the one step that asks for the study's readout, and it does so with `--corrupted`. Make a
+second copy of the shipped config for the corrupted passes, and set `[readout] noise = 0.0` in it,
+keeping the corruption:
 
 ```bash
 cp examples/pi05/mars/franka/configs/franka.toml /tmp/mars-franka-shared.toml
@@ -210,25 +214,27 @@ cp examples/pi05/mars/franka/configs/franka.toml /tmp/mars-franka-shared.toml
 uv run --extra pi mars-franka teleop --config /tmp/mars-franka-shared.toml --corrupted
 ```
 
-`--corrupted` applies `[readout]`: the 20° command rotation the shared modes use, with the noise as the
-copy sets it. The first pass runs the corruption without the noise because the noise is the study's
-condition and, at the shipped interface, the probe's calibration puts a full push at the noise floor
-(SNR 0.96): a first look with it would be mostly jitter. The low-gain copy would not help, because a low
+`--corrupted` applies `[readout]` unchanged: the 20° command rotation, with the noise as the copy sets
+it. The first pass runs the corruption without the noise because the noise is the study's condition
+and, at the shipped interface, the probe's calibration puts a full push at the noise floor (SNR 0.96):
+a first look with it would be mostly jitter. The low-gain copy would not help, because a low
 gain scales the intent but not the noise, so the arm would jitter at the full amplitude while the
-command stayed small. The run header prints the resolved corruption and the gain. This is the bring-up
-interface, not the study's; the study keeps `[readout] noise = 0.35`.
+command stayed small. The run header prints `readout: the config's [readout] (--corrupted)`, the
+resolved corruption and the gain. This is the bring-up interface, not the study's; the study keeps
+`[readout] noise = 0.35`.
 
 ### 4. Flow control
 
 ```bash
-uv run --extra pi mars-franka fc --config /tmp/mars-franka-shared.toml \
-  --prompt "put the red block in the bowl" --trace
+uv run --extra pi mars-franka fc --prompt "put the red block in the bowl" --trace
 ```
 
-The first `fc`/`frs`/`mars-f` pass runs the same noise-free readout: the method's pull is what you are
-checking, and the study's `[readout] noise = 0.35` is the condition to compare methods under once the
-plumbing is right. While you push, the command is written into the chunk's initial condition; release
-and the policy acts alone. The trace's `cmd[...]` column is the served command in action units and
+The first `fc`/`frs`/`mars-f` pass runs the same **clean** readout as teleop, because that is every
+command's default: the method's pull is what you are checking. The study's corrupted condition is what
+you compare methods under once the plumbing is right; add `--corrupted` (with the shipped config) for
+it, or `--corrupted --config /tmp/mars-franka-shared.toml` for the corruption without the noise.
+While you push, the command is written into the chunk's initial condition; release and the policy acts
+alone. The trace's `cmd[...]` column is the served command in action units and
 `act[...]` the action. The pull follows the direction you push: `ic_gain = "action"` writes
 `(command - mean) / std`, the checkpoint's action space, into the chunk's initial condition. Step 5
 makes the same push through FRS, which is where the two are compared.
@@ -236,8 +242,7 @@ makes the same push through FRS, which is where the two are compared.
 ### 5. Flow reversal steering
 
 ```bash
-uv run --extra pi mars-franka frs --config /tmp/mars-franka-shared.toml \
-  --prompt "put the red block in the bowl" --trace
+uv run --extra pi mars-franka frs --prompt "put the red block in the bowl" --trace
 ```
 
 Stronger authority than FC: the executed prefix is pinned to the reversal of your command for eight
@@ -246,14 +251,16 @@ actions, then the policy resumes. Release the stick and the arm continues on the
 ### 6. The fixed-adapter arm
 
 ```bash
-uv run --extra pi mars-franka mars-f --config /tmp/mars-franka-shared.toml \
-  --prompt "put the red block in the bowl" --trace
+uv run --extra pi mars-franka mars-f --prompt "put the red block in the bowl" --trace
 ```
 
-FRS with the session's corruption lifted into the 7×7 `F` and inverted as the adapter. Push the same
-directions as in step 5 and compare: the corrupted command should be pulled back toward what you
-intended. This is the Phase A method arm; the learned user module (`mars-u`) is Phase B, below, and
-the task module (`mars-t` and the composed `mars`) is Phase C.
+FRS with the session's corruption lifted into the 7×7 `F` and inverted as the adapter. Under the clean
+readout `F` is the identity, so this arm is FRS -- the intended equivalence between `mars-f` and `frs`
+in the clean condition, not a bug. To see what it buys, add `--corrupted` to this command (the shared
+copy, or the shipped config for the study's noise) and make the same push as in step 5: the corrupted
+command should be pulled back toward what you intended. This is the Phase A method arm; the learned
+user module (`mars-u`) is Phase B, below, and the task module (`mars-t` and the composed `mars`) is
+Phase C.
 
 ### 7. Record demonstrations
 
@@ -279,13 +286,17 @@ the model are loaded once and every line runs one trial.
 uv run --extra pi mars-franka session --prompt "put the red block in the bowl" --steps 300
 ```
 
-This runs the study's config; add `--config /tmp/mars-franka-shared.toml` for a noise-free first look.
-At the `session>` prompt type `teleop [--corrupted]`, `autonomous`, `fc`, `frs`, `mars-f`, `mars-u`,
-`mars-t`, `mars` (or a `[modes.<name>]` table of the config), one per trial; `help` lists them and
-`quit` (or Ctrl-D) exits, and the prompt has arrow-key line editing and history. Plain `teleop` is the
-clean readout and `teleop --corrupted` applies `[readout]`, as the CLI's flag does. `prompt <text>`
-changes the task text for the next trial without reloading the model -- the trial that is running keeps
-the text it started with -- and a bare `prompt` prints the text in force. Ctrl-C stops the trial that
+This runs the study's config; every line is clean by default, so this is the compare-the-methods
+baseline. Add `--corrupted` to the session to make the config's `[readout]` the default for every line.
+At the `session>` prompt type `teleop`, `autonomous`, `fc`, `frs`, `mars-f`, `mars-u`, `mars-t`, `mars`
+(or a `[modes.<name>]` table of the config), one per trial; any arm also takes `--corrupted` to run that
+trial under `[readout]`, and in a corrupted session every line already inherits it. `help` lists them
+and `quit` (or Ctrl-D) exits, and the prompt has arrow-key line editing and history. A line's flag is
+or-ed with the session's, so `frs` and `frs --corrupted` are two arms with two readouts, each composed
+once and cached; there is no per-line way to force clean in a corrupted session. The header names the
+session's default. `prompt <text>` changes the task text for the next trial without reloading the
+model -- the trial that is running keeps the text it started with -- and a bare `prompt` prints the
+text in force. Ctrl-C stops the trial that
 is running and returns to the prompt without reloading the model, and the line it prints says how many
 steps the trial ran; Ctrl-C at the prompt does nothing. Leave `--steps` off to run each trial until
 Ctrl-C. The base policy is loaded before the prompt -- `load_bundle: loading <checkpoint> on <device>
@@ -320,10 +331,14 @@ A few hundred states are enough; each one is about 0.3 MB in the file (two 224x2
 small arrays), so 300 states are about 90 MB.
 
 ```bash
-uv run --extra pi mars-franka frs --prompt "put the red block in the bowl" --record-states pilot
-uv run --extra pi mars-franka autonomous --prompt "put the red block in the bowl" --record-states pilot
+uv run --extra pi mars-franka frs --prompt "put the red block in the bowl" --corrupted --record-states pilot
+uv run --extra pi mars-franka autonomous --prompt "put the red block in the bowl" --corrupted --record-states pilot
 du -sh examples/pi05/mars/franka/assets/states
 ```
+
+`--corrupted` is required here: the module corrects the study's readout, the trainer replays the
+config's `[readout]`, and it refuses a states file the meta says was collected under another condition.
+Without the flag these commands would collect clean states.
 
 The config that collected the states must have the same **interface** as the config that trains on
 them. The states file's meta records `interface` and `interface_sha256` (the `[spacemouse]` mapping and
@@ -401,12 +416,13 @@ states). If `user` is not closer to `clean` than `none` is, fix the data or the 
 ### 4. Then `mars-u` in a study
 
 ```bash
-uv run --extra pi mars-franka mars-u --prompt "put the red block in the bowl" --trace
+uv run --extra pi mars-franka mars-u --prompt "put the red block in the bowl" --trace --corrupted
 ```
 
 `[modes.mars-u] adapter_user` is the checkpoint `[user] checkpoint` names, and the command builds the
-same MARS-U arm the LIBERO sessions do: FRS with the learned module in the reversal. Push the same
-directions as in `frs` and compare: the corrupted command should be pulled back toward what you meant.
+same MARS-U arm the LIBERO sessions do: FRS with the learned module in the reversal. `--corrupted`
+puts it in the condition it was trained to correct. Push the same directions as in `frs` and compare:
+the corrupted command should be pulled back toward what you meant.
 The module is a correction of the readout, not a task policy -- if a push still heads wrong, validate
 first rather than adjusting the module by feel.
 
@@ -540,23 +556,29 @@ rows are variant configs -- copy the shipped file and edit `[study] arms`:
 
 | block | arms | what a row compares |
 | --- | --- | --- |
-| S1: de-corruption | `frs`, `mars-f`, `mars-u` and the anchors (`autonomous`, `teleop`) | the same corrupted readout handled three ways: plain FRS, the fixed lift `F`, the learned user module |
+| S1: de-corruption | `frs`, `mars-f`, `mars-u` and the anchors (`autonomous`, `teleop`) | the same corrupted readout handled three ways: plain FRS, the fixed lift `F`, the learned user module. Run this block with `study --corrupted` |
 | S2: task module, row 1 | `frs`, `mars-t` | FRS with and without the task module; the shipped block |
 | S2: task module, row 2 | `mars-u`, `mars` | FRS+user with and without the task module |
 | S2: the policy anchor | `autonomous`, and a `[modes.<name>]` table with `mode = "none"` and `adapter_task` | the base policy's own chunk with and without the task module; the table is how "policy + task module, no steering" runs without new code |
 
-A `[modes.<name>]` arm is composed exactly as the command of that name would be: the same
-`[readout]`, the same mode's adapter strings, and the `mars-f` table's `adapter_matrix` resolved by
-the loop. Nothing about an arm is study-specific; the block only decides who runs when.
+A `[modes.<name>]` arm is composed exactly as the command of that name would be: the block's readout
+condition, the same mode's adapter strings, and the `mars-f` table's `adapter_matrix` resolved by
+the loop. Nothing about an arm is study-specific; the block only decides who runs when, and the
+condition is the block's flag, not an arm's.
 
 ### Running one
 
-The command takes the config and the task text; everything else is the `[study]` table's:
+The command takes the config, the task text and (optionally) the readout condition; everything else is
+the `[study]` table's:
 
 ```bash
 uv run --extra pi mars-franka study --config examples/pi05/mars/franka/configs/franka.toml \
-  --prompt "put the red block in the bowl"
+  --prompt "put the red block in the bowl" [--corrupted]
 ```
+
+Without `--corrupted` every trial is clean (no corruption, no noise), the faithfulness baseline;
+`--corrupted` runs the whole block under the config's `[readout]`. S1 needs the flag: without it the
+three "de-corruption" arms are all clean and `mars-f` is FRS.
 
 Before the first trial it loads one base bundle per distinct task checkpoint (so a two-arm block holds
 two modules resident) and opens the station and the SpaceMouse once. Then, for each trial in the round
@@ -569,8 +591,9 @@ order:
 
 `y`/`yes` records a success, anything else -- a blank line included -- a failure. `q`, Ctrl-C or
 Ctrl-D stops the block: the trials whose outcome was entered stay recorded, the trial that was running
-or unanswered is not, and the command exits 130. There is no `--steps`, `--record`, `--trace`,
-`--dry-run` or `--corrupted`: the block comes from `[study]` and a study runs the configured sessions.
+or unanswered is not, and the command exits 130. There is no `--steps`, `--record`, `--trace` or
+`--dry-run`: the block comes from `[study]` and a study runs the configured sessions. The readout
+condition is the one flag a study takes, because it is a run condition and not a block parameter.
 
 `round` is 0-based (`pair = 0` is the first round). `order = "shuffled"` draws each round's arm order
 from `[study] seed`; `order = "blocked"` runs every trial of one arm before the next arm -- useful
@@ -591,7 +614,8 @@ outputs/mars_franka/study/20261125T101500Z_franka/
   trials/frs-0.npz        one npz per trial: executed (T,8), plan (T,8), served (T,7), q (T,7)
   config.toml             the block's config file, byte for byte
   run.json                git HEAD and dirty flag, timestamp, arms, rounds, order, seed,
-                          the config path and SHA-256, the interface's SHA-256, and at the end
+                          the config path and SHA-256, the effective interface's SHA-256,
+                          the readout condition (corrupted/corruption/noise), and at the end
                           the recorded/aborted counts
 ```
 
@@ -667,11 +691,11 @@ uv run --extra pi mars-franka analyse --run DIR [--run DIR ...] [--out DIR]
 
 | command | what it runs |
 | --- | --- |
-| `teleop` | the operator alone: stick and gripper button, no policy. Plain teleop is the clean readout; `--corrupted` applies `[readout]` |
-| `autonomous` | the policy alone: no operator device, the prompt is the task |
-| `fc` | flow control (Kao et al.): the command sets the chunk's initial condition |
-| `frs` | flow reversal steering (Tang et al.): the executed prefix is pinned to the reversed command |
-| `mars-f` | FRS with the fixed corruption adapter (`[modes.mars-f] adapter_matrix = "corruption"`) |
+| `teleop` | the operator alone: stick and gripper button, no policy. Clean readout by default; `--corrupted` applies `[readout]` |
+| `autonomous` | the policy alone: no operator device, the prompt is the task; clean readout by default |
+| `fc` | flow control (Kao et al.): the command sets the chunk's initial condition; clean readout by default, `--corrupted` for `[readout]` |
+| `frs` | flow reversal steering (Tang et al.): the executed prefix is pinned to the reversed command; clean readout by default |
+| `mars-f` | FRS with the fixed corruption adapter (`[modes.mars-f] adapter_matrix = "corruption"`); with a clean readout the adapter is the identity, so this arm is FRS |
 | `mars-u` | FRS with the learned user module (`[modes.mars-u] adapter_user`, written by `train-user`); a run names the file while it does not exist |
 | `mars-t` | FRS with the learned task module (`[modes.mars-t] adapter_task`, written by `train-task`); a run names the file while it does not exist |
 | `mars` | the composed method, MARS = `user ∘ task`: FRS with both learned modules (`[modes.mars] adapter_user` and `adapter_task`) |
@@ -692,7 +716,7 @@ uv run --extra pi mars-franka analyse --run DIR [--run DIR ...] [--out DIR]
 | `--steps N` | stop after N control steps; non-recording runs only, and a session caps each of its trials |
 | `--trace` | print one line per tick: tick, mode, served command, action, the joints before it, gripper |
 | `--dry-run` | fake station, source and bundle: no c3po, no torch, no checkpoint, no device |
-| `--corrupted` | `teleop` only; the shared commands always apply `[readout]` |
+| `--corrupted` | run with the config's `[readout]` instead of the clean readout; every session command, and `study` for the whole block. `probe` refuses it (it resolves `[readout]` as the interface calibration) |
 | `--run DIR` | `analyse` only, repeatable: a run directory, or a directory holding run directories |
 | `--out DIR` | `analyse` only: where `per_arm.csv` and `paired.csv` go (default: beside the runs) |
 
@@ -701,8 +725,9 @@ Ctrl-C ends a run and closes the station and the source; the exit status is 130 
 `session`: Ctrl-C inside a trial stops that trial and returns to the `session>` prompt (the model stays
 loaded), and Ctrl-C at the prompt does nothing. A user error (config, missing
 device, missing asset, missing c3po) prints one line to stderr and exits 2. `study`, `analyse` and the
-trainers are not sessions: they refuse `--steps`, `--record`, `--record-states`, `--trace`, `--dry-run`
-and `--corrupted`, and `analyse` also refuses `--config` and `--prompt` because it reads only the
+trainers are not sessions: `study` refuses `--steps`, `--record`, `--record-states`, `--trace` and
+`--dry-run` (it takes the block's `--corrupted`), the trainers and `analyse` refuse every session flag
+including `--corrupted`, and `analyse` also refuses `--config` and `--prompt` because it reads only the
 records.
 
 Every run that loads a checkpoint prints its cost once: `load_bundle: <total> s (config ..., model ...,
@@ -732,7 +757,7 @@ A variant file overrides individual keys, so a study condition is a file the rep
 | `[cameras]` | `exterior`/`wrist`/`third`: the feed names the probe's manifest prints. Absent `third` omits the image key, and the model fills it with a zero mask |
 | `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 8`, `dtype = "bfloat16"`, `fast_load = true` |
 | `[command]` | `translation_gain = 0.6`, `rotation_gain = 1.0`, `twist_length = 0.2`, `deadband = 0.0`, `gain = "auto"`, `q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]` |
-| `[readout]` | `corruption = {rotation_z_deg = 20}`, `noise = 0.35`, `seed = 0` |
+| `[readout]` | the corrupted condition: `corruption = {rotation_z_deg = 20}`, `noise = 0.35`, `seed = 0`. No session applies it unless it says `--corrupted`; the built-in defaults are the neutral off state (corruption off, noise 0.0) |
 | `[steering]` | `n_reversal_steps = 10`, `pinned_steps = 8` |
 | `[modes.fc]` | `mode = "flow_control"`, `tau = 8`, `lam = 1`, `ic_gain = "action"` |
 | `[modes.frs]` | `mode = "frs"` |
@@ -769,9 +794,10 @@ The provenance of the numbers, because the runbook is also the record:
   cannot clip; clipping would break the lift that makes MARS's learning problem well-posed.
 - `[readout] corruption = {rotation_z_deg = 20}` is the study's known corruption, written in LIBERO's
   command-corruption grammar. It is the condition `mars-f` inverts; it is not a perturbation measured
-  on this arm.
+  on this arm. The section is the **corrupted condition**, not a default: every session command runs
+  the clean readout unless it asks for this with `--corrupted`, and so does a study block.
 - `[readout] noise = 0.35` is per joint in action-standard-deviation units (the statistics file
-  supplies the std). The study sets it; no paper does.
+  supplies the std). The study sets it; no paper does, and it applies only under `--corrupted`.
 - `[steering] n_reversal_steps = 10` is the full reversal and `pinned_steps = 8` the executed prefix,
   8/10 being Tang et al.'s pin-executed ratio [R].
 - `[modes.fc] tau = 8` and `lam = 1` are Kao et al.'s DROID numbers [R]. `ic_gain = "action"` writes
@@ -864,9 +890,10 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   prompt-conditioned field, so the checkpoint records the prompt it was trained with and `train-task`
   refuses to overwrite a module recorded under another one. Point `[task] out`/`checkpoint` elsewhere
   for a different task, or move the module.
-- **`study` refuses a session flag** — `study` takes `--config` and `--prompt` only: the block's
-  arms, rounds, order, cap and output parent come from `[study]`. If the flag you want is a trial
-  count, set `[study] trials`; if it is a step cap, `[study] max_steps`.
+- **`study` refuses a session flag** — `study` takes `--config`, `--prompt` and `--corrupted` only:
+  the block's arms, rounds, order, cap and output parent come from `[study]`. If the flag you want is
+  a trial count, set `[study] trials`; if it is a step cap, `[study] max_steps`. The readout condition
+  is the block's `--corrupted`, not a per-arm flag: `[study] arms` stays plain command names.
 - **`analyse` refuses a record field** — the analysis reads the Phase D record and refuses a legacy
   or foreign one by name rather than dropping the column. A `trials.jsonl` written by an older
   protocol (the LIBERO study's fields, or a draft's `mean_|r|`) is not this block's; point `--run` at
@@ -880,10 +907,10 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   two models. A 5090 fits the shipped blocks; if one does not, run the arms as two one-arm blocks and
   analyse the two run directories together (`--run` is repeatable), accepting that they no longer
   pair.
-- **`teleop --corrupted` refuses to start with a missing statistics file** — the readout's noise is
-  in action-standard-deviation units and the std comes from `assets/droid/norm_stats.json`. Plain
-  `teleop` is clean and does not need it; `--corrupted` and every shared command do. Download the
-  file as above.
+- **A `--corrupted` run refuses to start with a missing statistics file** — the readout's noise is in
+  action-standard-deviation units and the std comes from `assets/droid/norm_stats.json`. A clean run
+  (every session's default) needs no statistics at all; `--corrupted` does whenever `[readout] noise`
+  is nonzero. Download the file as above.
 - **The SpaceMouse is not found, or its axes are wrong** — the probe's SpaceMouse section lists every
   hidraw node with its `HID_ID` and marks the 3Dconnexion ones: no node means the device or the udev
   rule; a node that stays silent while you push is the wrong interface, and a node silent at rest is

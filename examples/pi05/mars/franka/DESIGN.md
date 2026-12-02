@@ -81,7 +81,10 @@ offset 1 and rotation at offset 7. The **interface** layer maps the device's six
 operator's twist: `[spacemouse]`'s `source` (the permutation), `sign` (strictly ±1 sensor semantics),
 `gain` (a per-channel sensitivity applied after the sign), `full_scale`/`rotation_full_scale` and
 `tare`, plus `[command]`'s `translation_gain`, `rotation_gain`, `twist_length`, `deadband` and `q0`. The
-**experiment** layer is `[readout]`'s corruption, noise and seed and the method knobs.
+**experiment** layer is `[readout]`'s corruption, noise and seed and the method knobs. `[readout]` is
+the **corrupted condition**: no session runs it unless the operator asks with `--corrupted`, so the
+clean readout (corruption off, noise 0) is every condition's default and the faithfulness baseline the
+steering arms are checked against before the corrupted condition is layered on.
 
 The middle layer belongs to the experiment, not to comfort. The cue speeds are the recorded deflections
 × `translation_gain` (`cues.magnitudes`), and the trainer replays the readout from the config, so a
@@ -275,15 +278,18 @@ mars-franka <command> [--config PATH] [--prompt TEXT] [--record NAME] [--record-
 commands: autonomous, teleop, fc, frs, mars-f, mars-u, mars-t, mars, session, probe
           (Phases B-D add train-user, validate-user, train-task, study, analyse)
 ```
-`teleop` without `--corrupted` uses the **clean** readout (no corruption, no noise): that is the
-demonstration-collection path. `teleop --corrupted` applies `[readout]`. Every shared mode applies
-`[readout]`. `--dry-run` uses `FakeStation` and never imports c3po or torch, and prints every action.
-`--config` defaults to `examples/pi05/mars/franka/configs/franka.toml`. `--prompt` is required by every
-command that runs a policy or a session (the seven policy commands and `session`) and optional for
-`teleop`/`probe`/`analyse`; `--corrupted` is teleop's alone; `--record` and `--record-states` work for
-every session command but `probe` and `session`; `--steps` caps a non-recording run, and a session caps
-each of its trials. A dry run with the shipped corrupted readout and no statistics file prints that it
-substituted a stand-in action std, and only there.
+`teleop` without `--corrupted` uses the **clean** readout (no corruption, no noise), as does every
+other session command: that is the faithfulness baseline and the demonstration-collection path.
+`--corrupted` applies `[readout]` unchanged and is accepted on any session command, and `study` takes
+it for the whole block. Clean also means `command.gain = "auto"` resolves to 1.0, the seed is inert
+and a clean teleop needs no statistics file. `--dry-run` uses `FakeStation` and never imports c3po or
+torch, and prints every action. `--config` defaults to `examples/pi05/mars/franka/configs/franka.toml`.
+`--prompt` is required by every command that runs a policy or a session (the seven policy commands and
+`session`) and optional for `teleop`/`probe`/`analyse`; `--record` and `--record-states` work for every
+session command but `probe` and `session`; `--steps` caps a non-recording run, and a session caps each
+of its trials. A dry run with a corrupted readout and no statistics file prints that it substituted a
+stand-in action std, and only there. `cli.loop_config(corrupted, config)` is the public rule that
+returns the config the loop runs under, so the study's provenance describes the effective readout.
 
 ### `session.py` — one load, many trials
 
@@ -295,8 +301,10 @@ load and the first policy command is instant; an arm whose table names a task ch
 its own bundle on first use. It composes each typed arm through `cli.compose_arm` lazily and caches it,
 runs one `Loop` per line, and prints `session: <arm>: ready` when an arm is first composed. A steered
 arm's bundle is the shared bundle's `detached()`: one loaded policy per task checkpoint, with each
-arm's own steering policy and plan. `teleop` composes no policy and has two readouts, plain (clean) and
-`teleop --corrupted` (the file's `[readout]`), cached as two arms; a flag on any other arm is refused.
+arm's own steering policy and plan. Every line runs the clean readout unless it says `--corrupted` or
+`session --corrupted` is its default; a line's flag is or-ed with the session's, so `frs` and
+`frs --corrupted` are two arms with two loop configs, cached separately, and there is no per-line way
+to force clean in a corrupted session. The header names the condition.
 The prompt uses readline, so arrow keys and line history work. Ctrl-C inside a trial stops that trial
 and prints its step count; Ctrl-C at the prompt is a blank line; `quit`/`q`/EOF exits 0. A `study`
 block also loads one base bundle per distinct task checkpoint, not one per arm.
@@ -352,8 +360,10 @@ These were checked against `lerobot/pi05_droid`'s `config.json`, the cached pre/
             deadband = 0.0 ; gain = "auto"
             q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]   # the probe's reset pose
 [readout]   corruption = {rotation_z_deg = 20} ; noise = 0.35 ; seed = 0
-            # built-in defaults are neutral: corruption off, noise 0.0, seed 0. The values above are the
-            # shipped study config's, written out; a variant file overrides them and writes "none" to clear.
+            # the corrupted condition: no session runs it unless it asks with --corrupted (`study
+            # --corrupted` asks for a whole block). Every condition is clean by default: the built-in
+            # defaults are that neutral off state (corruption off, noise 0.0, seed 0), and a variant
+            # file overrides the corrupted values or writes "none" to clear one.
 [steering]  n_reversal_steps = 10 ; pinned_steps = 8
 [modes.fc]      mode = "flow_control" ; tau = 8 ; lam = 1 ; ic_gain = "action"
 [modes.frs]     mode = "frs"
@@ -374,7 +384,8 @@ and `lam=1` are Kao et al.'s DROID numbers (flow-steering's constants), and `ic_
 `(command - mean) / std` (a numeric gain is in the noise prior's sigma, not action units); FRS's
 `n_reversal_steps=10` is the full reversal and `pinned_steps=8` the executed prefix (Tang et al.'s
 pin-executed ratio). The `[command]` gains are the 2026-11-30 calibration: the experiment's interface,
-not comfort settings (see "The interface is three layers").
+not comfort settings (see "The interface is three layers"). The `[readout]` values are the corrupted
+condition's, not a default: they apply only under `--corrupted`.
 
 ### The station's action contract [V-R]
 
@@ -423,7 +434,8 @@ and leaves the gripper (dim 7) and the padding to the policy.
   tests/teleoperators/test_spacemouse.py -q`, `ruff check`, `ruff format --check`, and `mars-franka <each
   shipped command> --dry-run --steps 4 --prompt ...`. [V]
 - **Hardware (you, chopper), in this order:** `probe` -> `autonomous --prompt ...` -> `teleop` (6-DoF, low
-  gain) -> `teleop --corrupted` -> `fc` -> `frs` -> `mars-f`; then `teleop --record <name>` for demos.
+  gain) -> `teleop --corrupted` -> `fc` -> `frs` -> `mars-f` (the last three clean, the faithfulness
+  baseline); then the same three with `--corrupted`, and `teleop --record <name>` for demos.
   The probe prints the station manifest, `q0`, `F`, the checkpoint facts, the action statistics, the chunk
   time on the 5090, the command calibration at `q0` (with its SNR warning), and the third-camera
   convention, so the session record names what it ran under.
@@ -457,6 +469,12 @@ and leaves the gripper (dim 7) and the padding to the policy.
 13. `probe` prints the command calibration at `q0` and warns when the best full-deflection SNR is below
     1.5. The shipped interface sits at the noise floor, so `[readout] noise` is a deliberate experiment
     choice, not a comfort setting.
+14. Every condition runs the clean readout (corruption off, noise 0) unless it asks for `[readout]` with
+    `--corrupted`; the flag is accepted on every session command and on `study` for a whole block, and
+    the block's arms stay plain command names. A clean block is the faithfulness baseline: each
+    steering implementation must behave as its algorithm claims before the corrupted condition is
+    layered on, and `mars-f`'s fixed adapter is the identity (the corruption lift of `I`) against a
+    clean readout, which is FRS -- the intended equivalence, not a special case.
 
 ---
 
@@ -648,8 +666,10 @@ mean over its engaged steps: the measured authority the depth knobs are supposed
 **Records.** `<out>/<run>/trials.jsonl`, one line per trial: `run, arm, pair, prompt, success, steps,
 duration_s, authority, engaged_fraction, mean_r` (the mean command L2 norm), `q0, scene_hash, config,
 config_sha256, timestamp`; `<out>/<run>/config.toml` (a byte copy), `run.json` (config path + digest, the
-interface's SHA-256, git HEAD and dirty flag, timestamp, arms/trials/order, completed/aborted), and
-`<out>/<run>/trials/` with the per-tick npz.
+**effective** interface's SHA-256, the `readout` it describes (`corrupted`, `corruption`, `noise`), git
+HEAD and dirty flag, timestamp, arms/trials/order, completed/aborted), and `<out>/<run>/trials/` with the
+per-tick npz. The condition is the block's, not an arm's: `study` without `--corrupted` composes every
+arm clean and `run.json` says so, and `study --corrupted` runs the config's `[readout]` throughout.
 `study` resets the station **once** per trial, digests that observation, and hands it to `Loop.run` as
 `initial_obs`, so the pairing key provably describes the first observation the trial's first action used.
 
@@ -660,8 +680,9 @@ matched `(pair, scene_hash)` trials — McNemar's exact test for success, the Wi
 authority — between every pair of arms. It is a library plus a `mars-franka analyse` command? No: it is a
 `python -m …`-free command, `mars-franka analyse --run <dir> [--run <dir>...]`, printing the tables.
 
-**Commands.** `mars-franka study --config … --prompt "…"` runs the block the `[study]` section describes and
-writes the records; `mars-franka analyse --run <dir> [--run <dir> …]` prints the tables. Any name that is not a
+**Commands.** `mars-franka study --config … --prompt "…" [--corrupted]` runs the block the `[study]` section
+describes and writes the records; `--corrupted` is the block's readout condition (without it every trial
+is clean). `mars-franka analyse --run <dir> [--run <dir> …]` prints the tables. Any name that is not a
 fixed command but names a `[modes.<name>]` table runs that mode, which is how a `policy+task` anchor
 (`mode = "none"`, `adapter_task = …`) is run without new code.
 

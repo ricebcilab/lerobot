@@ -247,8 +247,9 @@ def _patch_policy(monkeypatch) -> tuple[dict, object, object]:
     calls: dict = {}
     bundle, steering = object(), object()
 
-    def fake_load(config):
+    def fake_load(config, task=None):
         calls["config"] = config
+        calls["task"] = task
         return bundle
 
     def fake_make(got_bundle, steering_cfg):
@@ -289,12 +290,53 @@ def test_session_takes_no_recording_flags(flag, capsys):
     assert "session records nothing" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("command", ["autonomous", "fc", "probe"])
-def test_corrupted_is_only_for_teleop(command, capsys):
+def _all_arms_config(tmp_path: Path) -> Path:
+    """The shipped config with the task/user checkpoints moved to files the fake loaders accept."""
+    task = _task_checkpoint(tmp_path / "task.pt")
+    user = _user_checkpoint(tmp_path / "user.pt")
+    text = (
+        SHIPPED.read_text(encoding="utf-8")
+        .replace('adapter_task = "assets/task/pilot/task.pt"', f'adapter_task = "{task}"')
+        .replace('adapter_user = "assets/user/rotz20/user.pt"', f'adapter_user = "{user}"')
+    )
+    return _write(tmp_path, text)
+
+
+@pytest.mark.parametrize("command", SHIPPED_COMMANDS)
+def test_every_session_command_is_clean_unless_corrupted(command, tmp_path, real_components, monkeypatch):
+    """Every session command runs the clean readout by default and ``--corrupted`` selects the file's
+    ``[readout]``: a clean block is the faithfulness baseline the steering arms are checked against."""
+    _patch_policy(monkeypatch)
+    configured = load_config(SHIPPED)
+    argv = [command, "--config", str(_all_arms_config(tmp_path)), "--steps", "1"]
+    if command != "teleop":
+        argv += ["--prompt", "pick"]
+
+    assert cli.main(argv) == 0
+    clean = real_components.instances[-1].kwargs["config"].readout
+    assert (clean.corruption, clean.noise) == (None, 0.0)
+
+    assert cli.main([*argv, "--corrupted"]) == 0
+    corrupted = real_components.instances[-1].kwargs["config"].readout
+    assert corrupted == configured.readout
+    assert corrupted.corruption == {"rotation_z_deg": 20} and corrupted.noise == 0.35
+
+
+@pytest.mark.parametrize("command", ["train-user", "validate-user", "train-task"])
+def test_a_non_session_command_refuses_corrupted(command, capsys):
+    """The trainers read their own table; they run no loop, so they have no readout condition."""
     with pytest.raises(SystemExit) as exit:
         cli.main([command, "--prompt", "pick", "--corrupted"])
     assert exit.value.code == 2
-    assert "--corrupted is teleop only" in capsys.readouterr().err
+    assert "takes --config and --prompt only" in capsys.readouterr().err
+
+
+def test_probe_refuses_corrupted(capsys):
+    """The probe resolves the config's ``[readout]`` as the interface calibration, not as a condition."""
+    with pytest.raises(SystemExit) as exit:
+        cli.main(["probe", "--corrupted"])
+    assert exit.value.code == 2
+    assert "probe takes no --corrupted" in capsys.readouterr().err
 
 
 def test_an_unknown_command_is_refused_naming_the_commands_and_the_mode_tables(capsys):
@@ -549,6 +591,22 @@ def test_teleop_corrupted_uses_the_configs_readout(real_components):
     loop = real_components.instances[-1]
     assert loop.kwargs["config"].readout == configured.readout
     assert loop.kwargs["config"].readout.corruption == {"rotation_z_deg": 20}
+
+
+@pytest.mark.parametrize("command", ["fc", "frs", "mars-f", "autonomous", "teleop"])
+def test_the_header_states_the_readout_condition_for_every_session_command(
+    command, real_components, monkeypatch, capsys
+):
+    """The header says which condition ran, so a session record is readable without the config."""
+    _patch_policy(monkeypatch)
+    argv = [command, "--config", str(SHIPPED), "--steps", "1"]
+    if command != "teleop":
+        argv += ["--prompt", "pick"]
+
+    assert cli.main(argv) == 0
+    assert "readout: clean (no corruption, no noise)" in capsys.readouterr().out
+    assert cli.main([*argv, "--corrupted"]) == 0
+    assert "readout: the config's [readout] (--corrupted)" in capsys.readouterr().out
 
 
 def test_a_bug_in_the_run_keeps_its_traceback_and_still_closes_the_devices(real_components, monkeypatch):
@@ -1004,15 +1062,18 @@ def test_study_requires_a_prompt(capsys):
         ["--record-states", "pilot"],
         ["--dry-run"],
         ["--trace"],
-        ["--corrupted"],
     ],
 )
 def test_study_takes_no_session_flags(flags, tmp_path, capsys):
-    """``[study]`` names the block, its rounds and its cap; a session flag has no meaning."""
+    """``[study]`` names the block, its rounds and its cap; a session run flag has no meaning.
+
+    The block's readout condition is the exception: ``--corrupted`` applies to the whole block, so it
+    is the one session flag ``study`` accepts (``test_study_hands_the_runner_its_condition``).
+    """
     with pytest.raises(SystemExit) as exit:
         cli.main(["study", "--config", str(_study_config(tmp_path)), "--prompt", "pick", *flags])
     assert exit.value.code == 2
-    assert "study takes --config and --prompt only" in capsys.readouterr().err
+    assert "study takes --config, --prompt and --corrupted only" in capsys.readouterr().err
 
 
 def test_run_is_only_the_analysis_flag(tmp_path, capsys):
@@ -1036,8 +1097,16 @@ def test_study_reaches_the_runner_with_the_configs_block(tmp_path, monkeypatch, 
     config_path = _study_config(tmp_path)
     calls = []
 
-    def fake_run(config, *, prompt, out=None, config_path=None):
-        calls.append({"config": config, "prompt": prompt, "out": out, "config_path": config_path})
+    def fake_run(config, *, prompt, out=None, config_path=None, corrupted=False):
+        calls.append(
+            {
+                "config": config,
+                "prompt": prompt,
+                "out": out,
+                "config_path": config_path,
+                "corrupted": corrupted,
+            }
+        )
         return Path(tmp_path) / "study" / "run1"
 
     monkeypatch.setattr(study, "run", fake_run)
@@ -1045,9 +1114,33 @@ def test_study_reaches_the_runner_with_the_configs_block(tmp_path, monkeypatch, 
 
     configured = load_config(config_path)
     assert calls == [
-        {"config": configured, "prompt": "pick the cube", "out": None, "config_path": config_path}
+        {
+            "config": configured,
+            "prompt": "pick the cube",
+            "out": None,
+            "config_path": config_path,
+            "corrupted": False,
+        }
     ]
     assert f"study: {tmp_path / 'study' / 'run1'}" in capsys.readouterr().out
+
+
+def test_study_hands_the_runner_its_condition(tmp_path, monkeypatch):
+    """``--corrupted`` is the block's readout condition: the command passes it through, and the whole
+    block runs the config's ``[readout]`` instead of the clean baseline."""
+    import study
+
+    seen: list[bool] = []
+
+    def fake_run(config, *, prompt, out=None, config_path=None, corrupted=False):
+        seen.append(corrupted)
+        return Path(tmp_path) / "study" / "run1"
+
+    monkeypatch.setattr(study, "run", fake_run)
+    config_path = _study_config(tmp_path)
+    assert cli.main(["study", "--config", str(config_path), "--prompt", "pick", "--corrupted"]) == 0
+
+    assert seen == [True]
 
 
 def test_study_reports_a_missing_dependency_as_one_line(tmp_path, capsys):
@@ -1273,10 +1366,25 @@ def test_record_states_writes_and_prints_its_file_on_every_shipped_command(comma
     assert meta["policy"] == "lerobot/pi05_droid"
     assert meta["station"] == {"host": "10.42.0.1", "port": 9090, "arm": "follower", "rate": 15.0}
     assert meta["timestamp"]
-    if command == "teleop":  # the clean readout is what the loop ran
-        assert (meta["corruption"], meta["noise"]) == (None, 0.0)
-    else:
-        assert meta["corruption"] == {"rotation_z_deg": 20} and meta["noise"] == 0.35
+    assert (meta["corruption"], meta["noise"]) == (None, 0.0)  # every command runs clean by default
+
+
+@pytest.mark.parametrize("command", ["frs", "teleop"])
+def test_record_states_meta_follows_the_effective_readout(command, tmp_path, capsys):
+    """A clean run records clean meta and a ``--corrupted`` one the file's spec: the interface digest
+    is the effective condition's, so a trainer compares what ran, not what the file could have run."""
+    path = _states_config(tmp_path)
+    base = [command, "--config", str(path), "--dry-run", "--steps", "8", "--prompt", "pick"]
+    assert cli.main([*base, "--record-states", "clean"]) == 0
+    _, meta = load(tmp_path / "states" / "clean" / "states.npz")
+    assert (meta["corruption"], meta["noise"]) == (None, 0.0)
+    assert meta["interface_sha256"] == interface.digest_of(cli.loop_config(False, load_config(path)))
+    assert meta["interface_sha256"] != interface.digest_of(load_config(path))
+
+    assert cli.main([*base, "--record-states", "corrupted", "--corrupted"]) == 0
+    _, meta = load(tmp_path / "states" / "corrupted" / "states.npz")
+    assert meta["corruption"] == {"rotation_z_deg": 20} and meta["noise"] == 0.35
+    assert meta["interface_sha256"] == interface.digest_of(load_config(path))
 
 
 def test_the_states_meta_records_the_interface_the_loop_ran_and_its_digest(tmp_path, capsys):

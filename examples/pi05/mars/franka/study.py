@@ -35,6 +35,12 @@ over its engaged steps, the fraction of steps engaged, and the mean command magn
 Steps with nothing to decide (``p = r``, no plan in teleop, no command in autonomous) are not measured;
 a trial with no measurable step reports ``null``, not zero.
 
+**Condition.** A block runs the **clean** readout (no corruption, no noise) unless `--corrupted` asks
+for the config's `[readout]` for the whole block. The condition is one flag, not per arm: every trial
+of the block is the same condition, which is what makes the arms comparable, and `[study] arms` stays
+plain command names. `run.json` records it (`readout`) beside the interface digest it produces, so a
+block's records say which condition its numbers came from.
+
 **Records.** ``<out>/<timestamp>_<config stem>/`` holds:
 
 - ``trials.jsonl`` -- one line per completed trial: ``run, arm, pair, prompt, success, steps,
@@ -44,9 +50,10 @@ a trial with no measurable step reports ``null``, not zero.
   (T, 7), ``q`` (T, 7). A mode without one of the three (teleop has no plan, autonomous no command)
   stores NaN in that array, so "there was nothing here" stays visible.
 - ``config.toml`` -- the block's config file, byte for byte; ``config_sha256`` is its digest.
-- ``run.json`` -- the block's provenance: the config path and digest, the git HEAD and whether the
-  working tree was dirty, the timestamp, the arms, the round count, the order and the seed, and at the
-  end how many trials were recorded and whether the block stopped early.
+- ``run.json`` -- the block's provenance: the config path and digest, the effective interface's
+  SHA-256 and the readout it describes (``corrupted``, ``corruption``, ``noise``), the git HEAD and
+  whether the working tree was dirty, the timestamp, the arms, the round count, the order and the
+  seed, and at the end how many trials were recorded and whether the block stopped early.
 
 ``out`` is the run-directory parent (``[study] out`` when None), so a block never overwrites another.
 ``config_path`` is the file the config was loaded from: the command hands it over so the copy and the
@@ -219,14 +226,18 @@ def run(
     prompt: str,
     out: Path | None = None,
     config_path: Path | None = None,
+    corrupted: bool = False,
 ) -> Path:
     """Run one study block; return the run directory the records landed in.
 
-    The arms come from ``[study]``; each is composed once (the CLI's composition, so the readout and
-    the mode's adapter strings are the session's) and the station and the source are opened once for
-    the block. The operator resets the scene between trials and enters the outcome on the terminal;
-    Ctrl-C, EOF or ``q`` stop the block, and the trials whose outcome was entered stay recorded.
+    The arms come from ``[study]``; each is composed once (the CLI's composition, so the readout
+    condition and the mode's adapter strings are the session's) and the station and the source are
+    opened once for the block. The operator resets the scene between trials and enters the outcome on
+    the terminal; Ctrl-C, EOF or ``q`` stop the block, and the trials whose outcome was entered stay
+    recorded.
 
+    ``corrupted`` is the block's readout condition -- the clean baseline unless the operator asked for
+    the config's ``[readout]`` -- and every arm is composed under it; it is what ``run.json`` records.
     ``out`` is the run-directory parent (``[study] out`` when None). ``config_path`` is the file the
     config was loaded from: it is copied into the run directory and hashed into the records. The
     command always passes it; a caller that has only the parsed config omits it, and the records mark
@@ -248,10 +259,10 @@ def run(
         source = None
         if any(arm != "autonomous" for arm in arms):
             source = stack.enter_context(closing(cli.open_source(config)))
-        composed = _compose(config, config_path, arms)
+        composed = _compose(config, config_path, arms, corrupted)
         run_dir = _create_run_dir(parent, config_path)
         digest = _copy_config(run_dir, config_path)
-        provenance = _provenance(config, prompt, run_dir, config_path, digest)
+        provenance = _provenance(config, corrupted, prompt, run_dir, config_path, digest)
         _write_json(run_dir / "run.json", provenance)
         print(
             f"study: {len(arms)} arm(s) x {study.trials} round(s), {study.order}; prompt {prompt!r}",
@@ -285,9 +296,11 @@ def run(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """``mars-franka study --config ... --prompt ...``: run the block, print the run directory.
+    """``mars-franka study --config ... --prompt ... [--corrupted]``: run the block, print the directory.
 
-    130 when the block stopped early (the records are complete for the trials it finished), else 0.
+    ``--corrupted`` is the block's condition, as it is a session's: the whole block runs the config's
+    ``[readout]``, and without it every trial is clean. 130 when the block stopped early (the records
+    are complete for the trials it finished), else 0.
     """
     parser = argparse.ArgumentParser(
         prog="mars-franka study",
@@ -295,9 +308,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, metavar="PATH", help="the config file")
     parser.add_argument("--prompt", required=True, metavar="TEXT", help="the task text every trial runs")
+    parser.add_argument(
+        "--corrupted",
+        action="store_true",
+        help="run the whole block with the config's [readout] instead of the clean one",
+    )
     args = parser.parse_args(argv)
     config = load_config(args.config)
-    run_dir = run(config, prompt=args.prompt, config_path=Path(args.config))
+    run_dir = run(config, prompt=args.prompt, config_path=Path(args.config), corrupted=args.corrupted)
     print(f"study: {run_dir}", flush=True)
     return _status(run_dir)
 
@@ -370,21 +388,28 @@ class _Trial:
 # ---------------------------------------------------------------- the block's pieces
 
 
-def _compose(config: Config, config_path: Path | None, arms: list[str]) -> dict[str, cli.Arm]:
+def _compose(
+    config: Config, config_path: Path | None, arms: list[str], corrupted: bool
+) -> dict[str, cli.Arm]:
     """Build each arm once, through the CLI's own composition root, sharing one bundle per checkpoint.
 
     A mode arm's table is resolved exactly as a session resolves it: the bundle (with the task
     checkpoint when the table names ``adapter_task``), the steering policy, and the
-    ``adapter_from_corruption`` name the loop resolves for a ``mars-f`` table. Arms are grouped by the
-    task checkpoint they name -- the same grouping ``cli.arm_task_checkpoint`` gives a session -- so a
-    block loads one base policy per distinct checkpoint and every arm of the group gets it detached.
-    ``teleop`` has no bundle at all and is composed on its own.
+    ``adapter_from_corruption`` name the loop resolves for a ``mars-f`` table. ``corrupted`` is the
+    block's condition, applied to every arm. Arms are grouped by the task checkpoint they name -- the
+    same grouping ``cli.arm_task_checkpoint`` gives a session -- so a block loads one base policy per
+    distinct checkpoint and every arm of the group gets it detached. ``teleop`` has no bundle at all
+    and is composed on its own.
     """
     path = config_path or DEFAULT_CONFIG
-    composed = {arm: cli.compose_arm(arm, config, path) for arm in arms if arm == "teleop"}
+    composed = {
+        arm: cli.compose_arm(arm, config, path, corrupted=corrupted) for arm in arms if arm == "teleop"
+    }
     for checkpoint, group in _checkpoint_groups(config, path, arms).items():
         bundle = cli.load_bundle(config) if checkpoint is None else cli.load_bundle(config, task=checkpoint)
-        composed.update({arm: cli.compose_arm(arm, config, path, bundle=bundle) for arm in group})
+        composed.update(
+            {arm: cli.compose_arm(arm, config, path, corrupted=corrupted, bundle=bundle) for arm in group}
+        )
     return composed
 
 
@@ -454,15 +479,27 @@ def _copy_config(run_dir: Path, config_path: Path | None) -> str | None:
 
 
 def _provenance(
-    config: Config, prompt: str, run_dir: Path, config_path: Path | None, digest: str | None
+    config: Config, corrupted: bool, prompt: str, run_dir: Path, config_path: Path | None, digest: str | None
 ) -> dict[str, Any]:
-    """``run.json``: what the block is, beyond its per-trial records, and where it ran."""
+    """``run.json``: what the block is, beyond its per-trial records, and where it ran.
+
+    The interface digest is the *effective* config's -- ``cli.loop_config``'s, the one every arm's loop
+    ran -- not the file's, so ``interface_sha256`` describes the condition the numbers came from. The
+    readout it describes is recorded beside it, so a reader need not resolve the config to know whether
+    the block was clean.
+    """
+    effective = cli.loop_config(corrupted, config)
     head, dirty = _git_state()
     return {
         "run": run_dir.name,
         "config_path": None if config_path is None else str(config_path),
         "config_sha256": digest,
-        "interface_sha256": interface.digest_of(config),
+        "interface_sha256": interface.digest_of(effective),
+        "readout": {
+            "corrupted": corrupted,
+            "corruption": effective.readout.corruption,
+            "noise": float(effective.readout.noise),
+        },
         "git_head": head,
         "git_dirty": dirty,
         "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),

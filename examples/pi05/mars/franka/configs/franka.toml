@@ -49,10 +49,12 @@ gain = "auto" # 1 / ||F||_2 with the corruption on, else 1.0, so the corrupted c
 q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]
 
 [readout]
-# The study's known corruption: a 20 degree rotation about z in the command's translation block,
-# lifted once through J(q0) to a fixed 7x7 (DESIGN.md, "The control model").
+# The study's corrupted condition: a 20 degree rotation about z in the command's translation block,
+# lifted once through J(q0) to a fixed 7x7 (DESIGN.md, "The control model"). No session runs it
+# unless it asks with `--corrupted` (and `study --corrupted` asks for the whole block); without the
+# flag every session command is clean (no corruption, no noise), which is the faithfulness baseline.
 corruption = {rotation_z_deg = 20}
-noise = 0.35 # std per joint, in action-standard-deviation units
+noise = 0.35 # std per joint, in action-standard-deviation units; only with --corrupted
 seed = 0
 
 [steering]
@@ -173,7 +175,9 @@ device = "cuda" # where the checkpoint and the module live while training
 # Phase D's block: every arm runs once per round, `trials` rounds; round r is the pairing key.
 # An arm is a fixed command that runs (`autonomous`, `teleop`, `fc`, `frs`, `mars-f`, `mars-u`,
 # `mars-t`, `mars`) or a `[modes.<name>]` table this file defines.
-# The S1 (de-corruption) arm list: the same readout, three ways of handling it.
+# The S1 (de-corruption) arm list: the same corrupted readout, three ways of handling it. The block's
+# condition is the command's `--corrupted` flag, not an arm flag: run S1 with `study --corrupted`, and
+# a block without the flag compares the arms clean (the faithfulness baseline).
 #   arms = ["frs", "mars-f", "mars-u"]   # corrupted command / fixed lift F / learned user module
 # The S2 (task module) blocks: each row pairs an arm with the same arm + the task module.
 #   arms = ["frs", "mars-t"]             # FRS vs FRS+task: the shipped block

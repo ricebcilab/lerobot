@@ -30,12 +30,14 @@ JOINT = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, 0.75])
 DEFLECTION = np.array([0.5, -0.5, 0.4, 0.0, 0.0, 0.0])
 
 COMMAND_LIST = (
-    "commands: teleop [--corrupted], autonomous, fc, frs, mars-f, mars-u, mars-t, mars, "
-    "prompt <text>, help, quit"
+    "commands: teleop, autonomous, fc, frs, mars-f, mars-u, mars-t, mars, prompt <text>, help, quit"
 )
 
-HEADER = "session: prompt 'pick the cube'; type help for the commands, quit to exit"
-"""The header a test's ``--prompt pick the cube`` produces; it names the text in force."""
+HEADER = (
+    "session: prompt 'pick the cube'; readout clean unless a line adds --corrupted; "
+    "type help for the commands, quit to exit"
+)
+"""The header a test's ``--prompt pick the cube`` produces; it names the text and the readout default."""
 
 
 def _observation() -> dict[str, np.ndarray]:
@@ -242,22 +244,66 @@ def test_arms_are_grouped_by_the_task_checkpoint_they_name(tmp_path, rig, monkey
     assert [task for _, task, _ in rig.loaded] == [None, first, second]
 
 
-# ---------------------------------------------------------------- teleop's two readouts
+# ---------------------------------------------------------------- the readout condition
 
 
-def test_teleop_corrupted_and_teleop_compose_and_cache_separate_arms(tmp_path, rig, monkeypatch, capsys):
-    """``teleop --corrupted`` applies ``[readout]`` and plain ``teleop`` is clean: two arms, each
-    composed once and reused, and every report names what was typed."""
-    path = _config(tmp_path)
-    _operator(monkeypatch, "teleop --corrupted", "teleop", "teleop --corrupted", "teleop", "quit")
+def _record_readouts(monkeypatch) -> list[tuple[dict | None, float]]:
+    """The session's ``Loop``, subclassed to record the readout each trial ran under."""
+    readouts: list[tuple[dict | None, float]] = []
+    loop = cli.Loop
+
+    class _RecordingLoop(loop):
+        def __init__(self, **kwargs) -> None:
+            readouts.append((kwargs["config"].readout.corruption, kwargs["config"].readout.noise))
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(cli, "Loop", _RecordingLoop)
+    return readouts
+
+
+@pytest.mark.parametrize("arm", ["teleop", "autonomous", "fc", "frs"])
+def test_every_arm_is_clean_until_its_line_asks_for_the_files_readout(arm, tmp_path, rig, monkeypatch):
+    """A bare arm runs the clean readout and ``<arm> --corrupted`` the file's ``[readout]``: two arms
+    with two loop configs, each composed once and reused, and every report names what was typed."""
+    path = _config(tmp_path, "\n[readout]\ncorruption = {rotation_z_deg = 20}\n")
+    readouts = _record_readouts(monkeypatch)
+    _operator(monkeypatch, arm, f"{arm} --corrupted", arm, "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    assert rig.composed == [(arm, False), (arm, True)]
+    assert readouts == [(None, 0.0), ({"rotation_z_deg": 20}, 0.0), (None, 0.0)]
+
+
+def test_frs_corrupted_and_frs_are_two_cached_arms_that_each_run(tmp_path, rig, monkeypatch, capsys):
+    """``--corrupted`` is accepted on a steered line: ``frs`` and ``frs --corrupted`` are two arms with
+    two loop configs, each composed once and run, and the reports name the line as typed."""
+    path = _config(tmp_path, "\n[readout]\ncorruption = {rotation_z_deg = 20}\nnoise = 0.35\n")
+    readouts = _record_readouts(monkeypatch)
+    _operator(monkeypatch, "frs --corrupted", "frs", "frs --corrupted", "frs", "quit")
 
     assert _session(path, "--steps", "1") == 0
 
     out = capsys.readouterr().out
-    assert rig.composed == [("teleop", True), ("teleop", False)]
-    assert out.count("session: teleop --corrupted: ran 1 step") == 2
-    assert out.count("session: teleop: ran 1 step") == 2
+    assert rig.composed == [("frs", True), ("frs", False)]
+    assert out.count("session: frs --corrupted: ran 1 step") == 2
+    assert out.count("session: frs: ran 1 step") == 2
+    assert readouts == [({"rotation_z_deg": 20}, 0.35), (None, 0.0)] * 2
     assert len(rig.station.actions) == 4
+
+
+def test_a_corrupted_session_runs_every_line_with_the_files_readout(tmp_path, rig, monkeypatch, capsys):
+    """``session --corrupted`` is the default for every line, and a line inherits it: there is no
+    per-line way to force clean in a corrupted session."""
+    path = _config(tmp_path, "\n[readout]\ncorruption = {rotation_z_deg = 20}\nnoise = 0.35\n")
+    readouts = _record_readouts(monkeypatch)
+    _operator(monkeypatch, "frs", "fc", "frs --corrupted", "quit")
+
+    assert _session(path, "--steps", "1", "--corrupted") == 0
+
+    assert rig.composed == [("frs", True), ("fc", True)]
+    assert readouts == [({"rotation_z_deg": 20}, 0.35)] * 3
+    assert "readout the config's [readout] (--corrupted)" in capsys.readouterr().out
 
 
 def test_a_teleop_flag_other_than_corrupted_prints_one_line_and_runs_no_trial(
@@ -271,20 +317,6 @@ def test_a_teleop_flag_other_than_corrupted_prints_one_line_and_runs_no_trial(
     assert capsys.readouterr().err.splitlines() == [
         "session: teleop: unknown flag '--bogus' (teleop takes --corrupted)"
     ]
-    assert rig.composed == [] and len(rig.station.actions) == 0
-
-
-@pytest.mark.parametrize("command", ["autonomous", "fc", "frs"])
-def test_corrupted_is_refused_on_a_non_teleop_arm(command, tmp_path, rig, monkeypatch, capsys):
-    """``--corrupted`` is teleop's alone: a steered arm applies ``[readout]`` anyway, so the flag is
-    refused rather than silently ignored."""
-    path = _config(tmp_path)
-    _operator(monkeypatch, f"{command} --corrupted", "quit")
-
-    assert _session(path, "--steps", "1") == 0
-
-    error = capsys.readouterr().err
-    assert error.count("\n") == 1 and "--corrupted is teleop only" in error
     assert rig.composed == [] and len(rig.station.actions) == 0
 
 
