@@ -44,8 +44,23 @@ it. The loop relies on that guarantee.
 time. At `n_action_steps = 8` the pause comes every 533 ms. The checkpoint's own chunk is 15, so
 `n_action_steps = 15` halves the pause frequency and doubles the compute budget (1000 ms of actions
 instead of 533); the steered modes pin 8 of the executed steps, so their mix changes with it. The
-shipped default stays 8, and the loop does not hide the pause (no prefetch, no compile, no real-time
-chunking).
+shipped default stays 8: the synchronous path does not hide the pause (no compile, no real-time
+chunking), and the async variant below is opt-in.
+
+**The async variant overlaps the compute with the motion.** `[policy] prefetch = true` (see
+`configs/franka-async.toml`) hands each chunk's compute to one worker thread: the loop executes the
+installed chunk while the worker computes the next from an observation taken `d` cycles before the
+switch, and at the switch it discards the first `d` actions (their cycles already passed) and
+continues from index `d` — no blending. A chunk of `L` actions yields `L - d` usable ones and needs
+`d` cycles of compute, so a continuous 15 Hz stream needs `L - d >= d`, i.e. `L >= 2d`; under FRS
+`d` is about 5, which rules the 8-action chunk out, so the variant executes the checkpoint's own
+15-action chunk (`n_action_steps = 15`, `pinned_steps = 15`). The schedule is dynamic — a chunk
+records its observation tick and compute wall time, and the next prefetch starts
+`d_est = ceil(seconds / period) + 1` cycles before the installed actions run out — and the first
+chunk is synchronous at tick 0 (the initial pause is unavoidable). If `L < 2 d_est` the pipeline
+cannot keep up: the loop starts the compute at the next tick anyway, warns once, and the following
+switch waits for it; a chunk that is entirely stale is recomputed synchronously. The synchronous
+path stays the default, so every existing run and record is unchanged.
 
 ## Units and the signal chain
 
@@ -272,11 +287,11 @@ class Loop:
 The loop owns the readout, not the caller: it resolves the corruption spec and `q0` at the first episode,
 applies gain/noise, and redraws a per-trial `random` family at every episode — including the `mars-f` adapter
 matrix, because that matrix *is* the session's corruption.
-- The command is read **once per chunk** in the shared modes (`tick % n_action_steps == 0`) and **every
-  tick** in teleop; the steering core reads the batch's command only when its queue is empty, so a
-  per-tick read would change nothing. The whole served command — IK at the boundary pose, the corruption,
-  the gain and **one noise draw** — is computed at that boundary and held for the chunk, so a seeded run's
-  noise sequence does not depend on `n_action_steps`.
+- The command is read **once per chunk** in the shared modes (at the boundary, or at the prefetch start
+  when `[policy] prefetch` is on) and **every tick** in teleop; the steering core reads the batch's command
+  only when its queue is empty, so a per-tick read would change nothing. The whole served command — IK at
+  the boundary pose, the corruption, the gain and **one noise draw** — is computed at that boundary and
+  held for the chunk, so a seeded run's noise sequence does not depend on `n_action_steps`.
 - `run_recording` follows c3po's documented `recording()` pattern (`n`/`r`/`q` flags, `cancel_episode`),
   takes a `RecordingStation`, downloads the dataset with its `download` after the recording context exits and
   before `close`, and returns its local path.
