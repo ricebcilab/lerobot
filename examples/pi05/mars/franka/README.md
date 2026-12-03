@@ -308,6 +308,13 @@ composed lazily, so a bad line -- an unknown command, a bad flag, a missing chec
 config that does not decode -- prints one line and leaves the session up, with the model it already
 has.
 
+**Async chunk prefetch.** `configs/franka-async.toml` is the shipped config with the prefetch path on
+(`[policy] prefetch = true`, `n_action_steps = 15`, `[steering] pinned_steps = 15`): one worker thread
+computes the next chunk while the loop executes the installed one, so the station gets one action per
+66.7 ms cycle instead of 133-324 ms of silence at every boundary. Pass it to any session command with
+`--config examples/pi05/mars/franka/configs/franka-async.toml`; `diagnose` on that run should then show
+a `step_wait` near 66 ms (not the compute time) and about 15 steps/s, with no boundary pause.
+
 ## Phase B: train and validate the user module
 
 `mars-u` steers with a *learned* user module instead of the fixed lift: it corrects the velocity field
