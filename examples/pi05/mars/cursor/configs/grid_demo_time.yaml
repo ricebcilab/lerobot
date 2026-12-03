@@ -10,7 +10,9 @@
 #                            rank-256 reduction and relative patch geometry in place of the obstacle geometry (as
 #                            configs/grid.yaml's fine-tunes), through each user's module refitted on it
 #   ft_flow_control_t<s>, ft_frs_t<s>  flow control and FRS on that fine-tuned policy, each tuned on its paper's one knob
-# teleop replays the grid's trials, a check. Seeds: 0 tuned, 1-2 at its settings:
+# teleop replays the grid's trials, a check. The cells are the grid's, so --scene-cache ../checkpoints/scene/grid reads
+# the scene arrays the grid sweep cached (without it they are encoded again into checkpoints/scene/demo_time).
+# Seeds: 0 tuned, 1-2 at its settings:
 #   python run_sweep.py --sweep grid_demo_time --cells U1xT2 --out demo_time_s0_parts/U1xT2   # a part per cell, then --merge
 #   python run_sweep.py --sweep grid_demo_time --module-seed 1 --fixed-settings ../results/cursor_sim/sweeps/demo_time_s0/settings.yaml --out demo_time_s1
 name: demo_time

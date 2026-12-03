@@ -84,9 +84,11 @@ train/                train_policy.py, train_adapter.py
 reports/              report_grid_image.py (the image task modules' gate verdicts, scan, recipe choice and width check), report_grid_vision.py (the vision grid and its decoy control);
                       build_study_report.py --participants p<N> ... (the October study) writes study_p<N>.pdf for one participant or
                       study_group.pdf for several (paper-style figures)
-../paper/figures/     (examples/pi05/mars/paper/figures/) the paper's figures, PDF + PNG, and build_figures.py (one script; `--only fig1 fig2 fig3`):
-                      fig1_method (MARS illustrated), fig2_sim (the user x task grid over its five training seeds),
-                      fig3_libero (the LIBERO study), fig4_study (the human study); stats.json holds the numbers the captions quote. MARS
+../paper/figures/     (examples/pi05/mars/paper/figures/) the paper's figures, PDF + PNG, and build_figures.py (one script; `--only fig1v2 fig2 fig3`):
+                      fig1_method_v2 (MARS illustrated: the modules inside each pass's loop, beside the method on made-up densities;
+                      fig1_method is the first version, kept in Illustrator), fig2_cursor (cursor control: the user x task
+                      grid over its five training seeds, success against demonstration time, and the human study's
+                      sessions), fig3_libero (the LIBERO study); stats.json holds the numbers the captions quote. MARS
                       (Modular Adapters for Reversal Steering) is mars's display name: MARS = user + task modules,
                       MARS-U = the user module alone, MARS-T = the task module alone; the code's tokens are unchanged
 configs/              base.yaml and condition_*.yaml (arms), study_T1_U1.yaml ... study_T5_U4.yaml (the protocols,
@@ -268,11 +270,11 @@ on a task, e.g. a task-module arm where the task has none, are named below it) a
 | Sweep | Agent | Grid | Takes |
 |---|---|---|---|
 | `study_T<t>_U<k>` (the protocols `configs/study_T1_U1.yaml` to `study_T5_U4.yaml`) | expert | the study's cell for one user on one task (under `condition_grid.yaml`, noise 1.0): flow control over tau (lambda 1), FRS over pinned_steps (the full reversal), on T2 to T5 both on the task's fine-tuned policy; MARS over n_reverse_steps × pinned_steps, on T2 to T5 with the vision task module; its `settings.yaml` goes into the protocol's `cells.settings` | ~2 min on T1, 10–15 min on an obstacle task |
-| `grid` | expert | Figure 3d: users {U1 … U4} × tasks {T1 … T5} at noise 1.0; teleop, flow control and FRS on each obstacle task's fine-tuned policy (each tuned on its paper's one knob), the vision task module alone and with the user module, and the fine-tuned policy with each user's module refitted on it (every MARS arm over the reversal depth × the pinned prefix) | seed 0 tuned in parallel parts (`--cells`, then `--merge <parts> --out grid_s0`); seeds 1–4 at its settings (`--module-seed k --fixed-settings .../grid_s0/settings.yaml --out grid_s<k>`); its runs are `grid_s<k>` (`grid_vision_s<k>` and `grid_ft_s<k>` merged on 2026-11-25) |
-| `grid_demo_time` | expert | Figure 3e: the grid's 16 obstacle cells against the time spent demonstrating each task (0.5, 1, 2, 5, 10, 20, 60 and 180 min); per budget MARS with a vision task module trained on that budget's demonstrations, the frozen policy fine-tuned on them with each user's module refitted, and flow control and FRS on that fine-tuned policy | a part per cell (`--cells`, then `--merge`), seed 0 tuned, seeds 1–2 at its settings; its runs are `demo_time_s<k>` (the three earlier sweeps' runs merged on 2026-11-25) |
+| `grid` | expert | Figure 2b: users {U1 … U4} × tasks {T1 … T5} at noise 1.0; teleop, flow control and FRS on each obstacle task's fine-tuned policy (each tuned on its paper's one knob), the vision task module alone and with the user module, and the fine-tuned policy with each user's module refitted on it (every MARS arm over the reversal depth × the pinned prefix) | seed 0 tuned in parallel parts (`--cells`, then `--merge <parts> --out grid_s0`); seeds 1–4 at its settings (`--module-seed k --fixed-settings .../grid_s0/settings.yaml --out grid_s<k>`); its runs are `grid_s<k>` (`grid_vision_s<k>` and `grid_ft_s<k>` merged on 2026-11-25) |
+| `grid_demo_time` | expert | Figure 2c: the grid's 16 obstacle cells against the time spent demonstrating each task (0.5, 1, 2, 5, 10, 20, 60 and 180 min); per budget MARS with a vision task module trained on that budget's demonstrations, the frozen policy fine-tuned on them with each user's module refitted, and flow control and FRS on that fine-tuned policy | a part per cell (`--cells`, then `--merge`), seed 0 tuned, seeds 1–2 at its settings; its runs are `demo_time_s<k>` (the three earlier sweeps' runs merged on 2026-11-25) |
 
 Times are on one RTX 6000 Ada. Settings only need re-tuning when something that can move them changes:
-the condition, a retrained module or a retrained policy. Retraining Figure 3e's vision task modules needs disk: a
+the condition, a retrained module or a retrained policy. Retraining Figure 2c's vision task modules needs disk: a
 trainer's token store holds every scene's full tokens (1 MB each), 347k scenes and 364 GB at the 180-min budget, so
 train those one at a time and delete each store once its module is saved (a shared store filled the disk on
 2026-11-10, 1.09 TB after 28 modules).

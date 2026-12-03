@@ -82,12 +82,55 @@ def test_schematic_draws_three_density_panels_and_its_flows():
     bf.plt.close(fig)
 
 
-@pytest.mark.skipif(not any((RESULTS / s).exists() for s in bf.STUDY_DIRS), reason="no study sessions")
-def test_fig4_builds_from_the_study_sessions(tmp_path):
-    bf.main(["--only", "fig4", "--out", str(tmp_path)])
-    stats = json.loads((tmp_path / "stats.json").read_text())["fig4"]
-    assert stats["sessions"] and set(stats["success"]["T1"]) == set(bf.ARMS)
-    assert all(len(v["mean_ci"]) == 3 for v in stats["success"]["T1"].values())
+def test_fig1_v2_loops_each_pass_through_its_modules_beside_the_density_schematic(tmp_path):
+    for name in ("user", "robot", "trained", "frozen", "scene"):
+        assert (bf.ASSETS / f"fig1_{name}.svg").exists(), name
+    for name in bf.INPUT_TILES:   # the interface examples, each with its pictogram's raster
+        assert (bf.ASSETS / f"fig1_input_{name}.svg").exists() and (bf.ASSETS / f"fig1_input_{name}.png").exists(), name
+    bf.paper_style()
+    fig = bf.draw_fig1_v2()
+    texts = [t.get_text() for t in fig.texts] + [t.get_text() for ax in fig.axes for t in ax.texts]
+    tiles = [ax.get_position() for ax in fig.axes if ax.images]   # the examples: the only drawings that hold a raster
+    command = next(t for ax in fig.axes for t in ax.texts if t.get_text() == "$f(a_1)$").get_position()   # inches
+    assert len(tiles) == len(bf.INPUT_TILES)
+    assert (min(b.x0 for b in tiles) + max(b.x1 for b in tiles)) / 2 * bf.FULL_W == pytest.approx(command[0], abs=1e-3)   # centred under f(a_1)
+    assert 0 < command[1] - max(b.y1 for b in tiles) * fig.get_figheight() < 0.15   # and close under its arrow
+    assert texts.count("flow reversal") == 1 and texts.count("flow matching") == 1   # the schematic's two flows; the loops carry no key
+    assert not any("generation" in t or "flow step" in t for t in texts)
+    assert fig.get_figheight() < 2.8   # the two panels side by side (the first version is 4.33 in high)
+    for ax in fig.axes:   # every drawing inside the figure
+        x0, y0, x1, y1 = ax.get_position().extents
+        assert -1e-9 <= x0 < x1 <= 1 + 1e-9 and -1e-9 <= y0 < y1 <= 1 + 1e-9
+    bf.plt.close(fig)
+    bf.main(["--only", "fig1v2", "--out", str(tmp_path)])
+    assert (tmp_path / "fig1_method_v2.pdf").exists() and (tmp_path / "fig1_method_v2.png").exists()
+    assert not (tmp_path / "fig1_method.pdf").exists()   # the first version's file is left alone
+    assert set(json.loads((tmp_path / "stats.json").read_text())) == {"fig1v2"}
+
+
+def test_the_study_panels_take_the_session_as_the_unit_and_stack_every_outcome():
+    sessions = {("cursor_study", "p1", "study_short_U1", 1): [_trial("teleop", "hit"), _trial("teleop", "timeout"), _trial("mars", "hit")],
+                ("cursor_study", "p2", "study_T2_U1", 1): [_trial("teleop", "collision", "T2"), _trial("teleop", "hit", "T2"),
+                                                          _trial("mars", "hit", "T2"), _trial("mars", "wrong_target", "T2")],
+                ("cursor_study", "p3", "study_T3_U1", 1): [_trial("teleop", "collision", "T3")] * 2 + [_trial("mars", "hit", "T3")] * 2}
+    shares = bf.outcome_shares(sessions, ("T2", "T3"))   # the mean of the two sessions' own shares
+    assert shares["teleop"] == {"hit": 25.0, "collision": 75.0, "wrong_target": 0.0, "timeout": 0.0}
+    assert shares["mars"] == {"hit": 75.0, "collision": 0.0, "wrong_target": 25.0, "timeout": 0.0}
+    bf.paper_style()
+    fig = bf.plt.figure(figsize=(bf.FULL_W, 2))
+    outcomes = bf.draw_study_outcomes(fig, sessions, (0.1, 0.3, 0.5, 0.6))
+    assert set(outcomes) == {"T1", "T2", "T3"}   # a task nobody played keeps its slot and has no numbers
+    assert outcomes["T2"]["teleop"] == {"hit": 50.0, "collision": 50.0, "wrong_target": 0.0, "timeout": 0.0}
+    assert sum(p.get_height() for p in fig.axes[0].patches) == pytest.approx(600)   # six bars (two arms on three tasks), each to 100%
+    assert [t.get_text() for t in fig.axes[0].get_xticklabels()] == ["T1\nn = 1", "T2\nn = 1", "T3\nn = 1", "T4\nn = 0", "T5\nn = 0"]
+    over = lambda ax: [t for t in ax.texts if t.get_text().isdigit()]   # noqa: E731
+    assert [t.get_text() for t in over(fig.axes[0])] == ["50", "100", "50", "50", "0", "100"]   # each bar's success, and only it,
+    assert all(t.get_position()[1] > 100 and t.get_rotation() == 0 for t in over(fig.axes[0]))   # written over the bar
+    bf.draw_study_outcomes(fig, sessions, (0.7, 0.3, 0.2, 0.6))   # bars closer than two digits are wide: smaller numbers,
+    wide, narrow = over(fig.axes[0]), over(fig.axes[1])           # still upright on one line
+    assert len(narrow) == 6 and len({t.get_position()[1] for t in narrow}) == 1 and all(t.get_rotation() == 0 for t in narrow)
+    assert narrow[0].get_fontsize() < wide[0].get_fontsize()
+    bf.plt.close(fig)
 
 
 @pytest.mark.skipif(not (RESULTS / bf.LIBERO_RUNS).exists(), reason="no LIBERO study runs")

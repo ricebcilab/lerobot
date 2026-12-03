@@ -10,7 +10,7 @@ The manifest is rebuilt from the configs, never edited by hand:
 - study: every method of the study protocols (configs/study_T<t>_U<k>.yaml) in every cell: the
   policies (frozen and fine-tuned per task), the four users' modules and the vision task modules, so the protocols
   play and tune after a download;
-- grid: every method of the grid's sweep (configs/grid.yaml, Figure 3d's) in every cell: the frozen and the
+- grid: every method of the grid's sweep (configs/grid.yaml, Figure 2b's) in every cell: the frozen and the
   fine-tuned policies, the seed-0 user modules and vision task
   modules (adapters/cursor_sim/), and the user modules calibrated on the fine-tuned policies;
 - grid_seeds: the grid's training seeds 1-4, derived from each seed-0 module of the grid group by putting _s<k> in

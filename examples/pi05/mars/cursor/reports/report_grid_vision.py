@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-GRID_METHODS = {  # Figure 3d's arms, in the figure's order -> the run they come from
+GRID_METHODS = {  # Figure 2b's arms, in the figure's order -> the run they come from
     "teleop": "grid_vision", "ft_flow_control": "grid_vision", "ft_frs": "grid_vision", "mars_task": "grid_vision",
     "mars_user": "grid", "ft_mars_user": "grid_ft", "mars": "grid_vision",
 }
@@ -58,7 +58,7 @@ def cell_metric(runs: dict[int, dict], key: str, method: str, metric: str) -> li
 
 
 def grid_tables(runs: dict[str, dict[int, dict]]) -> dict:
-    """Per cell and per task, every Figure 3d arm's success and collision (mean over seeds; a task's over its users)."""
+    """Per cell and per task, every Figure 2b arm's success and collision (mean over seeds; a task's over its users)."""
     keys = sorted({k for r in runs.get("grid_vision", {}).values() for k in r["test"]} or
                   {k for r in runs.get("grid", {}).values() for k in r["test"]})
     cells, seeds_used = {}, {}
