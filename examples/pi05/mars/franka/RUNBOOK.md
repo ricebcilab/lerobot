@@ -73,6 +73,13 @@ JSON object with `"ok": true` and `checks` for `reset`, `second_reset`, `cameras
 - `"error": "internal: connection: recover failed: NetworkException: libfranka: TCP connection got
   interrupted."` — another process still holds the FCI (a leftover artoo, or the check above has not
   released it). Stop it, wait ~10 s, retry.
+- `"ok": false` with only `rate: false` (and `late_actions: 0`, both cameras fresh, and
+  `clean_exit: true`) is a measurement artifact, not a fault. `achieved_rate_hz` is
+  `n_ticks / (now - t0)` with `now` taken when the `spec` request is handled, so over the smoke's ten
+  ticks the client's decoding of the last observation lands in the denominator; the station's camera
+  grabs also run on its event loop, which is why `tick_jitter_ms` is a few ms. A genuine 15 Hz can
+  read ~14.4 here. The real cadence is what the longer `probe` hold reports; note both numbers in the
+  log and move on.
 
 ```bash
 # 1.4 the config artoo will serve
