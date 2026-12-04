@@ -96,8 +96,13 @@ def _steering() -> SimpleNamespace:
 
 @pytest.fixture
 def rig(monkeypatch):
-    """Fake devices and policy factories through the CLI's names; returns what was built and loaded."""
-    station = _Station()
+    """Fake devices and policy factories through the CLI's names; returns what was built and loaded.
+
+    ``open_station`` hands out a fresh ``_Station`` per call, so the reopen after an interrupted trial
+    is visible as a second station: ``stations[0]`` is the one the first trial ran on.
+    """
+    stations: list[_Station] = [_Station()]
+    opened = 0
     source = _Source()
     loaded: list[tuple[object, Path | None, object]] = []
     made: list[tuple[object, object]] = []
@@ -118,12 +123,27 @@ def rig(monkeypatch):
         composed.append((command, corrupted))
         return compose_arm(command, *args, corrupted=corrupted, **kwargs)
 
-    monkeypatch.setattr(cli, "C3poStation", lambda *args: station)
+    def open_station(config, dry_run=False):
+        nonlocal opened
+        if opened >= len(stations):
+            stations.append(_Station())
+        station = stations[opened]
+        opened += 1
+        return station
+
+    monkeypatch.setattr(cli, "open_station", open_station)
     monkeypatch.setattr(cli, "SpaceMouseSource", lambda **kwargs: source)
     monkeypatch.setattr(cli, "load_bundle", load)
     monkeypatch.setattr(cli, "make_steering", make)
     monkeypatch.setattr(cli, "compose_arm", compose)
-    return SimpleNamespace(station=station, source=source, loaded=loaded, made=made, composed=composed)
+    return SimpleNamespace(
+        stations=stations,
+        station=stations[0],
+        source=source,
+        loaded=loaded,
+        made=made,
+        composed=composed,
+    )
 
 
 def _operator(monkeypatch, *commands: str | BaseException) -> None:
@@ -402,11 +422,9 @@ def test_a_dry_run_preloads_the_fake_bundle_and_touches_no_checkpoint(tmp_path, 
 # ---------------------------------------------------------------- Ctrl-C and the endings
 
 
-def test_ctrl_c_stops_the_trial_prints_its_steps_and_the_next_command_runs(
-    tmp_path, rig, monkeypatch, capsys
-):
-    """Ctrl-C inside a run stops that trial only: the count is printed and the next command still runs
-    on the same loaded bundle."""
+def test_ctrl_c_reopens_the_station_and_the_next_command_runs(tmp_path, rig, monkeypatch, capsys):
+    """Ctrl-C inside a run stops that trial, prints its count, closes and reopens the station (an
+    interrupted step leaves threepio's connection desynced), and the next command runs on the new one."""
     rig.station.interrupt_after = 3
     path = _config(tmp_path)
     _operator(monkeypatch, "frs", "frs", "quit")
@@ -415,10 +433,13 @@ def test_ctrl_c_stops_the_trial_prints_its_steps_and_the_next_command_runs(
 
     out = capsys.readouterr().out
     assert "session: frs: stopped after 3 steps" in out
+    assert "session: station reopened after the interrupted trial" in out
     assert "session: frs: ran 10 steps" in out
-    assert len(rig.station.actions) == 3 + 10
+    assert len(rig.stations) == 2
+    first, second = rig.stations
+    assert len(first.actions) == 3 and first.closes == 1
+    assert len(second.actions) == 10 and second.closes == 1
     assert len(rig.loaded) == 1
-    assert rig.station.closes == 1
 
 
 def test_ctrl_c_at_the_prompt_does_not_exit_and_teleop_runs(tmp_path, rig, monkeypatch):
@@ -483,7 +504,7 @@ def test_a_failing_reset_is_one_stderr_line_and_the_next_trial_runs(tmp_path, ri
     def refuse_the_typed_reset() -> dict[str, np.ndarray]:
         calls.append(1)
         if len(calls) == 1:
-            raise ConnectionError("c3po: the station did not answer")
+            raise ConnectionError("threepio: the station did not answer")
         return original()
 
     monkeypatch.setattr(rig.station, "reset", refuse_the_typed_reset)
@@ -493,7 +514,7 @@ def test_a_failing_reset_is_one_stderr_line_and_the_next_trial_runs(tmp_path, ri
     assert _session(path, "--steps", "1") == 0
 
     error = capsys.readouterr().err
-    assert error.splitlines() == ["session: reset: ConnectionError: c3po: the station did not answer"]
+    assert error.splitlines() == ["session: reset: ConnectionError: threepio: the station did not answer"]
     assert len(rig.station.actions) == 1  # the teleop after the failure ran
 
 
@@ -682,7 +703,7 @@ def test_a_dry_run_session_builds_no_hardware_and_no_checkpoint(tmp_path, monkey
     def forbidden(*args, **kwargs):
         raise AssertionError("a dry run built a real object")
 
-    monkeypatch.setattr(cli, "C3poStation", forbidden)
+    monkeypatch.setattr(cli, "ThreepioStation", forbidden)
     monkeypatch.setattr(cli, "SpaceMouseSource", forbidden)
     monkeypatch.setattr(cli, "load_bundle", forbidden)
     path = _config(tmp_path)

@@ -25,9 +25,10 @@ whose table names a task checkpoint loads its own bundle on first use.
 A trial is exactly one :class:`loop.Loop` run, which resets the station at the start; ``--steps`` caps
 it, and without it the run lasts until the operator stops it. A ``reset`` line homes the arm at the
 prompt and prints the pose it returned. Ctrl-C inside a trial stops that trial and prints its step
-count; Ctrl-C at the prompt is a blank line, during a ``reset`` one line -- every trial resets the
-station itself, so an interrupted reset cannot corrupt the next trial, and the session's other Ctrl-C
-paths also keep it alive. EOF or ``quit``/``q`` exits 0 and closes the station and the source once.
+count, then the session closes and reopens the station: interrupting ``step`` leaves an unread
+observation on the threepio connection and every later request would fail. Ctrl-C at the prompt is a
+blank line, during a ``reset`` one line, and the session's other Ctrl-C paths also keep it alive. EOF
+or ``quit``/``q`` exits 0 and closes the station and the source once.
 
 A ``prompt <text>`` line changes the task text for the next trial, so the operator can retarget the
 VLA without paying the load again; the running trial is untouched (it reads the text when it starts),
@@ -97,13 +98,16 @@ def run(config: Config, options: Options) -> int:
             )
         source = stack.enter_context(closing(cli.open_source(config, options.dry_run)))
         cli.print_source(source)
-        station = stack.enter_context(closing(cli.open_station(config, options.dry_run)))
+        station = cli.open_station(config, options.dry_run)
         if options.dry_run:  # prepared for any line that asks for a noisy readout
             config = cli.dry_run_statistics(stack, config)
         session = _Session(config, options, station, source, options.prompt)
-        session.preload()
-        print(_header(options.prompt, options.corrupted), flush=True)
-        return session.read_commands()
+        try:
+            session.preload()
+            print(_header(options.prompt, options.corrupted), flush=True)
+            return session.read_commands()
+        finally:
+            session.close_station()
 
 
 class _Steps:
@@ -257,8 +261,26 @@ class _Session:
             )
         except KeyboardInterrupt:
             _report(typed.typed(), steps.count, stopped=True)
+            self._reopen_station()
         else:
             _report(typed.typed(), steps.count, stopped=False)
+
+    def _reopen_station(self) -> None:
+        """Close and reopen the station after an interrupted trial.
+
+        A Ctrl-C that lands inside ``step`` leaves one unread observation on the connection, and
+        threepio checks every ``request_seq``: without a drain, one unread observation makes every
+        later request fail. Reopening is cheaper than a desynced session.
+        """
+        with suppress(Exception):
+            self.station.close()
+        self.station = cli.open_station(self.config, self.options.dry_run)
+        print("session: station reopened after the interrupted trial", flush=True)
+
+    def close_station(self) -> None:
+        """Close the station in force (the reopened one, after an interrupted trial)."""
+        with suppress(Exception):
+            self.station.close()
 
     def _arm(self, typed: _TypedArm) -> cli.Arm:
         """The typed arm, composed on first use and cached: later trials reuse bundle and steering."""
