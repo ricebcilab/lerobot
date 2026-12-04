@@ -27,10 +27,9 @@ import argparse
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from diagnose import TimedStation, commanded_actions
 from jog_analysis import (
     ARM_DIMS,
     STEP_RADIANS,
@@ -41,6 +40,9 @@ from jog_analysis import (
 )
 from jog_print import format_table, reset_line, verdict
 from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from station import Station, StationManifest
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = EXAMPLE_DIR / "configs" / "franka.toml"
@@ -69,13 +71,58 @@ class RunData:
     aborted: str | None
 
 
-class Jogger:
-    """Sends one constant command per segment, paced by its own clock, and records the raw rows.
+class TimedStation:
+    """The station's timing proxy: one row per ``step`` call, delegating everything else.
 
-    The pace is not ``station.step``'s: it returns queued observations almost instantly when the client
-    is behind (the traces show 3-4 actions within 1 ms), so the jog sleeps to the next ``1 / rate``
-    boundary itself and reports the achieved rate. Only the jogged joint is nonzero; the gripper is 0.0
-    (open) and the other six joints are 0.0.
+    ``step`` records the send time, the receive time and the returned observation, so the trace can
+    separate the client's compute from the station's block without touching ``loop.py``. The station
+    owns the pace now: artoo holds each action to the next control tick, so a send's rate is the
+    station's, not the client's.
+    """
+
+    def __init__(self, station: Station, capacity: int) -> None:
+        self._station = station
+        arm = station.arm
+        self.t_send_s = np.full(capacity, np.nan)
+        self.t_recv_s = np.full(capacity, np.nan)
+        self.q_rad = np.full((capacity, ARM_DIMS), np.nan)
+        self.gripper_position = np.full((capacity, 1), np.nan)
+        self.count = 0
+        self._joint_key = f"{arm}/joint_position"
+        self._gripper_key = f"{arm}/gripper_position"
+
+    @property
+    def manifest(self) -> StationManifest:
+        return self._station.manifest
+
+    @property
+    def arm(self) -> str:
+        return self._station.arm
+
+    def reset(self) -> dict[str, NDArray]:
+        return self._station.reset()
+
+    def step(self, action8: NDArray) -> dict[str, NDArray]:
+        k = self.count
+        self.t_send_s[k] = time.perf_counter()
+        observation = self._station.step(action8)
+        self.t_recv_s[k] = time.perf_counter()
+        self.q_rad[k] = np.asarray(observation[self._joint_key], dtype=np.float64)
+        self.gripper_position[k] = np.asarray(observation[self._gripper_key], dtype=np.float64)
+        self.count = k + 1
+        return observation
+
+    def close(self) -> None:
+        self._station.close()
+
+    def cancel_episode(self) -> None:
+        self._station.cancel_episode()
+
+
+class Jogger:
+    """Sends one constant command per segment, paced by the station, and records the raw rows.
+
+    Only the jogged joint is nonzero; the gripper is 0.0 (open) and the other six joints are 0.0.
     """
 
     def __init__(self, station: TimedStation, plan: tuple[SegmentSpec, ...], spec: JogSpec) -> None:
@@ -92,11 +139,9 @@ class Jogger:
         sent, aborted = 0, None
         try:
             observation = self._station.reset()
-            start_s = time.perf_counter()
             for index, segment in enumerate(self._plan):
                 segment_start_rad = self._joint_rad(observation)
                 for _ in range(segment.steps):
-                    self._sleep_until(start_s + sent / self._spec.rate_hz)
                     action8 = self._action(segment)
                     observation = self._station.step(action8)
                     self._executed[sent] = action8
@@ -110,13 +155,6 @@ class Jogger:
         except KeyboardInterrupt:
             aborted = "Ctrl-C"
         return RunData(self._executed[:sent], self._segment[:sent], aborted)
-
-    @staticmethod
-    def _sleep_until(target_s: float) -> None:
-        """Sleep to the station's next boundary; a negative delay means the client is already late."""
-        delay_s = target_s - time.perf_counter()
-        if delay_s > 0:
-            time.sleep(delay_s)
 
     def _action(self, segment: SegmentSpec) -> NDArray:
         """The 8-wide action: the constant amplitude on the one joint, zeros elsewhere and at the gripper."""
@@ -232,7 +270,6 @@ def _trace(
 ) -> JogTrace:
     """Pair the station's timed observations with the actions and segment labels the jog sent."""
     sent = len(run.executed)
-    cmd_velocity, cmd_gripper = commanded_actions(run.executed, timed.arm)
     return JogTrace(
         tick=np.arange(sent),
         t_send_s=timed.t_send_s[:sent],
@@ -240,8 +277,8 @@ def _trace(
         q_rad=timed.q_rad[:sent],
         gripper_position=timed.gripper_position[:sent],
         executed=run.executed,
-        cmd_velocity=cmd_velocity,
-        cmd_gripper=cmd_gripper,
+        cmd_velocity=run.executed[:, :ARM_DIMS].copy(),
+        cmd_gripper=run.executed[:, ARM_DIMS : ARM_DIMS + 1].copy(),
         segment=run.segment,
         segments=plan,
         meta=meta,

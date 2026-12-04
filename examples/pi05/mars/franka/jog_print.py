@@ -1,7 +1,7 @@
 """Printing and verdicts for ``jog.py``: pure text over ``jog_analysis`` numbers.
 
-Kept apart from the measurements so each file fits the 300-line budget, exactly as ``diagnose_print``
-is kept from ``diagnose_report``. Nothing here touches a station or torch; every verdict sentence is
+Kept apart from the measurements so each file fits the 300-line budget. Nothing here touches a
+station or torch; every verdict sentence is
 built from the numbers printed above it and names the module constant it compares against.
 """
 
