@@ -1,11 +1,10 @@
 """The one control loop: one station step per action, per-chunk batches, readout, recording pattern.
 
-No c3po, no torch, no checkpoint: the station is ``station.FakeStation``, the bundle and the steering
+No threepio, no torch, no checkpoint: the station is ``station.FakeStation``, the bundle and the steering
 policy are counting fakes, and the command source is ``source.py``'s ``FakeSource``. The tests check the
 contract the composition root relies on — one ``station.step`` per action and none elsewhere, one
 ``bundle.prepare`` per chunk and one ``bundle.act`` per tick with the chunk's held command, the bridge's
-readout for a known deflection, the seeded corruption draws, the ``mars-f`` adapter sync, and c3po's
-documented recording episode pattern.
+readout for a known deflection, the seeded corruption draws, and the ``mars-f`` adapter sync.
 """
 
 from __future__ import annotations
@@ -27,7 +26,6 @@ from loop import Loop, TickHook
 from policy import STATION_DIMS, fake_bundle, teleop_action
 from scene import scene_images
 from source import FakeSource
-from statefiles import Recorder, load
 from station import SCENE_IMAGES, FakeStation, observation_batch
 
 EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples" / "pi05" / "mars" / "franka"
@@ -128,71 +126,6 @@ class _Adapter:
 
 def _steering() -> SimpleNamespace:
     return SimpleNamespace(adapter=_Adapter())
-
-
-class _ScriptedRecording:
-    """c3po's ``Recording`` flags, driven by ``(episode, tick, flag)`` entries the test writes.
-
-    ``advance`` is called after each station step and sets the named flag when the schedule matches;
-    ``clear`` is c3po's: it resets ``done``/``rerecord`` (never ``stop``) and starts the next episode.
-    """
-
-    def __init__(self, schedule) -> None:
-        self.schedule = list(schedule)
-        self.episode = 0
-        self.tick = 0
-        self.stop = self.done = self.rerecord = False
-        self.clears = 0
-
-    def advance(self) -> None:
-        self.tick += 1
-        for episode, tick, flag in self.schedule:
-            if episode == self.episode and tick == self.tick:
-                setattr(self, flag, True)
-
-    def clear(self) -> None:
-        self.clears += 1
-        self.done = self.rerecord = False
-        self.episode += 1
-        self.tick = 0
-
-    def __enter__(self) -> _ScriptedRecording:
-        return self
-
-    def __exit__(self, *exception) -> None:
-        pass
-
-
-class _RecordingStation(_Station):
-    """``_Station`` plus c3po's recording surface: ``record``, ``download`` and ``cancel_episode``."""
-
-    def __init__(self, observations, schedule) -> None:
-        super().__init__(observations)
-        self.schedule = list(schedule)
-        self.recording: _ScriptedRecording | None = None
-        self.record_names: list[str] = []
-        self.downloads: list[tuple[str, Path]] = []
-        self.cancels = 0
-
-    def record(self, name: str) -> _ScriptedRecording:
-        self.record_names.append(name)
-        self.recording = _ScriptedRecording(self.schedule)
-        return self.recording
-
-    def download(self, name: str, dest: Path) -> Path:
-        self.downloads.append((name, Path(dest)))
-        path = Path(dest) / name
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    def cancel_episode(self) -> None:
-        self.cancels += 1
-
-    def step(self, action):
-        observation = super().step(action)
-        if self.recording is not None:
-            self.recording.advance()
-        return observation
 
 
 TELEOP_STD = np.linspace(0.5, 4.0, STATION_DIMS)
@@ -663,38 +596,6 @@ def test_an_injected_observation_starts_the_episode_without_a_reset():
     assert not np.allclose(station.actions[0], teleop_action(_expected_served(DEFLECTION, JOINT), False))
 
 
-def test_an_injected_observation_starts_only_the_first_recorded_episode(tmp_path):
-    """``run_recording`` consumes ``initial_obs`` for the first episode -- no reset before it -- and
-    the later episodes reset as usual."""
-    station = _RecordingStation(_observations(), SCHEDULE)
-    injected_pose = JOINT + 0.1
-    injected = _observations(count=1, joint=injected_pose)[0]
-    loop = Loop(config=_config(), station=station, mode="teleop", source=FakeSource(deflection=DEFLECTION))
-
-    loop.run_recording(name="pilot", dest=tmp_path, prompt="pick", initial_obs=injected)
-
-    assert station.resets == 2  # three episodes; the first starts from the injected observation
-    np.testing.assert_allclose(
-        station.actions[0], teleop_action(_expected_served(DEFLECTION, injected_pose), False)
-    )
-
-
-def test_run_recording_calls_the_hook_once_per_step(tmp_path):
-    """The recording path takes the same hook: one call per control step, before each station step."""
-    calls = []
-    station = _RecordingStation(_observations(), schedule=[(0, 3, "stop")])
-    loop = Loop(
-        config=_config(),
-        station=station,
-        mode="teleop",
-        source=FakeSource(deflection=DEFLECTION),
-    )
-
-    loop.run_recording(name="pilot", dest=tmp_path, prompt="pick", on_tick=_hook(calls))
-
-    assert [call[0] for call in calls] == [0, 1, 2]
-
-
 # ---------------------------------------------------------------- the readout
 
 
@@ -900,16 +801,15 @@ def test_autonomous_draws_no_readout():
 # ---------------------------------------------------------------- mars-f's adapter sync
 
 
-def test_mars_f_follows_the_fixed_corruption_at_every_episode(tmp_path):
+def test_mars_f_follows_the_fixed_corruption_at_every_episode():
     """The 7x7 ``F`` of the episode goes into the steering policy's holder at each episode, so a
-    re-record (or a per-trial redraw) cannot leave a stale matrix behind."""
-    schedule = [(0, 1, "done"), (1, 1, "stop")]
+    per-trial redraw cannot leave a stale matrix behind."""
     config = _config(
         n_action_steps=1,
         readout=ReadoutConfig(corruption=SPEC, noise=0.0, seed=0),
         command=CommandConfig(q0=Q0),
     )
-    station = _RecordingStation(_observations(), schedule)
+    station = _Station(_observations())
     steering = _steering()
     loop = Loop(
         config=config,
@@ -921,7 +821,8 @@ def test_mars_f_follows_the_fixed_corruption_at_every_episode(tmp_path):
         adapter_from_corruption="corruption",
     )
 
-    loop.run_recording(name="mars_f", dest=tmp_path / "mars_f", prompt="pick")
+    loop.run(prompt="pick", max_steps=1)
+    loop.run(prompt="pick", max_steps=1)
 
     f7 = bridge.corruption_lift(bridge.matrix6_from_spec(SPEC), JOINT, TWIST_LENGTH)
     assert len(steering.adapter.matrices) == 2
@@ -963,29 +864,28 @@ def _expected_family_f7(family: dict, *, episode: int, seed: int) -> np.ndarray:
     return bridge.corruption_lift(matrix6, JOINT, TWIST_LENGTH)
 
 
-def test_a_random_family_redraws_the_adapter_per_episode_for_the_seed(tmp_path):
+def test_a_random_family_redraws_the_adapter_per_episode_for_the_seed():
     """A ``{random: ...}`` family draws its matrix at every episode from
     ``default_rng([readout.seed, episode])``: the same seed replays the sequence, and F changes."""
     family = {"random": {"scale": [0.5, 2.0], "rotation_deg": [0.0, 90.0]}}
-    schedule = [(0, 1, "done"), (1, 1, "done"), (2, 1, "stop")]
 
-    def matrices(seed: int, dest: Path) -> list[np.ndarray]:
-        station = _RecordingStation(_observations(), schedule)
+    def matrices(seed: int) -> list[np.ndarray]:
         steering = _steering()
         loop = Loop(
             config=_config(n_action_steps=1, readout=ReadoutConfig(corruption=family, noise=0.0, seed=seed)),
-            station=station,
+            station=_Station(_observations()),
             mode="steered",
             source=FakeSource(deflection=DEFLECTION),
             bundle=_CountingBundle(),
             steering=steering,
             adapter_from_corruption="corruption",
         )
-        loop.run_recording(name="random", dest=dest, prompt="pick")
+        for _ in range(3):
+            loop.run(prompt="pick", max_steps=1)
         return steering.adapter.matrices
 
-    first = matrices(5, tmp_path / "random_a")
-    replay = matrices(5, tmp_path / "random_b")
+    first = matrices(5)
+    replay = matrices(5)
     assert len(first) == 3
     for one, two in zip(first, replay, strict=True):
         np.testing.assert_array_equal(one, two)
@@ -1010,47 +910,6 @@ def test_mars_f_with_the_corruption_off_holds_the_identity():
     loop.run(prompt="pick", max_steps=1)
 
     np.testing.assert_allclose(steering.adapter.matrices[0], np.eye(ARM_DIMS))
-
-
-# ---------------------------------------------------------------- recording
-
-
-SCHEDULE = [(0, 2, "done"), (1, 1, "done"), (1, 1, "rerecord"), (2, 1, "stop")]
-"""Three episodes: the first ends done at tick 2, the second is re-recorded after tick 1, the third
-stops at tick 1 (``r`` alone does not end an episode: c3po's inner loop checks only done/stop)."""
-
-
-def test_run_recording_follows_c3pos_episode_pattern(tmp_path):
-    destination = tmp_path / "outputs" / "demos"
-    station = _RecordingStation(_observations(), SCHEDULE)
-    source = FakeSource(deflection=DEFLECTION)
-    loop = Loop(config=_config(), station=station, mode="teleop", source=source)
-
-    path = loop.run_recording(name="pilot", dest=destination, prompt="pick")
-
-    assert station.record_names == ["pilot"]
-    assert station.resets == 3  # reset once per episode, inside the recording context
-    assert station.steps == 4  # 2 + 1 + 1 ticks, one station step each
-    assert len(station.actions) == 4
-    assert source.reads == 4  # teleop reads the stick every tick
-    assert station.recording.clears == 3
-    assert station.cancels == 1  # the re-recorded episode is discarded
-    assert station.downloads == [("pilot", destination)]
-    assert path == destination / "pilot"
-    assert path.is_dir()
-    assert destination.is_dir()
-
-
-def test_run_recording_refuses_a_station_that_cannot_record(tmp_path):
-    """The recording surface is a declared port: a plain FakeStation has no ``record``/``download``,
-    so the loop says so instead of failing on a missing attribute mid-episode."""
-    station = _Station(_observations())
-    loop = Loop(config=_config(), station=station, mode="teleop", source=FakeSource(deflection=DEFLECTION))
-
-    with pytest.raises(ValueError, match="recording station"):
-        loop.run_recording(name="pilot", dest=tmp_path, prompt="pick")
-
-    assert station.steps == 0
 
 
 # ---------------------------------------------------------------- states recording
@@ -1206,88 +1065,6 @@ def test_the_actions_are_the_same_with_and_without_a_recorder(mode, tmp_path):
 
     assert len(recorder.calls) == 3  # boundaries at ticks 0, 3, 6
     assert len(without) == len(with_states) == 7
-    for one, two in zip(without, with_states, strict=True):
-        np.testing.assert_array_equal(one, two)
-
-
-def test_run_recording_records_every_episode_and_numbers_them_from_zero(tmp_path):
-    """The recording loop's episodes are 0-based and each restarts its ticks; the recorder sees the
-    boundaries of the episode the loop is in."""
-    schedule = [(0, 2, "done"), (1, 1, "stop")]
-    recorder = _Recorder()
-    station = _RecordingStation(_observations(), schedule)
-    loop = Loop(
-        config=_config(n_action_steps=1),
-        station=station,
-        mode="teleop",
-        source=FakeSource(deflection=DEFLECTION),
-    )
-
-    loop.run_recording(name="pilot", dest=tmp_path, prompt="pick", states=recorder)
-
-    assert [(call["episode"], call["tick"]) for call in recorder.calls] == [(0, 0), (0, 1), (1, 0)]
-    assert {call["mode"] for call in recorder.calls} == {"teleop"}
-    assert station.steps == 3
-
-
-RERECORD_SCHEDULE = [(0, 1, "done"), (0, 1, "rerecord"), (1, 1, "stop")]
-"""Two takes: the first ends re-recorded, the second stops. With ``n_action_steps = 1`` each take
-contributes one row at tick 0."""
-
-
-class _DropLog(Recorder):
-    """The real recorder, plus a log of every drop the loop asked it for."""
-
-    def __init__(self, meta: dict) -> None:
-        super().__init__(meta)
-        self.drops: list[tuple[int, int]] = []
-
-    def drop_episode(self, episode: int) -> int:
-        removed = super().drop_episode(episode)
-        self.drops.append((episode, removed))
-        return removed
-
-
-def test_a_re_recorded_take_leaves_no_states_behind(tmp_path):
-    """c3po's ``r`` discards the take's dataset; the recorder drops the same take's rows, so the saved
-    file holds only the takes the operator kept."""
-    recorder = _DropLog({"session": "test"})
-    station = _RecordingStation(_observations(), RERECORD_SCHEDULE)
-    loop = Loop(
-        config=_config(n_action_steps=1),
-        station=station,
-        mode="teleop",
-        source=FakeSource(deflection=DEFLECTION),
-    )
-
-    loop.run_recording(name="pilot", dest=tmp_path / "dropped", prompt="pick", states=recorder)
-
-    assert recorder.drops == [(0, 1)]  # the rejected first take's one boundary row
-    assert station.cancels == 1
-    arrays, _ = load(recorder.save(tmp_path / "states.npz"))
-    assert len(arrays["episode"]) == 1
-    assert arrays["episode"].tolist() == [1]  # only the kept take
-    assert arrays["tick"].tolist() == [0]
-
-
-def test_a_re_recorded_take_changes_no_actions(tmp_path):
-    """Dropping the rejected take's states is observation only: the actions are the same either way."""
-
-    def actions(states, dest) -> list[np.ndarray]:
-        station = _RecordingStation(_observations(), RERECORD_SCHEDULE)
-        loop = Loop(
-            config=_config(n_action_steps=1),
-            station=station,
-            mode="teleop",
-            source=FakeSource(deflection=DEFLECTION),
-        )
-        loop.run_recording(name="pilot", dest=dest, prompt="pick", states=states)
-        return station.actions
-
-    without = actions(None, tmp_path / "without")
-    with_states = actions(_DropLog({"session": "test"}), tmp_path / "with")
-
-    assert len(without) == len(with_states) == 2  # one action per take
     for one, two in zip(without, with_states, strict=True):
         np.testing.assert_array_equal(one, two)
 

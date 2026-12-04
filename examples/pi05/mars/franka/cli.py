@@ -2,7 +2,7 @@
 
 This is the only place real objects are built. ``--dry-run`` builds the fakes instead (a
 ``station.FakeStation`` of synthesized observations for the configured arm and camera feeds, a
-``source.FakeSource`` and ``policy.fake_bundle()``), never imports c3po or torch and never loads a
+``source.FakeSource`` and ``policy.fake_bundle()``), never imports threepio or torch and never loads a
 checkpoint; it always traces, so every action the loop would send is printed. It also needs no
 statistics asset: if ``[policy] stats`` is absent, a corrupted teleop's noise uses a generated
 stand-in std and the run says so (a real run still fails on the missing file).
@@ -10,10 +10,10 @@ stand-in std and the run says so (a real run still fails on the missing file).
 ``--record-states NAME`` keeps the chunk-boundary states a session visits, in
 ``<config.states.dir>/NAME/states.npz`` (``statefiles.Recorder``): the recorder is handed to the loop,
 which appends one pre-action row per chunk in every mode, and this module saves it after the run and
-prints its path and count. It composes with ``--record`` (the dataset and the states describe the same
-session) and every session command takes it; ``probe`` records nothing. The states' ``meta`` names the
-config path and its SHA-256, the policy and statistics paths, the station, the effective readout and a
-timestamp, so a collected file can be replayed against the config that produced it.
+prints its path and count. Every session command takes it; ``probe`` records nothing. The states'
+``meta`` names the config path and its SHA-256, the policy and statistics paths, the station, the
+effective readout and a timestamp, so a collected file can be replayed against the config that
+produced it.
 
 ``teleop`` is the operator alone (no bundle, no steering), ``autonomous`` the policy alone, and
 ``fc``/``frs``/``mars-f``/``mars-u``/``mars-t``/``mars`` read their ``[modes.<command>]`` table
@@ -37,8 +37,8 @@ config's ``[readout]`` with ``--corrupted``. Clean is the faithfulness baseline 
 corruption off, ``command.gain = "auto"`` resolves to 1.0, a clean teleop needs no statistics file at
 all, and each steering arm behaves as its algorithm claims before the corrupted condition is layered
 on. ``--corrupted`` selects ``[readout]`` unchanged. The loop owns the readout and prints what it
-resolves; this module only chooses the config. ``--record NAME`` switches to ``Loop.run_recording``
-and prints the dataset path it returns.
+resolves; this module only chooses the config. ``--record`` is refused at parse time: neodroid has no
+recording API yet (M4), and the archived ``mars-franka`` branch still has the old recorder.
 
 ``train-user`` and ``validate-user`` (DESIGN.md's Phase B) and ``train-task`` (Phase C) are the
 trainers and the offline validator, not sessions: they take ``--config`` and ``--prompt`` only and read
@@ -71,8 +71,8 @@ table), so a killed trial costs a prompt rather than a reload. ``--steps`` caps 
 with the session's), and Ctrl-C inside a trial stops that trial; Ctrl-C among the commands, and EOF,
 leave it. Its import is lazy like the study's, and it records nothing (``--record``/``--record-states``
 are refused). Ctrl-C is caught here, and only here, after the station and the source are closed; 130 is
-returned. A user-facing failure (config, composition, a missing device/asset, missing c3po) prints one
-line to stderr and exits 2; any other exception keeps its traceback, because that one is a bug.
+returned. A user-facing failure (config, composition, a missing device/asset, missing threepio) prints
+one line to stderr and exits 2; any other exception keeps its traceback, because that one is a bug.
 """
 
 from __future__ import annotations
@@ -106,7 +106,7 @@ from numpy.typing import NDArray
 from policy import fake_bundle, load_bundle, make_steering
 from source import FakeSource, SpaceMouseSource
 from statefiles import Recorder
-from station import C3poStation, FakeStation
+from station import FakeStation, ThreepioStation
 from stats import CHECKPOINT_WIDTH, STATION_DIMS
 
 EXAMPLE_DIR = Path(__file__).parent  # the shipped config and every relative asset path are beside cli.py
@@ -181,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:  # only here: the run has closed the station and the source on the way out
         print("\nmars-franka: interrupted", file=sys.stderr)
         return 130
-    except (ValueError, OSError, ImportError) as error:  # config, composition, missing device/asset/c3po
+    except (ValueError, OSError, ImportError) as error:  # config, composition, missing device/asset/client
         print(f"mars-franka: {error}", file=sys.stderr)
         return 2
 
@@ -204,7 +204,11 @@ def _parse_args(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpar
         help=f"the config file (default: {DEFAULT_CONFIG})",
     )
     parser.add_argument("--prompt", metavar="TEXT", help="the task text; required for the policy commands")
-    parser.add_argument("--record", metavar="NAME", help="record episodes as NAME and print the dataset path")
+    parser.add_argument(
+        "--record",
+        metavar="NAME",
+        help="refused: neodroid recording is M4; the archived mars-franka branch still has it",
+    )
     parser.add_argument(
         "--record-states",
         metavar="NAME",
@@ -217,7 +221,7 @@ def _parse_args(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpar
         "--dry-run",
         action="store_true",
         dest="dry_run",
-        help="fake station, source and bundle: no c3po, no torch, no checkpoint; every action traced",
+        help="fake station, source and bundle: no threepio, no torch, no checkpoint; every action traced",
     )
     parser.add_argument(
         "--corrupted",
@@ -252,6 +256,10 @@ def _check_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
     The prompt rule covers the fixed commands here; a generic ``[modes.<name>]`` name is checked once
     the config is read (``_check_command``), because only the file says whether it is a mode at all.
     """
+    if args.record is not None:
+        parser.error(
+            "--record: recording is not in neodroid yet (M4); the archived mars-franka branch still has it"
+        )
     if args.run is not None and args.command != "analyse":
         parser.error("--run is analyse only: it names the run directories the analysis reads")
     if args.out is not None and args.command != "analyse":
@@ -291,12 +299,12 @@ def _check_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> No
             "probe takes no --corrupted: it resolves the config's [readout] as the interface "
             "calibration and moves nothing"
         )
-    if args.command == "probe" and (args.record is not None or args.record_states is not None):
+    if args.command == "probe" and args.record_states is not None:
         parser.error("probe records nothing: it prints the station and checkpoint facts and moves nothing")
-    if args.command == "session" and (args.record is not None or args.record_states is not None):
+    if args.command == "session" and args.record_states is not None:
         parser.error(
-            "session records nothing: --record and --record-states collect one run; run the command "
-            "directly to collect one"
+            "session records nothing: --record-states collects one run; run the command directly to "
+            "collect one"
         )
 
 
@@ -498,7 +506,7 @@ def compose_arm(
 
 
 def _run(args: argparse.Namespace, config: Config) -> int:
-    """Build the command's objects, close the devices whichever way the run ends, and print the dataset."""
+    """Build the command's objects, close the devices whichever way the run ends, and drive one run."""
     arm = compose_arm(args.command, config, args.config, dry_run=args.dry_run, corrupted=args.corrupted)
     prompt = "" if args.prompt is None else args.prompt
     with ExitStack() as stack:
@@ -525,22 +533,12 @@ def _run(args: argparse.Namespace, config: Config) -> int:
             steering=arm.steering,
             adapter_from_corruption=arm.adapter_from_corruption,
         )
-        if args.record is not None:
-            path = loop.run_recording(
-                name=args.record,
-                dest=config.recording.dir,
-                prompt=prompt,
-                trace=args.trace,
-                states=states,
-            )
-            print(f"dataset: {path}", flush=True)
-        else:
-            loop.run(
-                prompt=prompt,
-                max_steps=args.steps,
-                trace=args.trace or args.dry_run,
-                states=states,
-            )
+        loop.run(
+            prompt=prompt,
+            max_steps=args.steps,
+            trace=args.trace or args.dry_run,
+            states=states,
+        )
         if states is not None:
             _save_states(states, config, args.record_states)
     return 0
@@ -673,14 +671,14 @@ def print_source(source: Any) -> None:
 
 
 def open_station(config: Config, dry_run: bool = False) -> Any:
-    """The station: the fake for a dry run, c3po otherwise (the single optional hardware dependency).
+    """The station: the fake for a dry run, threepio otherwise (the single optional hardware dependency).
 
     Public for the same reason as :func:`open_source`: a study resets one station for every trial of the
-    block, so it opens one.
+    block, so it opens one, and a session reopens one after an interrupted trial.
     """
     if dry_run:
         return FakeStation(_dry_observations(config), config.station.rate)
-    return C3poStation(config.station.host, config.station.port, config.station.rate)
+    return ThreepioStation(config.station.host, config.station.port, config.station.rate, config.station.arm)
 
 
 def _dry_observations(config: Config) -> list[dict[str, NDArray]]:

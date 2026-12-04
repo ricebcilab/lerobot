@@ -22,8 +22,8 @@ arm = "follower"
 rate = 15.0
 
 [cameras]
-exterior = "scene_zed"
-wrist = "wrist_zed"
+exterior = "observation/exterior_image_1_left"
+wrist = "observation/wrist_image_left"
 
 [policy]
 path = "lerobot/pi05_droid"
@@ -75,9 +75,6 @@ mode = "frs"
 adapter_user = "assets/user/u/user.pt"
 adapter_task = "assets/task/t/task.pt"
 
-[recording]
-dir = "outputs/mars_franka"
-
 [states]
 dir = "assets/states"
 
@@ -101,7 +98,8 @@ def test_the_shipped_schema_parses_to_the_documented_tree(tmp_path):
     cfg = _load(tmp_path, SHIPPED)
     assert cfg.station.host == "10.42.0.1" and cfg.station.port == 9090
     assert cfg.station.arm == "follower" and cfg.station.rate == 15.0
-    assert cfg.cameras.exterior == "scene_zed" and cfg.cameras.wrist == "wrist_zed"
+    assert cfg.cameras.exterior == "observation/exterior_image_1_left"
+    assert cfg.cameras.wrist == "observation/wrist_image_left"
     assert cfg.cameras.third is None  # absent: the third image key is omitted
     assert cfg.policy.path == "lerobot/pi05_droid" and cfg.policy.device == "cuda"
     assert cfg.policy.n_action_steps == 8 and cfg.policy.dtype == "bfloat16"
@@ -121,7 +119,6 @@ def test_the_shipped_schema_parses_to_the_documented_tree(tmp_path):
     assert cfg.modes["mars-t"].adapter_task == EXAMPLE_DIR / "assets/task/t/task.pt"
     assert cfg.modes["mars"].adapter_user == EXAMPLE_DIR / "assets/user/u/user.pt"
     assert cfg.modes["mars"].adapter_task == EXAMPLE_DIR / "assets/task/t/task.pt"
-    assert cfg.recording.dir == EXAMPLE_DIR / "outputs/mars_franka"
     assert cfg.states.dir == EXAMPLE_DIR / "assets/states"
     assert cfg.policy.stats == EXAMPLE_DIR / "assets/droid/norm_stats.json"
     assert cfg.study.arms == ("frs", "mars-t")
@@ -167,7 +164,6 @@ def test_the_modes_inherit_the_steering_defaults(tmp_path):
         ('[cameras]\nrealsense = "x"\n', "cameras", "realsense"),
         ('[modes.fc]\nmode = "flow_control"\ntaus = 8\n', "modes.fc", "taus"),
         ('[steering]\nmode = "frs"\n', "steering", "mode"),
-        ('[recording]\nout = "x"\n', "recording", "out"),
         ('[states]\nout = "x"\n', "states", "out"),
         ('[user]\nstates_dir = "x"\n', "user", "states_dir"),
         ("[task]\nepochs = 3\n", "task", "epochs"),
@@ -181,9 +177,11 @@ def test_an_unknown_key_names_its_section_and_key(tmp_path, text, where, key):
     assert where in str(error.value)
 
 
-def test_an_unknown_section_is_rejected(tmp_path):
-    with pytest.raises(ValueError, match="stations"):
-        _load(tmp_path, '[stations]\nhost = "10.42.0.1"\n')
+@pytest.mark.parametrize("section", ["stations", "recording"])
+def test_an_unknown_or_removed_section_is_rejected(section, tmp_path):
+    """``[recording]`` is gone with the n-droids recorder: the loader refuses it like an unknown one."""
+    with pytest.raises(ValueError, match=section):
+        _load(tmp_path, f'[{section}]\nhost = "10.42.0.1"\n')
 
 
 @pytest.mark.parametrize(
@@ -295,11 +293,11 @@ def test_relative_paths_resolve_against_the_example_and_absolute_paths_pass_thro
     cfg = _load(
         tmp_path,
         f'[policy]\nstats = "assets/droid/norm_stats.json"\n'
-        f'[recording]\ndir = "outputs/run"\n'
+        f'[states]\ndir = "outputs/run"\n'
         f'[modes.x]\nmode = "frs"\nadapter_user = "{absolute}"\n',
     )
     assert cfg.policy.stats == EXAMPLE_DIR / "assets/droid/norm_stats.json"
-    assert cfg.recording.dir == EXAMPLE_DIR / "outputs/run"
+    assert cfg.states.dir == EXAMPLE_DIR / "outputs/run"
     assert cfg.modes["x"].adapter_user == absolute
 
 

@@ -3,14 +3,14 @@
 The example is driven by a config file, so the file is the one place a station address, a camera
 key, a checkpoint, the operator's gains and the mode knobs are read. This module parses it with
 ``tomllib`` (standard library), rejects unknown keys, resolves the example's own relative paths,
-and refuses knob combinations a mode cannot read. It is torch-free and c3po-free so a config can be
+and refuses knob combinations a mode cannot read. It is torch-free and client-free so a config can be
 checked before a checkpoint, a camera or an arm is anywhere in sight.
 
 TOML has no ``null``: an absent key means "the built-in default", and the built-in defaults are the
 harmless ones (corruption off, no noise). The explicit offs are the strings ``corruption = "none"``
 (equivalent to the absent default, so a variant file can turn off what it inherits) and
 ``mode = "none"``. Relative paths (``policy.stats``, ``steering.adapter_user``/``adapter_task``,
-``recording.dir``, ``states.dir``, ``user.states``/``out``/``checkpoint``) resolve against this
+``states.dir``, ``user.states``/``out``/``checkpoint``) resolve against this
 example's directory, not the caller's working directory. Phase B's ``[user]`` and ``[training]``
 tables are the user-module trainer's knobs (DESIGN.md, "Phase B"); the ``null`` defaults there
 (``horizon``, ``step_rank``, ``correct_by``) are the absent key, since TOML cannot spell a null.
@@ -52,7 +52,6 @@ _SECTIONS = frozenset(
         "steering",
         "modes",
         "spacemouse",
-        "recording",
         "states",
         "user",
         "task",
@@ -61,7 +60,7 @@ _SECTIONS = frozenset(
     }
 )
 """The config file's sections: station, cameras, policy, command, readout, steering, modes,
-spacemouse, recording, states, user, task, training, study."""
+spacemouse, states, user, task, training, study."""
 
 _MODE_KNOBS = {
     "none": frozenset({"adapter_task"}),
@@ -173,11 +172,6 @@ class SteeringConfig:
     adapter_matrix: str | tuple[tuple[float, ...], ...] | None = None
     adapter_user: Path | None = None
     adapter_task: Path | None = None
-
-
-@dataclass(frozen=True)
-class RecordingConfig:
-    dir: Path = EXAMPLE_DIR / "outputs" / "mars_franka"
 
 
 @dataclass(frozen=True)
@@ -308,7 +302,6 @@ class Config:
     steering: SteeringConfig = field(default_factory=SteeringConfig)
     modes: Mapping[str, SteeringConfig] = field(default_factory=lambda: MappingProxyType({}))
     spacemouse: SpaceMouseConfig = field(default_factory=SpaceMouseConfig)
-    recording: RecordingConfig = field(default_factory=RecordingConfig)
     states: StatesConfig = field(default_factory=StatesConfig)
     user: UserConfig = field(default_factory=UserConfig)
     task: TaskConfig = field(default_factory=TaskConfig)
@@ -808,7 +801,6 @@ def load_config(path: str | Path) -> Config:
         steering=steering,
         modes=modes,
         spacemouse=_spacemouse(data.get("spacemouse", {})),
-        recording=_build(RecordingConfig, data.get("recording", {}), {"dir": _path}, "[recording]"),
         states=_build(StatesConfig, data.get("states", {}), {"dir": _path}, "[states]"),
         user=_user(data.get("user", {})),
         task=_task(data.get("task", {})),

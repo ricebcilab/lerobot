@@ -1,8 +1,8 @@
 """The command surface: argument rules, composition, the dry run, and the console-script shim.
 
-No c3po, no checkpoint, no SpaceMouse: the real-run tests replace ``cli.Loop``, ``C3poStation`` and
-``SpaceMouseSource`` (and ``load_bundle``/``make_steering`` for the policy commands) with recording
-fakes, and the ``--dry-run`` tests drive the real composition over ``FakeStation``/``FakeSource``/
+No threepio, no checkpoint, no SpaceMouse: the real-run tests replace ``cli.Loop``,
+``cli.ThreepioStation`` and ``SpaceMouseSource`` (and ``load_bundle``/``make_steering`` for the policy
+commands) with recording fakes, and the ``--dry-run`` tests drive the real composition over ``FakeStation``/``FakeSource``/
 ``fake_bundle``. The shim is tested through ``lerobot.scripts.mars_franka.main``, the closest thing to
 ``uv run mars-franka`` that does not need a reinstall.
 """
@@ -53,8 +53,8 @@ def _observations() -> list[dict]:
         {
             "follower/joint_position": np.zeros(7),
             "follower/gripper_position": np.zeros(1),
-            "scene_zed": np.zeros((8, 8, 3), dtype=np.uint8),
-            "wrist_zed": np.zeros((8, 8, 3), dtype=np.uint8),
+            "observation/exterior_image_1_left": np.zeros((8, 8, 3), dtype=np.uint8),
+            "observation/wrist_image_left": np.zeros((8, 8, 3), dtype=np.uint8),
         }
     ]
 
@@ -97,19 +97,13 @@ class _RecordingLoop:
         self.states.append(states)
         self.runs.append({"prompt": prompt, "max_steps": max_steps, "trace": trace})
 
-    def run_recording(self, *, name: str, dest: Path, prompt: str, trace: bool = False, states=None) -> Path:
-        self.states.append(states)
-        self.runs.append({"record": name, "dest": Path(dest), "prompt": prompt, "trace": trace})
-        return Path(dest) / name
 
+class _FakeThreepioStation:
+    """The real station's constructor and ``close``, without threepio."""
 
-class _FakeC3poStation:
-    """The real station's constructor and ``close``, without c3po."""
-
-    arm = "follower"
-
-    def __init__(self, host: str, port: int, rate: float) -> None:
-        self.init = (host, port, rate)
+    def __init__(self, host: str, port: int, rate: float, arm: str) -> None:
+        self.init = (host, port, rate, arm)
+        self.arm = arm
         self.closed = False
 
     def close(self) -> None:
@@ -132,7 +126,7 @@ def real_components(monkeypatch):
     """Replace the hardware and the loop; return the recording loop class."""
     _RecordingLoop.instances = []
     monkeypatch.setattr(cli, "Loop", _RecordingLoop)
-    monkeypatch.setattr(cli, "C3poStation", _FakeC3poStation)
+    monkeypatch.setattr(cli, "ThreepioStation", _FakeThreepioStation)
     monkeypatch.setattr(cli, "SpaceMouseSource", _FakeSpaceMouse)
     return _RecordingLoop
 
@@ -237,8 +231,8 @@ def _task_arm_config(config_dir: Path, command: str, *, task: Path, user: Path) 
 
 @pytest.fixture
 def fake_hardware(monkeypatch):
-    """The real loop over a fake station and a fake source: no c3po, no mouse, no faked loop."""
-    monkeypatch.setattr(cli, "C3poStation", lambda *args: RealFakeStation(_observations(), 15.0))
+    """The real loop over a fake station and a fake source: no threepio, no mouse, no faked loop."""
+    monkeypatch.setattr(cli, "ThreepioStation", lambda *args: RealFakeStation(_observations(), 15.0))
     monkeypatch.setattr(cli, "SpaceMouseSource", lambda **kwargs: FakeSource())
 
 
@@ -281,13 +275,26 @@ def test_session_requires_a_prompt(capsys):
     assert "--prompt is required for 'session'" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("flag", ["--record", "--record-states"])
-def test_session_takes_no_recording_flags(flag, capsys):
-    """A session runs many trials; recording names one run's output, so the session refuses the flags."""
+def test_session_takes_no_record_states_flag(capsys):
+    """A session runs many trials; --record-states names one run's output."""
     with pytest.raises(SystemExit) as exit:
-        cli.main(["session", "--config", str(SHIPPED), "--prompt", "pick", flag, "pilot"])
+        cli.main(["session", "--config", str(SHIPPED), "--prompt", "pick", "--record-states", "pilot"])
     assert exit.value.code == 2
     assert "session records nothing" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["autonomous", "session", "study", "train-user", "analyse", "probe"])
+def test_record_is_refused_with_the_m4_pointer(command, capsys):
+    """neodroid has no recording API: --record fails at parse time and names the archived branch."""
+    argv = [command, "--record", "pilot"]
+    if command in ("autonomous", "session", "study", "train-user"):
+        argv += ["--prompt", "pick"]
+    with pytest.raises(SystemExit) as exit:
+        cli.main(argv)
+    assert exit.value.code == 2
+    error = capsys.readouterr().err
+    assert "recording is not in neodroid yet (M4)" in error
+    assert "archived mars-franka branch still has it" in error
 
 
 def _all_arms_config(tmp_path: Path) -> Path:
@@ -405,9 +412,9 @@ def test_a_generic_mode_dispatches_exactly_like_a_steered_command(real_component
     assert loop.runs == [{"prompt": "pick", "max_steps": 1, "trace": False}]
 
 
-def test_probe_is_not_asked_to_record(capsys):
+def test_probe_is_not_asked_to_record_states(capsys):
     with pytest.raises(SystemExit) as exit:
-        cli.main(["probe", "--record", "pilot"])
+        cli.main(["probe", "--record-states", "pilot"])
     assert exit.value.code == 2
     assert "probe records nothing" in capsys.readouterr().err
 
@@ -419,7 +426,10 @@ def test_the_shipped_config_is_the_study_config():
     config = load_config(SHIPPED)
     assert (config.station.host, config.station.port) == ("10.42.0.1", 9090)
     assert (config.station.arm, config.station.rate) == ("follower", 15.0)
-    assert (config.cameras.exterior, config.cameras.wrist) == ("scene_zed", "wrist_zed")
+    assert (config.cameras.exterior, config.cameras.wrist) == (
+        "observation/exterior_image_1_left",
+        "observation/wrist_image_left",
+    )
     assert (config.policy.path, config.policy.device, config.policy.n_action_steps) == (
         "lerobot/pi05_droid",
         "cuda",
@@ -446,7 +456,6 @@ def test_the_shipped_config_is_the_study_config():
     assert config.spacemouse.sign == (1.0, 1.0, -1.0, 1.0, 1.0, -1.0)
     assert config.spacemouse.gain == (1.0, 1.0, 1.0, 1.0, 1.0, 1.5)
     assert config.spacemouse.path == ""  # the search: the receiver's numbering moves across boots
-    assert config.recording.dir == EXAMPLE_DIR / "outputs" / "mars_franka"
     # Phase B's tables: the study's calibration session and the trainer's loop
     assert config.user.states == EXAMPLE_DIR / "assets" / "states" / "pilot"
     assert config.user.out == EXAMPLE_DIR / "assets" / "user" / "rotz20"
@@ -507,7 +516,7 @@ def test_a_dry_run_builds_no_station_no_mouse_and_no_checkpoint(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("a dry run built a real object")
 
-    monkeypatch.setattr(cli, "C3poStation", forbidden)
+    monkeypatch.setattr(cli, "ThreepioStation", forbidden)
     monkeypatch.setattr(cli, "SpaceMouseSource", forbidden)
     monkeypatch.setattr(cli, "load_bundle", forbidden)
     assert cli.main(["fc", "--prompt", "pick", "--dry-run", "--steps", "3"]) == 0
@@ -550,14 +559,14 @@ def test_a_real_run_without_the_statistics_file_still_fails_naming_it(fake_hardw
     assert str(missing) in capsys.readouterr().err
 
 
-def test_the_command_surface_imports_without_torch_or_c3po():
+def test_the_command_surface_imports_without_torch_or_threepio():
     """A dry run must not need either, and imports neither Phase D command: cli's imports are the
     loop's, which are pure at module level; ``study``, ``analysis`` and ``session`` are imported by
     their handlers."""
     code = (
         "import sys, cli; "
         "assert 'torch' not in sys.modules, 'cli imported torch'; "
-        "assert 'c3po' not in sys.modules, 'cli imported c3po'; "
+        "assert 'threepio' not in sys.modules, 'cli imported threepio'; "
         "assert 'study' not in sys.modules, 'cli imported study'; "
         "assert 'analysis' not in sys.modules, 'cli imported analysis'; "
         "assert 'session' not in sys.modules, 'cli imported session'; "
@@ -841,7 +850,7 @@ def test_train_user_requires_a_prompt(capsys):
 @pytest.mark.parametrize("command", ["train-user", "validate-user"])
 @pytest.mark.parametrize(
     "flags",
-    [["--steps", "2"], ["--record", "pilot"], ["--record-states", "pilot"], ["--dry-run"], ["--trace"]],
+    [["--steps", "2"], ["--record-states", "pilot"], ["--dry-run"], ["--trace"]],
 )
 def test_the_user_commands_take_no_session_flags(command, flags, capsys):
     """``[user]`` names the trainer's and validator's input and output; a session flag has no meaning."""
@@ -969,7 +978,7 @@ def test_train_task_requires_a_prompt(capsys):
 
 @pytest.mark.parametrize(
     "flags",
-    [["--steps", "2"], ["--record", "pilot"], ["--record-states", "pilot"], ["--dry-run"], ["--trace"]],
+    [["--steps", "2"], ["--record-states", "pilot"], ["--dry-run"], ["--trace"]],
 )
 def test_train_task_takes_no_session_flags(flags, capsys):
     """``[task]`` names the trainer's input and output; a session flag has no meaning."""
@@ -1058,7 +1067,6 @@ def test_study_requires_a_prompt(capsys):
     "flags",
     [
         ["--steps", "2"],
-        ["--record", "pilot"],
         ["--record-states", "pilot"],
         ["--dry-run"],
         ["--trace"],
@@ -1144,11 +1152,11 @@ def test_study_hands_the_runner_its_condition(tmp_path, monkeypatch):
 
 
 def test_study_reports_a_missing_dependency_as_one_line(tmp_path, capsys):
-    """The runner opens the station before the block; without c3po that is one line, no traceback."""
+    """The runner opens the station before the block; without threepio that is one line, no traceback."""
     config_path = _study_config(tmp_path)
     assert cli.main(["study", "--config", str(config_path), "--prompt", "pick"]) == 2
     error = capsys.readouterr().err
-    assert "c3po" in error and "Traceback" not in error
+    assert "threepio" in error and "Traceback" not in error
     assert len(error.strip().splitlines()) == 1
 
 
@@ -1163,7 +1171,6 @@ def test_analyse_requires_a_run(capsys):
     "flags",
     [
         ["--steps", "2"],
-        ["--record", "pilot"],
         ["--record-states", "pilot"],
         ["--dry-run"],
         ["--trace"],
@@ -1240,7 +1247,7 @@ def test_the_config_flag_chooses_another_file(real_components, tmp_path, capsys)
     path = _write(tmp_path, '[station]\nhost = "127.0.0.1"\nport = 4242\nrate = 10.0\n')
     assert cli.main(["teleop", "--config", str(path), "--steps", "1"]) == 0
     loop = real_components.instances[-1]
-    assert loop.kwargs["station"].init == ("127.0.0.1", 4242, 10.0)
+    assert loop.kwargs["station"].init == ("127.0.0.1", 4242, 10.0, "follower")
     assert str(path) in capsys.readouterr().out  # the header names the file the session ran
 
 
@@ -1312,22 +1319,6 @@ def test_the_shipped_spacemouse_path_searches(real_components):
 def test_a_bad_spacemouse_table_is_refused(text, tmp_path, capsys):
     assert cli.main(["teleop", "--config", str(_write(tmp_path, text)), "--steps", "1"]) == 2
     assert "[spacemouse]" in capsys.readouterr().err
-
-
-# ---------------------------------------------------------------- recording
-
-
-def test_record_switches_to_run_recording_and_prints_the_dataset(real_components, capsys):
-    configured = load_config(SHIPPED)
-    assert cli.main(["teleop", "--config", str(SHIPPED), "--record", "pilot"]) == 0
-    run = real_components.instances[-1].runs[0]
-    assert run["record"] == "pilot" and run["dest"] == configured.recording.dir
-    assert str(configured.recording.dir / "pilot") in capsys.readouterr().out
-
-
-def test_record_needs_a_recording_station_so_a_dry_run_says_so(dry_station, capsys):
-    assert cli.main(["teleop", "--config", str(SHIPPED), "--dry-run", "--record", "pilot"]) == 2
-    assert "recording station" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------- the states flag
@@ -1434,14 +1425,6 @@ def test_record_states_hands_the_loop_a_recorder_and_saves_it_after_the_run(
     states_path = tmp_path / "states" / "pilot" / "states.npz"
     assert states_path.is_file()  # saved at exit, even with no rows from the fake loop
     assert f"states: {states_path} (0 states)" in capsys.readouterr().out
-
-
-def test_record_states_composes_with_record(real_components, tmp_path):
-    path = _states_config(tmp_path)
-    assert cli.main(["teleop", "--config", str(path), "--record", "pilot", "--record-states", "pilot"]) == 0
-    loop = real_components.instances[-1]
-    assert loop.runs[0]["record"] == "pilot"
-    assert isinstance(loop.states[0], Recorder)
 
 
 # ---------------------------------------------------------------- the console-script shim

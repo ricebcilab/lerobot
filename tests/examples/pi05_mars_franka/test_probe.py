@@ -3,8 +3,8 @@ with its (report id, byte length) pairs and both int16 triples, the SpaceMouse v
 device layouts, the configuration numbers, the steered-mode chunk timing, the lines-on-failure/
 traceback rules, and main reporting an absent station instead of crashing.
 
-No c3po, no torch, no checkpoint, no SpaceMouse. A fake station supplies the manifest that c3po's
-describe handshake would give, the tally is fed synthetic reports in the module's layout (the report
+No threepio, no torch, no checkpoint, no SpaceMouse. A fake station supplies the manifest that the
+neodroid welcome would give, the tally is fed synthetic reports in the module's layout (the report
 id, then three and six int16 counts), and main's hardware gates are patched, so every test is
 deterministic on a machine with a device and on one without.
 """
@@ -159,33 +159,49 @@ adapter_task = "assets/task/t/task.pt"
 """
 
 
+EXTERIOR = "observation/exterior_image_1_left"
+WRIST = "observation/wrist_image_left"
+
+SPEC = {
+    "control_rate_hz": 15.0,
+    "achieved_rate_hz": 14.97,
+    "tick_jitter_ms": 1.4,
+    "late_actions": 0,
+    "action_normalizations": 0,
+    "build": {"artoo": "0.1.0", "protocol": "1.0", "station_config": "test-v0"},
+}
+
+
 def _observation() -> dict[str, np.ndarray]:
-    """The reset observation c3po's describe-derived keys imply for the shipped config."""
+    """The reset observation the normalized port keys and the shipped camera feeds imply."""
     frame = np.full((8, 8, 3), 40, dtype=np.uint8)
     return {
         f"{ARM}/joint_position": np.zeros(7),
         f"{ARM}/gripper_position": np.zeros(1),
-        "scene_zed": frame.copy(),
-        "wrist_zed": frame.copy(),
+        EXTERIOR: frame.copy(),
+        WRIST: frame.copy(),
     }
 
 
-def _fake_station(*, action_keys=ACTION_KEYS, native: float = 15.0, command_mode: str = "joint_velocity"):
-    """A c3po Robot stand-in: the manifest c3po would build, and its read-only step(None)."""
-    raw = {
-        "station_model": "franka",
-        "api_version": "1.0",
-        "arms": [{"name": ARM, "command_mode": command_mode}],
-    }
-    robot = SimpleNamespace(
-        _manifest=raw,
-        joint_names={ARM: ["panda_joint1"]},
-        step=lambda action=None: {key: value.copy() for key, value in _observation().items()},
-    )
+def _fake_station(*, action_shape=(8,), native: float = 15.0, spec=SPEC, error=None):
+    """A ThreepioStation stand-in: the manifest, ``action_shape``, the read-only hold and ``spec()``."""
     manifest = StationManifest(
-        arms=(ARM,), cameras=("scene_zed", "wrist_zed"), action_keys=action_keys, control_rate=native
+        arms=(ARM,), cameras=(EXTERIOR, WRIST), action_keys=ACTION_KEYS, control_rate=native
     )
-    return SimpleNamespace(manifest=manifest, _robot=robot)
+
+    def station_spec():
+        if error is not None:
+            raise error
+        return spec
+
+    return SimpleNamespace(
+        manifest=manifest,
+        arm=ARM,
+        action_shape=action_shape,
+        step=lambda action=None: {key: value.copy() for key, value in _observation().items()},
+        spec=station_spec,
+        close=lambda: None,
+    )
 
 
 def _mouse_tally(node: str = "/dev/hidraw8") -> probe.Tally:
@@ -225,51 +241,52 @@ def _mouse_report(tally: probe.Tally, source=None, error=None, config=None, spac
 
 
 def test_the_station_report_names_the_manifest_and_checks_the_contract(monkeypatch):
-    """One reset, its keys/shapes/dtypes, the reset pose, the camera feeds, the hold window and the
-    two action keys: the facts the first teleop run depends on, each with a PASS/FAIL line."""
+    """One reset, its keys/shapes/dtypes, the reset pose, the camera feeds, the hold window, the
+    action shape and the station's spec: each with a PASS/FAIL or info line."""
     monkeypatch.setattr(probe, "HOLD_SECONDS", 0.01)
     lines, failures, unavailable = probe.station_section(
         load_config(SHIPPED), _fake_station(), _observation(), None
     )
     text = "\n".join(lines)
     assert unavailable is None and failures == 0, text
-    assert f"manifest: arms ['{ARM}'], cameras ['scene_zed', 'wrist_zed']" in text
+    assert f"manifest: arms ['{ARM}'], cameras ['{EXTERIOR}', '{WRIST}']" in text
     assert f"action keys {list(ACTION_KEYS)}, native rate 15 Hz" in text
     assert f"{ARM}/joint_position: (7,) float64" in text
     assert "reset pose q: [+0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000]" in text
-    assert "scene_zed: (8, 8, 3) uint8, mean 40.0/255" in text
+    assert f"{EXTERIOR}: (8, 8, 3) uint8, mean 40.0/255" in text
     assert "camera third: omitted" in text
     assert "[PASS] holds without a command: max |dq| 0.0000 rad" in text
-    assert f"[PASS] {ARM}/joint_velocity: joint velocities" in text
-    assert f"[PASS] {ARM}/gripper_position: gripper bit" in text
-    assert "[PASS] command mode: advertised 'joint_velocity'" in text
+    assert "[PASS] action shape: (8,)" in text
+    assert (
+        "spec: achieved 14.97 Hz, tick jitter 1.40 ms, late actions 0, action normalizations 0, "
+        "build 0.1.0 / protocol 1.0"
+    ) in text
 
 
-def test_the_contract_fails_a_missing_key_and_names_it(monkeypatch):
+def test_the_contract_fails_a_wrong_action_shape_and_a_low_rate(monkeypatch):
     monkeypatch.setattr(probe, "HOLD_SECONDS", 0.01)
-    station = _fake_station(action_keys=(f"{ARM}/gripper_position",), native=10.0)
+    station = _fake_station(action_shape=(7,), native=10.0)
     lines, failures, _ = probe.station_section(load_config(SHIPPED), station, _observation(), None)
     text = "\n".join(lines)
-    assert failures == 2  # the missing velocity key and the native rate below the requested 15 Hz
-    assert f"[FAIL] {ARM}/joint_velocity: not in action_keys ['{ARM}/gripper_position']" in text
+    assert failures == 2  # the action shape and the native rate below the requested 15 Hz
+    assert "[FAIL] action shape: (7,)" in text
     assert "[FAIL] rate: native 10 vs requested 15 Hz" in text
 
 
-def test_a_position_command_mode_is_refused(monkeypatch):
+def test_a_spec_that_raises_is_one_failed_check(monkeypatch):
     monkeypatch.setattr(probe, "HOLD_SECONDS", 0.01)
-    lines, failures, _ = probe.station_section(
-        load_config(SHIPPED), _fake_station(command_mode="joint_position"), _observation(), None
-    )
+    station = _fake_station(error=RuntimeError("spec unavailable"))
+    lines, failures, _ = probe.station_section(load_config(SHIPPED), station, _observation(), None)
     assert failures == 1
-    assert "[FAIL] command mode: advertised 'joint_position'" in "\n".join(lines)
+    assert "[FAIL] spec(): RuntimeError: spec unavailable" in "\n".join(lines)
 
 
 def test_an_absent_station_is_one_unavailable_line():
     lines, failures, unavailable = probe.station_section(
-        load_config(SHIPPED), None, None, ImportError("no c3po")
+        load_config(SHIPPED), None, None, ImportError("no threepio")
     )
-    assert unavailable == "ImportError: no c3po"
-    assert lines == ["[UNAVAILABLE] ImportError: no c3po"] and failures == 0
+    assert unavailable == "ImportError: no threepio"
+    assert lines == ["[UNAVAILABLE] ImportError: no threepio"] and failures == 0
 
 
 # ---------------------------------------------------------------- the raw-report tally
@@ -623,10 +640,12 @@ def test_the_lift_falls_back_to_the_station_reset_pose_when_q0_is_empty(tmp_path
 
 def test_an_unresolvable_corruption_is_reported_as_information_not_an_identity(tmp_path):
     path = _write(tmp_path, _config_text(q0="[]"))
-    lines, failures, _ = probe.configuration_section(load_config(path), path, None, ImportError("no c3po"))
+    lines, failures, _ = probe.configuration_section(
+        load_config(path), path, None, ImportError("no threepio")
+    )
     text = "\n".join(lines)
     assert failures == 0
-    assert "[INFO] q0: the reset pose is unavailable (ImportError: no c3po)" in text
+    assert "[INFO] q0: the reset pose is unavailable (ImportError: no threepio)" in text
     assert "[INFO] F7, gain: unresolved without q0" in text
     assert "F7 (7x7" not in text
 
@@ -706,7 +725,7 @@ def test_the_calibration_is_skipped_with_one_info_line_when_it_cannot_be_measure
     (tmp_path / "q0").mkdir()
     (tmp_path / "stats").mkdir()
     no_q0 = load_config(_write(tmp_path / "q0", _config_text(_shipped_stats_file(tmp_path), q0="[]")))
-    lines, _, _ = probe.configuration_section(no_q0, None, None, ImportError("no c3po"))
+    lines, _, _ = probe.configuration_section(no_q0, None, None, ImportError("no threepio"))
     text = "\n".join(lines)
     assert sum(line.startswith("[INFO] command calibration") for line in lines) == 1
     assert "no q0" in text and "command calibration at q0" not in text
@@ -735,25 +754,25 @@ def test_the_noise_floor_prints_as_off_when_the_readout_has_no_noise(tmp_path):
 
 def _patch_absent_hardware(monkeypatch):
     """The station, the hidraw enumeration and the CUDA gate all absent, as on a laptop."""
-    import station as station_module
+    import cli
 
-    def no_c3po(*args, **kwargs):
-        raise ImportError("c3po is not installed; from the lerobot checkout run `uv pip install -e ../c3po`")
+    def no_threepio(*args, **kwargs):
+        raise ImportError("threepio is not installed; build and install the neodroid client wheel")
 
-    monkeypatch.setattr(station_module, "C3poStation", no_c3po)
+    monkeypatch.setattr(cli, "ThreepioStation", no_threepio)
     monkeypatch.setattr(probe, "hidraw_nodes", lambda: [])
     monkeypatch.setattr(probe.shutil, "which", lambda name: None)
 
 
 def test_main_reports_an_unavailable_station_and_exits_non_zero(tmp_path, monkeypatch, capsys):
-    """No c3po here: the station section says unavailable and the probe continues, then exits non-zero."""
+    """No threepio here: the station section says unavailable and the probe continues, then exits non-zero."""
     path = _write(tmp_path, _config_text(q0="[]"))
     _patch_absent_hardware(monkeypatch)
     assert probe.main(["--config", str(path)]) == 1
     output = capsys.readouterr().out
     assert "=== 1/4 configuration ===" in output
     assert "=== 2/4 station ===" in output and "UNAVAILABLE" in output
-    assert "c3po is not installed" in output
+    assert "threepio is not installed" in output
     assert "=== 3/4 spacemouse ===" in output and "no /dev/hidraw* node" in output
     assert "=== 4/4 policy ===" in output
     assert "probe: 1/4 sections passed" in output
@@ -963,12 +982,12 @@ def test_an_unreadable_config_is_a_user_error(tmp_path, capsys):
     assert "mars-franka probe:" in capsys.readouterr().err
 
 
-def test_importing_the_probe_needs_neither_torch_nor_c3po_nor_lerobot():
+def test_importing_the_probe_needs_neither_torch_nor_threepio_nor_lerobot():
     """The hardware imports are lazy: a laptop (and this test suite) imports the probe without them."""
     code = (
         "import sys, probe; "
         "assert 'torch' not in sys.modules, 'probe imported torch'; "
-        "assert 'c3po' not in sys.modules, 'probe imported c3po'; "
+        "assert 'threepio' not in sys.modules, 'probe imported threepio'; "
         "assert 'lerobot' not in sys.modules, 'probe imported lerobot'; "
         "assert hasattr(probe, 'main') and hasattr(probe, '_tally')"
     )

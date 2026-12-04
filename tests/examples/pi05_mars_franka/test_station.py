@@ -1,14 +1,15 @@
-"""Properties of the station port: the manifest, the action dict, the observation batch, the fake.
+"""Properties of the station port: the manifest, the action, the observation batch, the fake.
 
-No torch and no c3po here. The manifest derivations are called directly on a stand-in object with
-the four c3po ``Robot`` attributes, because constructing ``C3poStation`` would need a station; the
-subprocess test pins that importing the module does not import c3po at all. The letterbox test
+No torch and no threepio here. The real station is constructed against a stub ``threepio`` module whose
+``Robot`` is a fake, because constructing ``ThreepioStation`` would otherwise need a station; the
+subprocess test pins that importing the module does not import threepio at all. The letterbox test
 checks aspect preservation against a frame whose content can only land where a letterbox puts it.
 """
 
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,21 +18,31 @@ import pytest
 from bridge import ARM_DIMS
 from station import (
     IMAGE_SIZE,
+    NEODROID_TIMEOUT_S,
     SCENE_IMAGES,
     STATE_DIMS,
-    C3poStation,
     FakeStation,
-    RecordingStation,
     StationManifest,
+    ThreepioStation,
     _manifest_from_observations,
-    _manifest_from_robot,
-    action_dict,
     observation_batch,
     resize_with_pad,
+    served_action,
 )
 
 CAMERAS = {"exterior": "scene_rgb", "wrist": "wrist_rgb"}
 """The config's camera role -> station feed mapping for a two-camera observation."""
+
+ARM = "follower"
+
+_ARM_OBSERVATION = {
+    "observation/joint_position": np.arange(ARM_DIMS, dtype=np.float32) / 10.0,
+    "observation/joint_velocity": np.zeros(ARM_DIMS, dtype=np.float32),
+    "observation/gripper_position": np.array([0.25], dtype=np.float32),
+    "observation/wrist_image_left": np.zeros((4, 4, 3), dtype=np.uint8),
+    "neodroid/tick": 0,
+}
+"""One threepio observation: the three arm-state keys, a camera and one ``neodroid/*`` diagnostic."""
 
 
 def _frame(height: int = 720, width: int = 1280) -> np.ndarray:
@@ -69,28 +80,192 @@ def _batch(obs: dict[str, np.ndarray], cameras: dict | None = None) -> dict:
     )
 
 
-# ---------------------------------------------------------------- the manifest
+# ---------------------------------------------------------------- the real station's client
 
 
-def test_the_manifest_from_a_robot_is_the_four_c3po_properties():
-    """The adapter boundary: c3po's four ``Robot`` properties become the frozen manifest."""
-    robot = SimpleNamespace(
-        arms=["follower"],
-        cameras=["front_rgb", "wrist_rgb"],
-        action_keys=["follower/joint_velocity", "follower/gripper_position"],
-        control_rate=15,
-    )
-    assert _manifest_from_robot(robot) == StationManifest(
-        arms=("follower",),
-        cameras=("front_rgb", "wrist_rgb"),
-        action_keys=("follower/joint_velocity", "follower/gripper_position"),
+class _FakeRobot:
+    """threepio's ``Robot`` as ``ThreepioStation`` uses it: a manifest, warnings and one session."""
+
+    instances: list["_FakeRobot"] = []
+
+    def __init__(self, host: str, port: int, rate: float, timeout: float) -> None:
+        self.init = (host, port, rate, timeout)
+        self.manifest = SimpleNamespace(
+            station="artoo",
+            rate_hz=15.0,
+            cameras={"observation/wrist_image_left": SimpleNamespace(width=320, height=180)},
+            action=SimpleNamespace(shape=(8,)),
+            build={"artoo": "0.1.0", "protocol": "1.0", "station_config": "test-v0"},
+        )
+        self._warnings: list[str] = []
+        self.warning_reads = 0
+        self.actions: list[np.ndarray | None] = []
+        self.observation = _ARM_OBSERVATION
+        self.closed = 0
+        type(self).instances.append(self)
+
+    @property
+    def control_rate(self) -> float:
+        return self.manifest.rate_hz
+
+    @property
+    def last_warnings(self) -> list[str]:
+        self.warning_reads += 1
+        warnings, self._warnings = self._warnings, []
+        return warnings
+
+    def reset(self) -> dict[str, np.ndarray]:
+        return {key: np.array(value, copy=True) for key, value in self.observation.items()}
+
+    def step(self, action=None) -> dict[str, np.ndarray]:
+        self.actions.append(None if action is None else np.array(action, copy=True))
+        self._warnings.append("late_action")
+        return {key: np.array(value, copy=True) for key, value in self.observation.items()}
+
+    def spec(self) -> dict:
+        return {
+            "control_rate_hz": 15.0,
+            "achieved_rate_hz": 14.97,
+            "late_actions": 1,
+            "action_normalizations": 0,
+            "tick_jitter_ms": 1.4,
+            "build": {"artoo": "0.1.0", "protocol": "1.0"},
+        }
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+@pytest.fixture
+def threepio(monkeypatch):
+    """A stub ``threepio`` module: ``ThreepioStation`` imports ``Robot`` from it inside ``__init__``."""
+    _FakeRobot.instances = []
+    module = types.ModuleType("threepio")
+    module.Robot = _FakeRobot
+    monkeypatch.setitem(sys.modules, "threepio", module)
+    return module
+
+
+def _station() -> ThreepioStation:
+    return ThreepioStation("10.42.0.1", 9090, 15.0, ARM)
+
+
+# ---------------------------------------------------------------- the real station
+
+
+def test_the_constructor_passes_host_port_rate_and_the_neodroid_timeout(threepio):
+    station = _station()
+    robot = _FakeRobot.instances[-1]
+    assert robot.init == ("10.42.0.1", 9090, 15.0, NEODROID_TIMEOUT_S)
+    assert station.arm == ARM
+
+
+def test_the_manifest_is_the_configured_arm_and_the_threepio_cameras(threepio):
+    """The port's camera names are whatever the station streams; the arm and its two keys are ours."""
+    assert _station().manifest == StationManifest(
+        arms=(ARM,),
+        cameras=("observation/wrist_image_left",),
+        action_keys=(f"{ARM}/joint_velocity", f"{ARM}/gripper_position"),
         control_rate=15.0,
     )
 
 
+def test_reset_normalizes_the_arm_state_and_leaves_cameras_and_diagnostics(threepio):
+    observation = _station().reset()
+    assert set(observation) == {
+        f"{ARM}/joint_position",
+        f"{ARM}/joint_velocity",
+        f"{ARM}/gripper_position",
+        "observation/wrist_image_left",
+        "neodroid/tick",
+    }
+    np.testing.assert_array_equal(
+        observation[f"{ARM}/joint_position"], _ARM_OBSERVATION["observation/joint_position"]
+    )
+    assert observation["observation/wrist_image_left"].shape == (4, 4, 3)
+    assert observation["neodroid/tick"] == 0
+
+
+def test_step_sends_the_served_action_and_returns_normalized_keys(threepio):
+    station = _station()
+    observation = station.step(np.array([2.0, -3.0, 0.5, -0.25, 1.0, -1.0, 0.0, 0.9]))
+    robot = _FakeRobot.instances[-1]
+    np.testing.assert_array_equal(robot.actions[-1], np.array([1.0, -1.0, 0.5, -0.25, 1.0, -1.0, 0.0, 0.9]))
+    assert f"{ARM}/joint_position" in observation
+
+
+def test_a_none_step_is_a_read_only_hold(threepio):
+    """The probe sends no action: ``step(None)`` forwards threepio's own hold."""
+    station = _station()
+    station.step(None)
+    assert _FakeRobot.instances[-1].actions == [None]
+
+
+def test_action_shape_and_spec_are_the_stations_own(threepio):
+    station = _station()
+    assert station.action_shape == (8,)
+    spec = station.spec()
+    assert spec["achieved_rate_hz"] == 14.97 and spec["build"]["artoo"] == "0.1.0"
+
+
+def test_warnings_are_drained_after_every_reset_and_step(threepio):
+    """``last_warnings`` grows one entry per late tick; reading it (which drains it) must happen."""
+    station = _station()
+    robot = _FakeRobot.instances[-1]
+    station.reset()
+    assert robot._warnings == [] and robot.warning_reads >= 1
+    station.step(np.zeros(ARM_DIMS + 1))
+    assert robot._warnings == [] and robot.warning_reads >= 2
+
+
+def test_the_hold_and_the_cancel_touch_nothing_else(threepio):
+    """neodroid records nothing: the port's cancel is a no-op, and close is the client's own."""
+    station = _station()
+    station.cancel_episode()
+    station.close()
+    robot = _FakeRobot.instances[-1]
+    assert robot.closed == 1 and robot.actions == []
+
+
+def test_a_missing_client_names_the_install_step(monkeypatch):
+    monkeypatch.setitem(sys.modules, "threepio", None)
+    with pytest.raises(ImportError, match="threepio is not installed") as error:
+        _station()
+    assert "pip install" in str(error.value) and "neodroid-threepio" in str(error.value)
+
+
+# ---------------------------------------------------------------- served_action
+
+
+def test_served_action_clips_joints_and_keeps_the_gripper_continuous():
+    """The old stack binarized the gripper; neodroid's action is the position itself."""
+    served = served_action(np.array([2.0, -3.0, 0.5, -0.25, 1.0, -1.0, 0.0, 0.9]))
+    np.testing.assert_array_equal(served, np.array([1.0, -1.0, 0.5, -0.25, 1.0, -1.0, 0.0, 0.9]))
+    assert served.dtype == np.float64
+
+
+@pytest.mark.parametrize(
+    ("gripper", "expected"), [(0.0, 0.0), (0.5, 0.5), (0.25, 0.25), (1.0, 1.0), (1.7, 1.0), (-0.3, 0.0)]
+)
+def test_served_action_clips_the_gripper_into_zero_one_but_does_not_binarize(gripper, expected):
+    served = served_action(np.array([0, 0, 0, 0, 0, 0, 0, gripper], dtype=np.float64))
+    assert served[ARM_DIMS] == expected
+
+
+@pytest.mark.parametrize(
+    "action", [np.zeros(ARM_DIMS), np.zeros(ARM_DIMS + 2), np.zeros((1, ARM_DIMS + 1))], ids=["7", "9", "2d"]
+)
+def test_served_action_rejects_a_wrong_width(action):
+    with pytest.raises(ValueError, match=r"action8 must be \(8,\)"):
+        served_action(action)
+
+
+# ---------------------------------------------------------------- the fake's manifest
+
+
 def test_the_manifest_from_observations_orders_arms_and_actions():
     """The fake's manifest: arms in observation order, the remaining keys as cameras, action keys
-    ``joint_velocity`` then ``gripper_position`` per arm (what ``action_dict`` writes)."""
+    ``joint_velocity`` then ``gripper_position`` per arm (the station's action is exactly this pair)."""
     obs = {
         "left_follower/joint_position": np.zeros(ARM_DIMS),
         "right_follower/joint_position": np.zeros(ARM_DIMS),
@@ -288,36 +463,6 @@ def test_a_wrong_shape_gripper_position_raises_naming_it():
         _batch(obs)
 
 
-# ---------------------------------------------------------------- the action dict
-
-
-def test_action_dict_clips_the_joints_and_binarizes_the_gripper():
-    received = action_dict(np.array([2.0, -3.0, 0.5, -0.25, 1.0, -1.0, 0.0, 0.9]), "follower")
-    assert set(received) == {"follower/joint_velocity", "follower/gripper_position"}
-    np.testing.assert_array_equal(
-        received["follower/joint_velocity"], np.array([1.0, -1.0, 0.5, -0.25, 1.0, -1.0, 0.0])
-    )
-    assert received["follower/gripper_position"].shape == (1,)
-    assert received["follower/gripper_position"][0] == 1.0
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"), [(0.5, 0.0), (0.5000001, 1.0), (1.0, 1.0), (0.0, 0.0), (-0.5, 0.0)]
-)
-def test_the_gripper_binarizes_strictly_above_half(value, expected):
-    """The Robotiq takes a position, so the policy's continuous gripper dim becomes open or shut."""
-    received = action_dict(np.array([0, 0, 0, 0, 0, 0, 0, value], dtype=np.float64), "follower")
-    assert received["follower/gripper_position"][0] == expected
-
-
-@pytest.mark.parametrize(
-    "action", [np.zeros(ARM_DIMS), np.zeros(ARM_DIMS + 2), np.zeros((1, ARM_DIMS + 1))], ids=["7", "9", "2d"]
-)
-def test_action_dict_rejects_a_wrong_width(action):
-    with pytest.raises(ValueError, match=r"action8 must be \(8,\)"):
-        action_dict(action, "follower")
-
-
 # ---------------------------------------------------------------- the fake station
 
 
@@ -348,7 +493,7 @@ def test_the_fake_records_only_the_actions_it_was_sent():
     station.reset()
     actions = [np.arange(ARM_DIMS + 1, dtype=np.float64) + index for index in range(3)]
     station.step(actions[0])
-    station.step(None)  # a read-only step, as c3po's step(None) is
+    station.step(None)  # a read-only step, the same hold ThreepioStation.step(None) sends
     station.step(actions[1])
     station.step(actions[2])
     assert len(station.actions) == 3
@@ -372,38 +517,14 @@ def test_the_fake_rejects_a_wrong_width_action():
         station.step(np.zeros(ARM_DIMS))
 
 
-# ---------------------------------------------------------------- the recording contract
-
-
-def test_only_a_station_with_record_and_download_is_a_recording_station():
-    """``Loop.run_recording`` reads the recording surface through ``station.RecordingStation``: the
-    real station is one, the fake records nothing and is not."""
-    assert not isinstance(FakeStation(_canned(1), rate=15.0), RecordingStation)
-
-    station = object.__new__(C3poStation)
-    station._manifest = StationManifest(
-        arms=("follower",), cameras=("front_rgb",), action_keys=(), control_rate=15.0
-    )
-    assert isinstance(station, RecordingStation)
-
-
 def test_the_fake_station_has_nothing_to_cancel():
-    """c3po's recording loop cancels a re-recorded episode; a station that records nothing no-ops."""
+    """Neodroid has no recording API, so the port's cancel is a no-op on every station."""
     station = FakeStation(_canned(2), rate=15.0)
     station.reset()
     station.cancel_episode()
     assert station.actions == []
     station.step(np.zeros(ARM_DIMS + 1))
     assert len(station.actions) == 1
-
-
-def test_c3po_station_forwards_cancel_episode_to_its_robot():
-    """The port's cancel is c3po's ``robot.cancel_episode()`` (no c3po: the robot is a stub)."""
-    calls = []
-    station = object.__new__(C3poStation)
-    station._robot = SimpleNamespace(cancel_episode=lambda: calls.append(True))
-    station.cancel_episode()
-    assert calls == [True]
 
 
 # ---------------------------------------------------------------- the boundaries
@@ -440,13 +561,14 @@ def test_resize_with_pad_accepts_only_an_rgb_uint8_frame(frame):
         resize_with_pad(frame)
 
 
-def test_the_module_imports_without_c3po():
-    """c3po is optional: it is imported inside ``C3poStation.__init__``, never at module level."""
+def test_the_module_imports_without_threepio_or_torch():
+    """threepio is optional: it is imported inside ``ThreepioStation.__init__``, never at module level."""
     example_dir = str(Path(__file__).resolve().parents[3] / "examples" / "pi05" / "mars" / "franka")
     code = (
         "import sys, station; "
-        "assert 'c3po' not in sys.modules, 'station imported c3po at module level'; "
-        "assert hasattr(station, 'C3poStation')"
+        "assert 'threepio' not in sys.modules, 'station imported threepio at module level'; "
+        "assert 'torch' not in sys.modules, 'station imported torch'; "
+        "assert hasattr(station, 'ThreepioStation') and hasattr(station, 'served_action')"
     )
     subprocess.run(
         [sys.executable, "-c", code],

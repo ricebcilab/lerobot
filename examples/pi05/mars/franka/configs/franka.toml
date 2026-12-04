@@ -11,8 +11,8 @@ arm = "follower"
 rate = 15.0 # the checkpoint's action rate: one served action per control step
 
 [cameras]
-exterior = "scene_zed"
-wrist = "wrist_zed"
+exterior = "observation/exterior_image_1_left"
+wrist = "observation/wrist_image_left"
 # third = ...   # absent: the third image key is omitted (the model fills it with a zero mask)
 
 [policy]
@@ -122,9 +122,6 @@ gain = [1, 1, 1, 1, 1, 1.5] # per-channel sensitivity, applied after the sign: t
 # offset after the bounded wait; the run header says which happened. The probe prints the offset each
 # session. false reads it untared.
 tare = true
-
-[recording]
-dir = "outputs/mars_franka" # relative to examples/pi05/mars/franka/
 
 [states]
 # Where `--record-states NAME` writes: assets/states/NAME/states.npz (Phase B's state collection).

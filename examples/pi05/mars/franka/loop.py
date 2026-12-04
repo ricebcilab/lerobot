@@ -1,6 +1,6 @@
 """The one control loop: the station's clock, the operator's readout, the policy's action.
 
-c3po owns the clock. One iteration sends one action with ``station.step(action8)``, which blocks
+The station owns the clock. One iteration sends one action with ``station.step(action8)``, which blocks
 until the station's next observation; nothing here measures time (no ``time.sleep``, no timers, no
 tick counters beyond the action index, no resent actions). The station is asked for the checkpoint's
 own 15 Hz, so one shipped action per control step is one trained control step.
@@ -32,7 +32,7 @@ an executed length ``L - skip >= skip``, i.e. ``L >= 2 d``, so the async variant
 checkpoint's full 15-action chunk; the synchronous path stays the default.
 
 The chunk boundary is also where a ``statefiles.Recorder`` gets its rows when one is passed to
-``run``/``run_recording``: once per chunk in every mode, teleop included, the raw batch (the
+``run``: once per chunk in every mode, teleop included, the raw batch (the
 pre-processor's input), the boundary's joint positions and gripper, the deflection in force and the
 served command in force are handed over *before* the action is computed. Recording is observation
 only -- it draws no noise and reads no device a second time -- so a run sends the same actions with
@@ -48,11 +48,9 @@ per-trial redraw would otherwise leave stale.
 ``trace`` prints one flushed line per tick: tick, mode, the served command, the action, the joint
 positions and the gripper bit (``-`` in the shared modes: the gripper there is the policy's). The
 joint positions are the observation the action was computed from, i.e. the state *before* that row's
-action. ``run`` catches nothing: Ctrl-C propagates and the caller closes the station. ``run_recording`` follows c3po's documented ``recording()`` pattern (``n``/``r``/
-``q`` flags, ``cancel_episode``), downloads the dataset before the caller closes the station, and
-returns its local path.
+action. ``run`` catches nothing: Ctrl-C propagates and the caller closes the station.
 
-``run``/``run_recording`` take the study's ``on_tick`` hook: called once per control step, before
+``run`` takes the study's ``on_tick`` hook: called once per control step, before
 ``station.step``, as ``on_tick(tick, action8, plan8, served7, q7)`` -- the executed action, the base
 policy's own chunk step for the tick (``Bundle.plan8``; None under teleop), the served command (None
 under ``autonomous``) and the joint positions the action was computed from. Without a hook the loop is
@@ -65,7 +63,6 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import bridge
@@ -77,7 +74,7 @@ from prefetch import Chunk, Prefetcher
 from readout import ADAPTER_SOURCES, Readout, resolve
 from scene import scene_images
 from source import DeflectionSource
-from station import RecordingStation, observation_batch
+from station import observation_batch
 from stats import action_std
 
 if TYPE_CHECKING:
@@ -156,8 +153,8 @@ class Loop:
         self._next_prefetch_tick: int | None = None  # when the schedule starts the next compute
         self._pending_deflection: NDArray | None = None  # the pending chunk's command deflection
         self._warned_overrun = False  # the schedule has already said the compute does not fit
-        self._states: Recorder | None = None  # the caller's recorder, set by run/run_recording
-        self._on_tick: TickHook | None = None  # the caller's per-tick hook, set by run/run_recording
+        self._states: Recorder | None = None  # the caller's recorder, set by run
+        self._on_tick: TickHook | None = None  # the caller's per-tick hook, set by run
 
     # ------------------------------------------------------------ the run
 
@@ -177,7 +174,7 @@ class Loop:
         positions are the observation that tick's action was computed from, i.e. the state *before*
         the action. ``states`` is an optional ``statefiles.Recorder``: one pre-action state row is
         appended at every chunk boundary (``_record``), in every mode. The loop never saves it -- the
-        CLI does, like the dataset download -- so an interrupted run writes no partial file.
+        CLI does -- so an interrupted run writes no partial file.
         ``on_tick`` is the study's per-tick hook, called once per control step before ``station.step``
         as ``on_tick(tick, action8, plan8, served7, q7)``: the action being sent, the base policy's own
         chunk step for it (``Bundle.plan8``; None under teleop), the served command (None under
@@ -199,60 +196,6 @@ class Loop:
             while max_steps is None or tick < max_steps:
                 obs = self._station.step(self._tick(obs, prompt=prompt, tick=tick, trace=trace))
                 tick += 1
-        finally:
-            self._end_prefetch()  # the worker is the loop's to end, even on Ctrl-C or an error
-
-    def run_recording(
-        self,
-        *,
-        name: str,
-        dest: Path,
-        prompt: str,
-        trace: bool = False,
-        states: Recorder | None = None,
-        on_tick: TickHook | None = None,
-        initial_obs: dict[str, NDArray] | None = None,
-    ) -> Path:
-        """Record episodes with c3po's keyboard flags, download the dataset, return its local path.
-
-        The station must be a ``station.RecordingStation`` (``C3poStation``): this raises rather than
-        hoping for ``record``/``download`` on whatever it was given. c3po's documented ``recording()``
-        pattern: ``q`` stops, ``n`` ends an episode, ``r`` discards the episode that just ended
-        (``station.cancel_episode()``) before it is re-recorded. ``dest`` is created if absent; the
-        returned path is the station's (``dest / name`` for c3po). ``states`` is the same optional
-        recorder ``run`` takes; it collects rows from every episode, and a ``r`` re-record retracts the
-        discarded take's rows (``Recorder.drop_episode``) together with c3po's dataset cancel, so only
-        takes the operator kept reach the file. ``on_tick`` is ``run``'s per-tick hook, called the same
-        way in every episode. ``initial_obs`` is ``run``'s injected first observation: it starts the
-        first episode without a reset and is not reused, so the later episodes reset as usual.
-        """
-        station = self._station
-        if not isinstance(station, RecordingStation):
-            raise ValueError(
-                "run_recording needs a recording station (station.RecordingStation: record/download, "
-                f"C3poStation); got {type(station).__name__}, which records nothing"
-            )
-        destination = Path(dest)
-        destination.mkdir(parents=True, exist_ok=True)
-        self._states = states
-        self._on_tick = on_tick
-        initial = initial_obs  # consumed by the first episode; later episodes reset as usual
-        try:
-            with station.record(name) as rec:
-                while not rec.stop:
-                    obs = station.reset() if initial is None else initial
-                    initial = None
-                    self._begin_episode(obs)
-                    tick = 0
-                    while not rec.stop and not rec.done:
-                        obs = station.step(self._tick(obs, prompt=prompt, tick=tick, trace=trace))
-                        tick += 1
-                    if rec.rerecord:
-                        station.cancel_episode()  # c3po discards the take's dataset ...
-                        if self._states is not None:
-                            self._states.drop_episode(self._episode - 1)  # ... and its states
-                    rec.clear()
-            return station.download(name, destination)
         finally:
             self._end_prefetch()  # the worker is the loop's to end, even on Ctrl-C or an error
 

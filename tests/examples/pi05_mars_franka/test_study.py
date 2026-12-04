@@ -181,7 +181,7 @@ def rig(monkeypatch):
         steerings.append(steering)
         return steering
 
-    monkeypatch.setattr(cli, "C3poStation", lambda *args: station)
+    monkeypatch.setattr(cli, "ThreepioStation", lambda *args: station)
     monkeypatch.setattr(cli, "SpaceMouseSource", lambda **kwargs: FakeSource(deflection=DEFLECTION))
     monkeypatch.setattr(cli, "load_bundle", load)
     monkeypatch.setattr(cli, "make_steering", make)
@@ -502,7 +502,7 @@ def test_a_trial_resets_once_and_its_digest_is_the_scene_the_first_action_saw(tm
     """One reset per trial, and the record's ``q0``/``scene_hash`` are that observation: the digest is
     the scene the trial's first action was computed on, which a second ``reset()`` could change."""
     station = _ChangingStation()
-    monkeypatch.setattr(cli, "C3poStation", lambda *args: station)
+    monkeypatch.setattr(cli, "ThreepioStation", lambda *args: station)
     path = _config(tmp_path, ["autonomous", "frs"], trials=1, max_steps=2)
     _operator(monkeypatch, "y", "y")
 

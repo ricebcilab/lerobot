@@ -298,7 +298,7 @@ def configuration_section(
 def station_section(
     config: Config, station, observation, reset_error, lines: list[str] | None = None
 ) -> Report:
-    """The station: manifest, rates, one reset, the camera feeds, a held second, the action contract."""
+    """The station: manifest, rates, one reset, the camera feeds, a held second, action shape and spec."""
     if station is None:
         reason = _error(reset_error) if reset_error is not None else "the station is not available"
         return _unavailable([] if lines is None else lines, reason)
@@ -306,8 +306,6 @@ def station_section(
     failures = 0
     hi = lines.append
     m, cfg = station.manifest, config.station
-    robot = getattr(station, "_robot", None)
-    raw = getattr(robot, "_manifest", None) or {}
     hi(
         f"manifest: arms {list(m.arms) or 'none'}, cameras {list(m.cameras) or 'none'}, "
         f"action keys {list(m.action_keys) or 'none'}, native rate {m.control_rate:g} Hz"
@@ -348,7 +346,7 @@ def station_section(
             started = time.monotonic()
             pose, steps = start, 0
             while (elapsed := time.monotonic() - started) < HOLD_SECONDS:
-                pose = bridge.nominal_pose(robot.step(None), arm)
+                pose = bridge.nominal_pose(station.step(None), arm)
                 steps += 1
         except Exception as error:
             failures += _check(lines, False, "step(None)", _error(error))
@@ -356,20 +354,36 @@ def station_section(
             delta = np.abs(pose - start)
             detail = f"max |dq| {delta.max():.4f} rad over {elapsed:.2f} s, {steps} steps"
             failures += _check(lines, delta.max() <= HOLD_TOLERANCE_RAD, "holds without a command", detail)
-    entry = next((item for item in raw.get("arms", []) if item.get("name") == arm), {})
-    keys = list(m.action_keys)
-    contract = ((f"{arm}/joint_velocity", "joint velocities"), (f"{arm}/gripper_position", "gripper bit"))
-    for key, what in contract:
-        passed = key in keys
-        detail = what if passed else f"not in action_keys {keys}"
-        hi(f"[{'PASS' if passed else 'FAIL'}] {key}: {detail}")
-        failures += not passed
-    mode = entry.get("command_mode")
-    if mode is None:
-        hi("[INFO] command mode: not advertised in the arm table; the action keys are the contract")
+    shape = tuple(station.action_shape)
+    detail = f"{shape} (the station's canonical action: 7 joint velocities + the gripper)"
+    failures += _check(lines, shape == (ARM_DIMS + 1,), "action shape", detail)
+    try:
+        spec = station.spec()
+    except Exception as error:
+        failures += _check(lines, False, "spec()", _error(error))
     else:
-        failures += _check(lines, mode == "joint_velocity", "command mode", f"advertised {mode!r}")
+        hi(_spec_line(spec))
     return lines, failures, None
+
+
+def _spec_line(spec: dict) -> str:
+    """The station's own timing/build report as one line: achieved rate, jitter, late actions, build."""
+    build = spec.get("build") or {}
+    rate = spec.get("achieved_rate_hz")
+    jitter = spec.get("tick_jitter_ms")
+    return (
+        f"spec: achieved {_number_text(rate)} Hz, tick jitter {_number_text(jitter)} ms, "
+        f"late actions {spec.get('late_actions', '?')}, "
+        f"action normalizations {spec.get('action_normalizations', '?')}, "
+        f"build {build.get('artoo', '?')} / protocol {build.get('protocol', '?')}"
+    )
+
+
+def _number_text(value) -> str:
+    """A spec number to two decimals; an absent one is ``?`` rather than a formatting error."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "?"
+    return f"{float(value):.2f}"
 
 
 # ---------------------------------------------------------------- the SpaceMouse
@@ -997,9 +1011,9 @@ def main(argv: list[str] | None = None) -> int:
     print("reading the station: one reset(), no action", flush=True)
     station = observation = reset_error = None
     try:
-        from station import C3poStation
+        import cli
 
-        station = C3poStation(config.station.host, config.station.port, config.station.rate)
+        station = cli.open_station(config)
         observation = dict(station.reset())
     except Exception as error:
         reset_error = error

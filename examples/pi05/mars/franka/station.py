@@ -1,29 +1,28 @@
-"""The c3po station port: the real station, the fake, and the two dictionaries between them.
+"""The neodroid station port: the real station, the fake, and the two dictionaries between them.
 
 DESIGN.md freezes this module's interface. A ``Station`` is a dict-in, dict-out MDP port:
-``reset()`` and ``step(action8)`` hand back the raw c3po observation, and this module says what the
+``reset()`` and ``step(action8)`` hand back the station's observation, and this module says what the
 policy reads from it (the 32-wide state, the letterboxed camera images as [0,1] float) and what the
-station receives back (the two action keys). ``RecordingStation`` is the port ``run_recording``
-needs: the same station plus c3po's ``record``/``download``. c3po is imported inside ``C3poStation`` only, so the
-fake, ``--dry-run`` and every test here run with no c3po — and no torch — installed. The adapters
-are the previous project's ``examples-from-unrelated-project/droid.py`` (openpi's own DROID
-client); the letterbox's provenance is on ``resize_with_pad``.
+station receives back (the 8-wide action). ``ThreepioStation`` is the real client; its import is lazy,
+so the fake, ``--dry-run`` and every test here run with no ``threepio`` -- and no torch -- installed.
+The adapters are the previous project's ``examples-from-unrelated-project/droid.py`` (openpi's own
+DROID client); the letterbox's provenance is on ``resize_with_pad``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import Any, Protocol
 
 import numpy as np
 from bridge import ARM_DIMS
 from numpy.typing import NDArray
 from PIL import Image
 
-if TYPE_CHECKING:
-    from c3po._recording import Recording  # c3po is optional: typing only, never imported at runtime
+NEODROID_TIMEOUT_S = 20.0
+"""Synchronous-mode reset and step timeout to the station's receive timeout (threepio defaults to 5 s;
+a real reset move takes 1-2 s). The station's own ``action_timeout_s`` is a server setting."""
 
 IMAGE_SIZE = 224
 """The checkpoint's image size: pi05_droid's example input is (224, 224, 3)."""
@@ -39,6 +38,12 @@ The task module's scene step (``scene.Scene``) reads pictures of its render size
 ``observation.scene_tokens``; a raw batch is one row, so the picture here is ``(3, size, size)`` (the
 step itself takes a batch of them, ``[B, 3, size, size]``)."""
 
+ACTION_DIMS = ARM_DIMS + 1
+"""The station's action width: seven normalized joint velocities and the gripper position."""
+
+_ARM_STATE_KEYS = ("joint_position", "joint_velocity", "gripper_position")
+"""The threepio observation keys that become ``{arm}/<kind>``; cameras and diagnostics pass through."""
+
 
 # ---------------------------------------------------------------- the manifest
 
@@ -53,30 +58,11 @@ class StationManifest:
     control_rate: float
 
 
-class _ManifestSource(Protocol):
-    """The four c3po ``Robot`` properties a manifest is built from (c3po itself is optional)."""
-
-    arms: list[str]
-    cameras: list[str]
-    action_keys: list[str]
-    control_rate: float
-
-
-def _manifest_from_robot(robot: _ManifestSource) -> StationManifest:
-    """The manifest c3po's ``describe`` advertises, without asking c3po for permission at import."""
-    return StationManifest(
-        arms=tuple(robot.arms),
-        cameras=tuple(robot.cameras),
-        action_keys=tuple(robot.action_keys),
-        control_rate=float(robot.control_rate),
-    )
-
-
 def _manifest_from_observations(obs: Mapping[str, NDArray], rate: float) -> StationManifest:
     """The manifest a canned observation implies: arm prefixes, the other keys as cameras.
 
     Action keys are ``{arm}/joint_velocity`` then ``{arm}/gripper_position`` per arm, in the
-    observation's own order: ``action_dict`` writes exactly this pair.
+    observation's own order: the station's action is exactly this pair.
     """
     arms = tuple(key.removesuffix("/joint_position") for key in obs if key.endswith("/joint_position"))
     return StationManifest(
@@ -90,19 +76,17 @@ def _manifest_from_observations(obs: Mapping[str, NDArray], rate: float) -> Stat
 def _is_arm_state_key(key: str, arms: tuple[str, ...]) -> bool:
     """True for a per-arm observation key, so the manifest's cameras are the remaining keys."""
     arm, _, kind = key.rpartition("/")
-    return arm in arms and kind in {"joint_position", "joint_velocity", "gripper_position"}
+    return arm in arms and kind in set(_ARM_STATE_KEYS)
 
 
 # ---------------------------------------------------------------- the port and its implementations
 
 
 class Station(Protocol):
-    """The port the loop drives: c3po owns the clock, one ``step`` per control step.
+    """The port the loop drives: the station owns the clock, one ``step`` per control step.
 
     ``arm`` is the single arm this example drives (a station may expose none or two); ``cancel_episode``
-    is c3po's recording-loop contract: after the ``r`` flag the researcher discards the in-progress
-    episode before re-recording it. A station that records nothing implements the cancel as a no-op;
-    ``C3poStation`` forwards it to ``robot.cancel_episode()``.
+    is the port's episode hook: neodroid records nothing, so it is a no-op for every implementation.
     """
 
     @property
@@ -112,39 +96,31 @@ class Station(Protocol):
     def arm(self) -> str: ...
 
     def reset(self) -> dict[str, NDArray]: ...
-    def step(self, action8: NDArray) -> dict[str, NDArray]: ...
+    def step(self, action8: NDArray | None) -> dict[str, NDArray]: ...
     def close(self) -> None: ...
     def cancel_episode(self) -> None: ...
 
 
-@runtime_checkable
-class RecordingStation(Station, Protocol):
-    """A station that can record a dataset: c3po's recording contract, ``Loop.run_recording``'s port.
+class ThreepioStation:
+    """The real station through threepio. threepio is imported here, not at module level."""
 
-    ``record`` is c3po's ``robot.recording(name)`` context manager and ``download`` its
-    ``robot.download_dataset`` (call it after the recording context and before ``close``).
-    ``C3poStation`` implements both; ``FakeStation`` neither, because it records nothing — so the loop
-    can refuse a station that is not one instead of hoping for the attributes.
-    """
-
-    def record(self, name: str) -> Recording: ...
-
-    def download(self, name: str, dest: Path) -> Path: ...
-
-
-class C3poStation:
-    """The real station through c3po. c3po is imported here, not at module level."""
-
-    def __init__(self, host: str, port: int, rate: float) -> None:
+    def __init__(self, host: str, port: int, rate: float, arm: str) -> None:
         try:
-            from c3po import Robot
+            from threepio import Robot
         except ImportError as error:  # the example's one optional hardware dependency
             raise ImportError(
-                "c3po is not installed; from the lerobot checkout run `uv pip install -e ../c3po`"
+                "threepio is not installed; build and install the neodroid client wheel: "
+                "`python -m pip install --find-links dist neodroid-threepio`"
             ) from error
 
-        self._robot = Robot(host=host, port=port, rate=rate)
-        self._manifest = _manifest_from_robot(self._robot)
+        self._robot = Robot(host=host, port=port, rate=rate, timeout=NEODROID_TIMEOUT_S)
+        self._arm = arm
+        self._manifest = StationManifest(
+            arms=(arm,),
+            cameras=tuple(self._robot.manifest.cameras),
+            action_keys=(f"{arm}/joint_velocity", f"{arm}/gripper_position"),
+            control_rate=float(self._robot.control_rate),
+        )
 
     @property
     def manifest(self) -> StationManifest:
@@ -152,34 +128,47 @@ class C3poStation:
 
     @property
     def arm(self) -> str:
-        """The single arm this example drives; a c3po station may have none or two."""
-        arms = self._manifest.arms
-        if len(arms) != 1:
-            raise ValueError(f"the station has {len(arms)} arms {arms}; this example drives exactly one")
-        return arms[0]
+        """The single arm this example drives (the DROID station is single-arm)."""
+        return self._arm
+
+    @property
+    def action_shape(self) -> tuple[int, ...]:
+        """The station's canonical action shape: ``(8,)``, the probe's action contract."""
+        return tuple(self._robot.manifest.action.shape)
 
     def reset(self) -> dict[str, NDArray]:
-        return self._robot.reset()
+        observation = self._normalize(self._robot.reset())
+        self._drain()
+        return observation
 
-    def step(self, action8: NDArray) -> dict[str, NDArray]:
-        return self._robot.step(action_dict(action8, self.arm))
+    def step(self, action8: NDArray | None = None) -> dict[str, NDArray]:
+        """Send one action, or ``None`` for a read-only hold (the probe sends no action)."""
+        action = None if action8 is None else served_action(action8)
+        observation = self._normalize(self._robot.step(action))
+        self._drain()
+        return observation
+
+    def spec(self) -> dict[str, Any]:
+        """The station's timing and build report; call it after ``reset``."""
+        return self._robot.spec()
 
     def close(self) -> None:
         self._robot.close()
 
     def cancel_episode(self) -> None:
-        """c3po's ``robot.cancel_episode()``: discard the episode in progress on re-record."""
-        self._robot.cancel_episode()
+        """Neodroid has no recording API (M4): there is nothing to discard, and this is not a fake one."""
 
-    def record(self, name: str) -> Recording:
-        """c3po's ``robot.recording(name)``: the keyboard-controlled recording context manager."""
-        return self._robot.recording(name)
+    def _normalize(self, observation: Mapping[str, NDArray]) -> dict[str, NDArray]:
+        """threepio's keys as the port's: arm state under ``{arm}/``, cameras and diagnostics as is."""
+        normalized: dict[str, NDArray] = {}
+        for key, value in observation.items():
+            kind = key.removeprefix("observation/")
+            normalized[f"{self._arm}/{kind}" if kind in _ARM_STATE_KEYS else key] = value
+        return normalized
 
-    def download(self, name: str, dest: Path) -> Path:
-        """c3po's ``robot.download_dataset``: call after the recording context exits and before
-        ``close()``, because the dataset's URL is published by r2d2's ``dataset_ready``
-        notification, which only arrives while the connection is open."""
-        return self._robot.download_dataset(name, dest)
+    def _drain(self) -> None:
+        """Read ``robot.last_warnings`` so it cannot grow; reading it is what drains it."""
+        _warnings = self._robot.last_warnings
 
 
 class FakeStation:
@@ -187,7 +176,7 @@ class FakeStation:
 
     ``step`` returns the next canned observation and wraps, so a loop runs to whatever step count
     the caller asks for. It records the ``(8,)`` actions it was sent; a ``None`` action is a
-    read-only step and is not recorded (c3po's ``step(action=None)``).
+    read-only step and is not recorded (the same hold ``ThreepioStation.step(None)`` sends).
     """
 
     def __init__(self, observations: Sequence[Mapping[str, NDArray]], rate: float) -> None:
@@ -204,7 +193,7 @@ class FakeStation:
 
     @property
     def actions(self) -> list[NDArray]:
-        """The action8s sent, in order — the policy's numbers, not the c3po action dicts."""
+        """The action8s sent, in order -- the policy's numbers, not the station's own."""
         return list(self._actions)
 
     @property
@@ -230,24 +219,23 @@ class FakeStation:
         """Nothing to release: a fake station is a list."""
 
     def cancel_episode(self) -> None:
-        """Nothing to discard: a fake station records no dataset (the recording loop's no-op)."""
+        """Nothing to discard: neodroid records no dataset."""
 
 
-# ---------------------------------------------------------------- the two dictionaries
+# ---------------------------------------------------------------- the action and the two dictionaries
 
 
-def action_dict(action8: NDArray, arm: str) -> dict[str, NDArray]:
-    """One ``(8,)`` policy action as c3po's two action keys for ``arm``.
+def served_action(action8: NDArray) -> NDArray:
+    """The (8,) vector the station receives: v clipped to [-1, 1], gripper clipped to [0, 1].
 
-    Joint velocities are clipped to [-1, 1] and the gripper is binarized at 0.5, as openpi's own
-    DROID client does. The gripper is a position: a half-closed command means nothing to a
-    Robotiq, so the station turns the policy's continuous dim into open (0.0) or closed (1.0).
+    The gripper is continuous, unlike every old-stack trial: n-droids binarized the policy's gripper
+    dim at 0.5 because a Robotiq takes a position, but neodroid's DROID action carries the position
+    itself, so a half-closed command is sent as it is.
     """
-    action = _action_vector(action8)
-    return {
-        f"{arm}/joint_velocity": np.clip(action[:ARM_DIMS], -1.0, 1.0),
-        f"{arm}/gripper_position": np.where(action[ARM_DIMS:] > 0.5, 1.0, 0.0),
-    }
+    action = np.array(_action_vector(action8), dtype=np.float64, copy=True)
+    action[:ARM_DIMS] = np.clip(action[:ARM_DIMS], -1.0, 1.0)
+    action[ARM_DIMS] = np.clip(action[ARM_DIMS], 0.0, 1.0)
+    return action
 
 
 def observation_batch(
@@ -259,7 +247,7 @@ def observation_batch(
     scene: NDArray | None = None,
     scene_size: int | None = None,
 ) -> dict[str, NDArray | str]:
-    """One c3po observation as the policy's raw batch, before any processor runs.
+    """One station observation as the policy's raw batch, before any processor runs.
 
     Images are float32 (3, 224, 224) in [0, 1] because ``PI05Policy`` does ``img*2-1`` for SigLIP:
     a uint8 frame would be multiplied as 0-255 and destroyed. The third image is omitted unless
@@ -322,7 +310,7 @@ def _camera_feed(cameras: Mapping[str, str | None], role: str) -> str:
 
 
 def _camera_image(obs: Mapping[str, NDArray], feed: str) -> NDArray:
-    """One c3po camera feed as the batch image: float32 (3, 224, 224) in [0, 1]."""
+    """One camera feed as the batch image: float32 (3, 224, 224) in [0, 1]."""
     if feed not in obs:
         raise ValueError(f"the observation has no camera feed {feed!r} (keys: {sorted(obs)})")
     frame = np.asarray(obs[feed])
@@ -372,8 +360,8 @@ def _obs_vector(obs: Mapping[str, NDArray], key: str, size: int) -> NDArray:
 def _action_vector(action8: NDArray) -> NDArray:
     """The policy's ``(8,)`` action, validated: any other width is a wild arm, not a rounding error."""
     action = np.asarray(action8)
-    if action.shape != (ARM_DIMS + 1,):
-        raise ValueError(f"action8 must be ({ARM_DIMS + 1},), got shape {action.shape}")
+    if action.shape != (ACTION_DIMS,):
+        raise ValueError(f"action8 must be ({ACTION_DIMS},), got shape {action.shape}")
     return action
 
 
