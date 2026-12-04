@@ -516,6 +516,25 @@ def test_an_injected_observation_starts_the_episode_without_a_reset():
     assert not np.allclose(station.actions[0], teleop_action(_expected_served(DEFLECTION, JOINT), False))
 
 
+def test_a_stop_predicate_ends_the_run_after_the_current_tick():
+    """The predicate is asked before each tick and again after its reply. A flag flipped by tick k's
+    step makes tick k the last action sent, so a predicate true after N ticks leaves N actions; the
+    run returns normally and the prefetcher is closed."""
+    station = _Station(_observations())
+    loop = Loop(
+        config=_config(n_action_steps=4),
+        station=station,
+        mode="autonomous",
+        bundle=_CountingBundle(),
+    )
+
+    loop.run(prompt="pick", stop=lambda: station.steps >= 3)
+
+    assert station.steps == 3
+    assert len(station.actions) == 3  # never a fourth action after the flag
+    assert not loop._prefetcher.pending and not loop._prefetcher.running
+
+
 # ---------------------------------------------------------------- the readout
 
 

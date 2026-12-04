@@ -314,7 +314,7 @@ uv run --extra pi mars-franka session --config configs/franka.toml \
 
 ```
 session: prompt 'pick up the tomato'; readout: clean unless a line adds --corrupted; type help ...
-session> teleop                 # one trial; Ctrl-C stops it and reopens the station
+session> teleop                 # one trial; Ctrl-C stops it at the next tick (connection kept)
 session> frs
 session> frs --corrupted        # one corrupted line in a clean session
 session> prompt "put the block in the bowl"
@@ -325,8 +325,9 @@ session> quit
 
 - `--steps` is a **session** flag (every trial); a line does not take `--steps`.
 - The bundle is loaded once and reused; `mars-*` lines load their checkpoints on first use.
-- Ctrl-C inside a trial prints the step count and reopens the station (an interrupted `step` or
-  `reset` leaves the client desynced). Ctrl-C at the prompt is a blank line.
+- Ctrl-C inside a trial stops it at the next tick and keeps the connection; a second Ctrl-C aborts
+  the call and reopens the station (an interrupted `step` or `reset` leaves the client desynced).
+  Ctrl-C at the prompt is a blank line.
 - `--record-states NAME` collects one row per compute start into `assets/states/NAME/states.npz`;
   this is the only kind of recording neodroid supports today (no LeRobot dataset, no `--record`).
 

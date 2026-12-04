@@ -24,11 +24,13 @@ whose table names a task checkpoint loads its own bundle on first use.
 
 A trial is exactly one :class:`loop.Loop` run, which resets the station at the start; ``--steps`` caps
 it, and without it the run lasts until the operator stops it. A ``reset`` line homes the arm at the
-prompt and prints the pose it returned. Ctrl-C inside a trial stops that trial and prints its step
-count, then the session closes and reopens the station: interrupting ``step`` leaves an unread
-observation on the threepio connection and every later request would fail. Ctrl-C at the prompt is a
-blank line, during a ``reset`` one line, and the session's other Ctrl-C paths also keep it alive. EOF
-or ``quit``/``q`` exits 0 and closes the station and the source once.
+prompt and prints the pose it returned. The first Ctrl-C inside a trial asks the loop to stop at the
+next tick: the station call in flight finishes and reads its observation, so the trial ends normally,
+prints its step count and the connection stays up. A second Ctrl-C aborts the call, which can leave an
+unread observation on the threepio connection, so that path closes and reopens the station. Ctrl-C at
+the prompt is a blank line; the first Ctrl-C during a ``reset`` lets the reset finish and prints the
+pose, and a second one takes the reopen path. EOF or ``quit``/``q`` exits 0 and closes the station and
+the source once.
 
 A ``prompt <text>`` line changes the task text for the next trial, so the operator can retarget the
 VLA without paying the load again; the running trial is untouched (it reads the text when it starts),
@@ -41,8 +43,10 @@ session running.
 
 from __future__ import annotations
 
+import signal
 import sys
-from contextlib import ExitStack, closing, suppress
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -66,6 +70,42 @@ HELP = (
     f"the clean one); prompt <text> changes the task text for the next trial"
 )
 """The one line ``help`` prints; the header only says that help exists."""
+
+STOP_LINE = "session: stopping at the next tick (Ctrl-C again to abort)"
+"""What the first Ctrl-C prints; the second one aborts the call instead."""
+
+
+class _StopSignal:
+    """The session's graceful Ctrl-C: the first stops the trial, the second aborts the call.
+
+    The first SIGINT only sets ``requested``; the station call in flight is allowed to finish and read
+    its observation, so threepio's request sequence stays aligned and nothing is closed. The trial's
+    ``loop.run(stop=...)`` sees the flag after that call and returns normally. A second SIGINT raises
+    ``KeyboardInterrupt``, which may interrupt the transport mid-call: that is the path that closes and
+    reopens the station.
+    """
+
+    def __init__(self) -> None:
+        self.requested = False
+
+    def __call__(self) -> bool:
+        return self.requested
+
+    def handle(self, _signum: int, _frame: object) -> None:
+        if self.requested:
+            raise KeyboardInterrupt
+        self.requested = True
+        print(STOP_LINE, flush=True)
+
+
+@contextmanager
+def _stop_signals(flag: _StopSignal) -> Iterator[None]:
+    """Install ``flag`` as SIGINT's handler for one station call, then restore the previous one."""
+    previous = signal.signal(signal.SIGINT, flag.handle)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _header(prompt: str, corrupted: bool) -> str:
@@ -212,18 +252,22 @@ class _Session:
         print(f"session: prompt now {text!r}", flush=True)
 
     def _reset(self) -> None:
-        """Home the arm at the prompt; a fault or Ctrl-C costs one line, not the session.
+        """Home the arm at the prompt; a fault, or the first Ctrl-C, costs one line, not the session.
 
-        An interrupted ``reset`` leaves its observation unread exactly as an interrupted trial does,
-        so the station is reopened here too, or the next trial's first request would read the stale
-        message and the session would dead-end.
+        The first Ctrl-C is graceful: the reset completes, its observation is read, the pose is printed
+        and the station stays connected. A second Ctrl-C raises out of the call, which may leave the
+        observation unread, so that path reopens the station.
         """
+        flag = _StopSignal()
         try:
-            observation = self.station.reset()
-            arm = self.station.arm
-            pose = " ".join(f"{value:+.3f}" for value in observation[f"{arm}/joint_position"])
-            grip = observation[f"{arm}/gripper_position"][0]
+            with _stop_signals(flag):
+                observation = self.station.reset()
+                arm = self.station.arm
+                pose = " ".join(f"{value:+.3f}" for value in observation[f"{arm}/joint_position"])
+                grip = observation[f"{arm}/gripper_position"][0]
             print(f"session: reset: q[{pose}] grip {grip:.2f}", flush=True)
+            if flag.requested:
+                print("session: reset: Ctrl-C: the reset finished; the station stays connected", flush=True)
         except KeyboardInterrupt:
             print("session: reset: interrupted", flush=True)
             self._reopen_station()
@@ -236,7 +280,9 @@ class _Session:
         A line that names a bad flag, or a command that fails to compose (a missing mode table, a
         missing checkpoint, a checkpoint config draccus cannot decode), is one stderr line and the
         prompt again: the session may already hold a loaded model, so a bad line must not end it. A
-        fault from ``loop.run`` still surfaces.
+        fault from ``loop.run`` still surfaces. The first Ctrl-C sets the loop's ``stop`` predicate and
+        the trial ends normally after the in-flight tick; only the second Ctrl-C raises, and that one
+        reopens the station.
         """
         try:
             self._known(command)
@@ -249,6 +295,7 @@ class _Session:
             print(f"session: {command}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
             return
         steps = _Steps()
+        flag = _StopSignal()
         loop = cli.Loop(
             config=arm.loop_config,
             station=self.station,
@@ -259,25 +306,28 @@ class _Session:
             adapter_from_corruption=arm.adapter_from_corruption,
         )
         try:
-            loop.run(
-                prompt=self.prompt,
-                max_steps=self.options.steps,
-                trace=self.options.trace or self.options.dry_run,
-                on_tick=steps,
-            )
+            with _stop_signals(flag):
+                loop.run(
+                    prompt=self.prompt,
+                    max_steps=self.options.steps,
+                    trace=self.options.trace or self.options.dry_run,
+                    on_tick=steps,
+                    stop=flag,
+                )
         except KeyboardInterrupt:
             _report(typed.typed(), steps.count, stopped=True)
             self._reopen_station()
         else:
-            _report(typed.typed(), steps.count, stopped=False)
+            _report(typed.typed(), steps.count, stopped=flag.requested)
 
     def _reopen_station(self) -> None:
         """Close and reopen the station after an interrupted station call.
 
-        A Ctrl-C that lands inside ``step`` or ``reset`` leaves one unread observation on the
-        connection, and threepio checks every ``request_seq``: without a drain, one unread observation
-        makes every later request fail. Reopening is cheaper than a desynced session. A second Ctrl-C
-        (or a failed reconnect) is swallowed: the session must return to the prompt, not unwind.
+        A *second* Ctrl-C raises out of ``step`` or ``reset`` and can leave one unread observation on
+        the connection; threepio checks every ``request_seq``, so without a drain one unread
+        observation makes every later request fail. (The first Ctrl-C is graceful and never gets here.)
+        Reopening is cheaper than a desynced session. Another Ctrl-C or a failed reconnect is
+        swallowed: the session must return to the prompt, not unwind.
         """
         with suppress(Exception, KeyboardInterrupt):
             self.station.close()

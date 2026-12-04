@@ -333,11 +333,12 @@ arm's own steering policy and plan. Every line runs the clean readout unless it 
 to force clean in a corrupted session. The header names the condition.
 The prompt uses readline, so arrow keys and line history work. A `reset` line homes the arm at the
 prompt and prints the pose the station's reset returned, `session: reset: q[...] grip 0.00`; a fault
-there is one stderr line and the prompt. Ctrl-C inside a trial stops that trial and prints its step
-count; a step interrupted between request and observation desyncs threepio's strict request sequence,
-so the session closes and reopens the station for the next trial (one printed line). Ctrl-C at the
-prompt is a blank line; Ctrl-C during a reset is one line too, and cannot corrupt the next trial, which
-resets the station itself; `quit`/`q`/EOF exits 0. A `study` block also loads one base bundle per
+there is one stderr line and the prompt. Ctrl-C inside a trial stops it at the next tick and keeps the
+connection: the in-flight step finishes and its observation is read, so the request sequence stays
+aligned and the station is not reopened. Only a second Ctrl-C aborts the call, and that path closes
+and reopens the station for the next trial (one printed line). Ctrl-C at the prompt is a blank line; a
+first Ctrl-C during a reset lets it finish and prints the pose, and a second one reopens; `quit`/
+`q`/EOF exits 0. A `study` block also loads one base bundle per
 distinct task checkpoint, not one per arm.
 
 ### `probe.py` — the command calibration at `q0`

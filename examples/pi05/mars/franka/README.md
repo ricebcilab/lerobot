@@ -344,9 +344,10 @@ line's flag is or-ed with the session's, so `frs` and `frs --corrupted` are two 
 each composed once and cached; there is no per-line way to force clean in a corrupted session. The
 header names the session's default. `prompt <text>` changes the task text for the next trial without
 reloading the model -- the trial that is running keeps the text it started with -- and a bare `prompt`
-prints the text in force. Ctrl-C stops the trial that is running and returns to the prompt without
-reloading the model, and the line it prints says how many steps the trial ran; Ctrl-C at the prompt
-does nothing. Leave `--steps` off to run each trial until Ctrl-C. The base policy is loaded before the
+prints the text in force. Ctrl-C stops the trial at the next tick, keeps the station connected and
+returns to the prompt without reloading the model; the line it prints says how many steps the trial
+ran, and a second Ctrl-C aborts the station call and reopens the station. Ctrl-C at the prompt does
+nothing. Leave `--steps` off to run each trial until Ctrl-C. The base policy is loaded before the
 prompt -- `load_bundle: loading <checkpoint> on <device> (the phase times follow)`, then `session: base
 policy ready` -- so the first policy command is instant; a teleop-only session pays that one load. An
 arm that names a task checkpoint (`mars-t`, `mars`, a `[modes.*]` table with `adapter_task`) still loads

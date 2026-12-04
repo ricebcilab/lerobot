@@ -175,8 +175,9 @@ class Loop:
         states: Recorder | None = None,
         on_tick: TickHook | None = None,
         initial_obs: dict[str, NDArray] | None = None,
+        stop: Callable[[], bool] | None = None,
     ) -> None:
-        """Drive one episode: ``max_steps`` ticks, or until interrupted (Ctrl-C propagates).
+        """Drive one episode: ``max_steps`` ticks, until ``stop`` returns true, or until interrupted.
 
         ``prompt`` is the task text in the batch. ``trace`` prints one line per tick; its joint
         positions are the observation that tick's action was computed from, i.e. the state *before*
@@ -194,16 +195,28 @@ class Loop:
         hands the same one here, so the digest describes the scene the first action was computed on.
         Everything else a new episode does (the bundle's queues, the operator's latch, the readout's
         resolution) still happens; with ``None`` the loop is exactly a reset-then-run.
+
+        ``stop`` is an optional predicate, asked before each tick's action and again after the
+        station's reply. A true answer returns normally: the tick whose reply arrived is the last
+        action sent, and nothing after it is computed. ``None`` (the default) keeps every existing
+        caller's behaviour: only ``max_steps`` or Ctrl-C ends the run. Ctrl-C itself still propagates;
+        the session's handler turns its first one into this predicate.
         """
         self._states = states
         self._on_tick = on_tick
+
+        def stopping() -> bool:
+            return stop is not None and stop()
+
         try:
             obs = self._station.reset() if initial_obs is None else initial_obs
             self._begin_episode(obs)
             tick = 0
-            while max_steps is None or tick < max_steps:
+            while (max_steps is None or tick < max_steps) and not stopping():
                 obs = self._station.step(self._tick(obs, prompt=prompt, tick=tick, trace=trace))
                 tick += 1
+                if stopping():
+                    break
         finally:
             self._end_prefetch()  # the worker is the loop's to end, even on Ctrl-C or an error
 

@@ -9,6 +9,7 @@ operator's commands are a monkeypatched ``input``. The loaded bundle is the real
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 import cli
 import numpy as np
 import pytest
+import session
 from policy import fake_bundle
 from source import FakeSource
 
@@ -63,16 +65,24 @@ class _Station:
         self.closes = 0
         self.interrupt_after: int | None = None
         self.interrupt_reset = False
+        self.graceful_step_at: int | None = None
+        self.graceful_reset = False
 
     def reset(self) -> dict[str, np.ndarray]:
         self.resets += 1
         if self.interrupt_reset:
             self.interrupt_reset = False
             raise KeyboardInterrupt
+        if self.graceful_reset:
+            self.graceful_reset = False
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
         return _observation()
 
     def step(self, action: np.ndarray) -> dict[str, np.ndarray]:
         self.actions.append(np.array(action, copy=True))
+        if self.graceful_step_at is not None and len(self.actions) == self.graceful_step_at:
+            self.graceful_step_at = None
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
         if self.interrupt_after is not None and len(self.actions) == self.interrupt_after:
             self.interrupt_after = None
             raise KeyboardInterrupt
@@ -424,6 +434,53 @@ def test_a_dry_run_preloads_the_fake_bundle_and_touches_no_checkpoint(tmp_path, 
 
 
 # ---------------------------------------------------------------- Ctrl-C and the endings
+
+
+def test_a_second_ctrl_c_raises_after_the_first_only_requests(capsys):
+    """The first SIGINT asks the loop to stop and prints one line; the second aborts the call."""
+    flag = session._StopSignal()
+    flag.handle(signal.SIGINT, None)
+    assert flag.requested is True and flag() is True
+    assert session.STOP_LINE in capsys.readouterr().out
+    with pytest.raises(KeyboardInterrupt):
+        flag.handle(signal.SIGINT, None)
+
+
+def test_ctrl_c_stops_a_trial_at_the_next_tick_and_keeps_the_station(tmp_path, rig, monkeypatch, capsys):
+    """A graceful Ctrl-C ends the trial normally after the in-flight tick: the station is not closed or
+    replaced, and the next trial runs on the same object."""
+    rig.station.graceful_step_at = 2
+    path = _config(tmp_path)
+    _operator(monkeypatch, "frs", "frs", "quit")
+
+    assert _session(path, "--steps", "10") == 0
+
+    out = capsys.readouterr().out
+    assert session.STOP_LINE in out
+    assert "session: frs: stopped after 2 steps" in out
+    assert "session: frs: ran 10 steps" in out
+    assert rig.stations == [rig.station]  # the same object for both trials
+    assert rig.station.closes == 1  # only the session's exit close
+    assert len(rig.station.actions) == 2 + 10
+
+
+def test_ctrl_c_during_reset_lets_it_finish_and_keeps_the_station(tmp_path, rig, monkeypatch, capsys):
+    """The first Ctrl-C during a reset lets the reset return: the pose is printed, the station stays
+    connected and nothing is reopened."""
+    rig.station.graceful_reset = True
+    path = _config(tmp_path)
+    _operator(monkeypatch, "reset", "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    out = capsys.readouterr().out
+    assert session.STOP_LINE in out
+    assert "session: reset: q[" in out
+    assert "session: reset: Ctrl-C: the reset finished; the station stays connected" in out
+    assert "session: station reopened" not in out
+    assert rig.stations == [rig.station]
+    assert rig.station.closes == 1
+    assert len(rig.station.actions) == 1  # the teleop after the graceful reset ran
 
 
 def test_ctrl_c_reopens_the_station_and_the_next_command_runs(tmp_path, rig, monkeypatch, capsys):
