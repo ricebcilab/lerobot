@@ -153,7 +153,7 @@ def test_the_modes_inherit_the_steering_defaults(tmp_path):
         tmp_path,
         '[steering]\nn_reversal_steps = 12\n\n[modes.frs]\nmode = "frs"\n\n[modes.x]\nmode = "frs"\npinned_steps = 4\n',
     )
-    assert cfg.modes["frs"].n_reversal_steps == 12 and cfg.modes["frs"].pinned_steps == 8
+    assert cfg.modes["frs"].n_reversal_steps == 12 and cfg.modes["frs"].pinned_steps == 15
     assert cfg.modes["x"].n_reversal_steps == 12 and cfg.modes["x"].pinned_steps == 4
 
 
@@ -209,7 +209,7 @@ def test_the_task_arm_tables_parse_with_their_adapter_and_inherit_the_steering_d
         'adapter_task = "assets/task/pilot/task.pt"\n',
     )
     assert set(cfg.modes) == {"mars-t", "mars"}
-    assert cfg.modes["mars-t"].n_reversal_steps == 12 and cfg.modes["mars-t"].pinned_steps == 8
+    assert cfg.modes["mars-t"].n_reversal_steps == 12 and cfg.modes["mars-t"].pinned_steps == 15
     assert cfg.modes["mars-t"].adapter_task == EXAMPLE_DIR / "assets/task/pilot/task.pt"
     assert cfg.modes["mars-t"].adapter_user is None
     assert cfg.modes["mars"].adapter_user == EXAMPLE_DIR / "assets/user/rotz20/user.pt"

@@ -1,16 +1,18 @@
-"""The chunk prefetcher: one worker thread computing the next chunk while the loop executes one.
+"""The chunk prefetcher: one worker thread computing the next chunk while the loop executes an ensemble.
 
-The synchronous control path calls ``Bundle.prepare``/``Bundle.act`` on the control thread at every
-chunk boundary, so the station gets no action while the policy computes (133-324 ms every chunk).
-``Prefetcher`` moves that compute to one daemon worker: the loop hands over the raw batch, the
-command and the observation's tick, keeps executing the installed chunk, and takes the result a
-compute before the installed chunk runs out. The bundle belongs to the worker from ``start`` to
-``take`` (or ``close``); the main thread only reads the returned lists, so no call into the policy
-ever overlaps another.
+The shared modes never compute on the control thread: ``Prefetcher`` moves a chunk's
+``Bundle.prepare``/``Bundle.act`` to one daemon worker, and the loop keeps sending one action per
+tick -- the exponential temporal ensemble of every chunk that still covers it. The loop hands over the
+raw batch, the command and the observation's tick; the worker returns the finished chunk; the loop
+takes it as soon as it sees ``pending and not running`` and starts the next compute from the tick it
+is acting on now. There is no schedule and no estimate of the compute time: a chunk's age at install
+is whatever the compute took. The bundle belongs to the worker from ``start`` to ``take`` (or
+``close``); the main thread only reads the returned lists, so no call into the policy ever overlaps
+another.
 
-``Chunk.tick`` and ``Chunk.seconds`` are what make the loop's schedule dynamic: the tick turns into
-the switch's skip (``switch_tick - chunk.tick``) and the seconds into the next prefetch's start (one
-compute plus a cycle of slack before the installed chunk runs out).
+``Chunk.tick`` is the observation tick the chunk was computed from, so the loop can read the chunk's
+prediction for tick ``t`` at index ``t - Chunk.tick`` and weight it by that age. ``Chunk.seconds`` is
+the compute's wall time, kept as a diagnostic; nothing schedules from it.
 """
 
 from __future__ import annotations
@@ -30,10 +32,11 @@ if TYPE_CHECKING:
 class Chunk:
     """One computed chunk: the actions, their plans, the command, the observation tick and the cost.
 
-    ``tick`` is the loop tick of the observation the chunk was computed from (not the switch tick);
-    ``seconds`` is the compute's wall time, which the loop's schedule turns into the number of
-    cycles the next compute needs. ``plans`` mirrors the actions: each entry is ``Bundle.plan8``
-    after that action's ``act`` call, or None for a bundle with no base plan.
+    ``tick`` is the loop tick of the observation the chunk was computed from (not the tick it becomes
+    ready on); the loop reads index ``tick - Chunk.tick`` for the tick it is acting on and weights it
+    by ``exp(-ensemble_decay * (tick - Chunk.tick))``. ``seconds`` is the compute's wall time, kept
+    as a diagnostic (nothing schedules from it). ``plans`` mirrors the actions: each entry is
+    ``Bundle.plan8`` after that action's ``act`` call, or None for a bundle with no base plan.
     """
 
     actions: tuple[NDArray, ...]
@@ -71,7 +74,7 @@ class Prefetcher:
 
     @property
     def running(self) -> bool:
-        """True while the worker has not finished: only a test or a fallback decision reads this."""
+        """True while the worker has not finished: the loop's poll reads it to take only a ready chunk."""
         return self._thread is not None and self._thread.is_alive()
 
     def start(self, raw_batch: dict, command7: NDArray | None, tick: int) -> None:

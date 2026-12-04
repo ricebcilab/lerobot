@@ -619,7 +619,7 @@ def test_the_modes_line_names_each_modes_adapter(tmp_path):
     path = _write(tmp_path, _config_text(_stats_file(tmp_path)))
     lines, _, _ = probe.configuration_section(load_config(path), path, None, None)
     modes = next(line for line in lines if line.startswith("modes: "))
-    assert "mars-f=frs(n_reversal_steps 10, pinned_steps 8, adapter matrix corruption)" in modes
+    assert "mars-f=frs(n_reversal_steps 10, pinned_steps 15, adapter matrix corruption)" in modes
     mars_u = next(part for part in modes.split("; ") if part.startswith("mars-u="))
     assert "adapter user " in mars_u and mars_u.endswith("assets/user/u/user.pt)")
     mars = next(part for part in modes.split("; ") if part.startswith("mars="))
@@ -884,7 +884,7 @@ def test_the_chunk_line_prints_the_pause_only_when_the_chunk_overruns():
     15 Hz loop stalls."""
     config = load_config(SHIPPED)
     overrun = probe._chunk_line("fc", "flow_control", 2000.0, config)
-    assert overrun == ("steered chunk time fc (flow_control): 2000 ms; pause at n_action_steps 8: 1467 ms")
+    assert overrun == ("steered chunk time fc (flow_control): 2000 ms; pause at n_action_steps 15: 1000 ms")
     assert probe._chunk_line("frs", "frs", 500.0, config) == "steered chunk time frs (frs): 500 ms"
 
 
@@ -925,11 +925,11 @@ def test_the_steered_timing_times_each_modes_chunk_act_with_a_nonzero_command(mo
     assert built == ["flow_control", "frs"]  # each mode's own table reached make_steering
     assert (
         "steered chunk time fc (flow_control): 2006 ms (prepare 6 + act 2000); "
-        "pause at n_action_steps 8: 1473 ms" in text
+        "pause at n_action_steps 15: 1006 ms" in text
     )
     assert (
         "steered chunk time frs (frs): 4006 ms (prepare 6 + act 4000); "
-        "pause at n_action_steps 8: 3473 ms" in text
+        "pause at n_action_steps 15: 3006 ms" in text
     )
     # The dummy command crosses the deadband in dims 0-2 and nowhere else, so FRS takes its reversal
     # path (an all-zero command would take the unsteered one and time the base policy again).

@@ -1,10 +1,9 @@
-"""The chunk prefetcher's own contract, and the config flag that turns it on.
+"""The chunk prefetcher's own contract, and the chunking knobs the config carries.
 
 No loop, no station and no torch here: a counting bundle stands in for the policy, and the tests
 check that ``start``/``take`` hand back the worker's chunk, that a worker exception reaches the
 control thread through ``take``, that ``close`` cancels between two ``act`` calls and joins, and
-that the config parses the opt-in flag and ships the async variant as the study config plus three
-keys.
+that the config parses ``ensemble_decay`` and ships the checkpoint's 15-action chunk.
 """
 
 from __future__ import annotations
@@ -91,32 +90,28 @@ def test_close_cancels_between_actions_and_joins():
     assert 1 <= bundle.calls < 10  # stopped between two acts, not after 1000
 
 
-def test_the_prefetch_flag_is_a_boolean_defaulting_off(tmp_path):
-    """The async loop is opt-in, and the flag parser refuses 1/0 like every other boolean key."""
+def test_ensemble_decay_is_a_finite_non_negative_number_defaulting_to_a_tenth(tmp_path):
+    """The ensemble's decay is a number, not a flag: a fraction is the point, and a negative one would
+    weight old chunks above the newest."""
     path = tmp_path / "franka.toml"
-    path.write_text("[policy]\nprefetch = true\n", encoding="utf-8")
-    assert load_config(path).policy.prefetch is True
-    assert Config().policy.prefetch is False
-    path.write_text("[policy]\nprefetch = 1\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="prefetch"):
-        load_config(path)
+    path.write_text("[policy]\nensemble_decay = 0.25\n", encoding="utf-8")
+    assert load_config(path).policy.ensemble_decay == 0.25
+    assert Config().policy.ensemble_decay == 0.1
+    path.write_text("[policy]\nensemble_decay = 0.0\n", encoding="utf-8")
+    assert load_config(path).policy.ensemble_decay == 0.0  # the uniform mean is a real setting
+    for bad in ("-0.1", '"fast"', "true"):
+        path.write_text(f"[policy]\nensemble_decay = {bad}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="ensemble_decay"):
+            load_config(path)
 
 
-def test_the_async_variant_config_is_the_shipped_one_plus_the_three_prefetch_keys():
-    """`configs/franka-async.toml` copies the study config and changes only prefetch, L and pinned."""
+def test_the_shipped_config_is_one_file_with_the_checkpoints_chunk():
+    """There is no async variant any more: the shipped config is the study's, with the checkpoint's
+    15-action chunk and the ensemble it feeds."""
     example = Path(__file__).resolve().parents[3] / "examples" / "pi05" / "mars" / "franka"
     shipped = load_config(example / "configs" / "franka.toml")
-    async_config = load_config(example / "configs" / "franka-async.toml")
 
-    assert (shipped.policy.prefetch, shipped.policy.n_action_steps) == (False, 8)
-    assert (async_config.policy.prefetch, async_config.policy.n_action_steps) == (True, 15)
-    assert async_config.steering.pinned_steps == 15
-    assert all(mode.pinned_steps == 15 for mode in async_config.modes.values())  # inherited [steering]
-    # the copy changes nothing else: the station, cameras, command, readout and study are shipped
-    assert (async_config.station, async_config.cameras) == (shipped.station, shipped.cameras)
-    assert (async_config.policy.path, async_config.policy.stats) == (
-        shipped.policy.path,
-        shipped.policy.stats,
-    )
-    assert (async_config.command, async_config.readout) == (shipped.command, shipped.readout)
-    assert (async_config.study, sorted(async_config.modes)) == (shipped.study, sorted(shipped.modes))
+    assert (shipped.policy.n_action_steps, shipped.steering.pinned_steps) == (15, 15)
+    assert shipped.policy.ensemble_decay == 0.1
+    assert all(mode.pinned_steps == 15 for mode in shipped.modes.values())  # inherited [steering]
+    assert not (example / "configs" / "franka-async.toml").exists()

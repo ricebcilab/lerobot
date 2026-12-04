@@ -143,12 +143,16 @@ def _steering_bundle() -> Bundle:
 
 
 class _SamplerConfig:
-    """pi0.5's sampler interface, as ``make_steering`` builds its core from it."""
+    """pi0.5's sampler interface, as ``make_steering`` builds its core from it.
 
-    chunk_size = 8
+    The chunk is the checkpoint's own 15 steps, which is what the shipped ``n_action_steps`` and FRS
+    ``pinned_steps`` are: a shorter stand-in chunk would refuse ``pinned_steps = 15``.
+    """
+
+    chunk_size = 15
     max_action_dim = CHECKPOINT_WIDTH
     num_inference_steps = 10
-    n_action_steps = 8
+    n_action_steps = 15
     noise_time = 1.0
     type = "pi05"
     device = "cpu"
@@ -433,8 +437,9 @@ def test_the_shipped_config_is_the_study_config():
     assert (config.policy.path, config.policy.device, config.policy.n_action_steps) == (
         "lerobot/pi05_droid",
         "cuda",
-        8,
+        15,
     )
+    assert config.policy.ensemble_decay == 0.1  # real-time chunking's temporal-ensemble decay
     assert config.policy.fast_load is True  # the study ships pi0.5's meta/direct load
     assert config.command.translation_gain == 0.6 and config.command.gain == "auto"
     assert (config.command.rotation_gain, config.command.twist_length) == (1.0, 0.2)
@@ -451,7 +456,7 @@ def test_the_shipped_config_is_the_study_config():
     assert config.modes["mars"].mode == "frs"
     assert config.modes["mars"].adapter_user == config.user.checkpoint
     assert config.modes["mars"].adapter_task == config.task.checkpoint
-    assert (config.steering.n_reversal_steps, config.steering.pinned_steps) == (10, 8)
+    assert (config.steering.n_reversal_steps, config.steering.pinned_steps) == (10, 15)
     assert config.spacemouse.source == (1, 0, 2, 4, 3, 5)
     assert config.spacemouse.sign == (1.0, 1.0, -1.0, 1.0, 1.0, -1.0)
     assert config.spacemouse.gain == (1.0, 1.0, 1.0, 1.0, 1.0, 1.5)
@@ -1329,15 +1334,15 @@ def _states_config(tmp_path: Path, *, n_action_steps: int | None = None) -> Path
     text = SHIPPED.read_text(encoding="utf-8")
     text = text.replace('dir = "assets/states"', f'dir = "{tmp_path}/states"')
     if n_action_steps is not None:
-        text = text.replace("n_action_steps = 8", f"n_action_steps = {n_action_steps}")
+        text = text.replace("n_action_steps = 15", f"n_action_steps = {n_action_steps}")
     return _write(tmp_path, text)
 
 
 @pytest.mark.parametrize("command", SHIPPED_COMMANDS)
 def test_record_states_writes_and_prints_its_file_on_every_shipped_command(command, tmp_path, capsys):
-    """Every session command takes the flag; a dry run collects one row per chunk boundary."""
+    """Every session command takes the flag; one control step is one row whatever the mode's chunk is."""
     path = _states_config(tmp_path)
-    argv = [command, "--config", str(path), "--dry-run", "--steps", "8", "--record-states", "pilot"]
+    argv = [command, "--config", str(path), "--dry-run", "--steps", "1", "--record-states", "pilot"]
     if command != "teleop":
         argv += ["--prompt", "pick the cube"]
 
@@ -1347,7 +1352,7 @@ def test_record_states_writes_and_prints_its_file_on_every_shipped_command(comma
     out = capsys.readouterr().out
     assert f"states: {states_path} (1 state)" in out
     arrays, meta = load(states_path)
-    assert len(arrays["episode"]) == 1  # steps 8 / n_action_steps 8: one chunk boundary
+    assert len(arrays["episode"]) == 1  # one control step: one compute start, one row
     expected_mode = (
         "teleop" if command == "teleop" else "autonomous" if command == "autonomous" else "steered"
     )

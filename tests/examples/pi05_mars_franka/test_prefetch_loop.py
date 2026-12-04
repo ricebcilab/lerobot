@@ -1,9 +1,12 @@
-"""The loop's async path: no boundary pause, the skip, the first chunk, the fallback, the row.
+"""The loop's real-time chunking: one action per tick, the ensemble, the worker, the fallback.
 
-The real ``Loop`` over the timed station and the scripting bundle from ``prefetch_fakes``: one
-station step per action, the worker computing the next chunk while the installed one executes, and
-the recorder row at the prefetch start. Timing assertions compare a run with itself (mean/max gaps)
-so the platform's sleep overshoot does not decide them.
+The real ``Loop`` over the timed station and the scripting bundle from ``prefetch_fakes``. With a
+zero-cycle compute every take lands on the next tick, so the chunk schedule is exact -- chunk 0 is
+installed at tick 0 (the synchronous first chunk) and chunk ``c >= 1`` (started at tick ``c``) at tick
+``c + 1`` -- and the weighted mean is an exact number a reader can recompute from the fake's formula
+(``values[chunk] + index``). That one-tick install latency is the chunked policy's: at tick ``t`` the
+covering chunks are 0..``t - 1``, never the chunk started at ``t``. Timing assertions compare a run
+with itself, so the platform's sleep overshoot does not decide them.
 """
 
 from __future__ import annotations
@@ -12,107 +15,217 @@ import time
 
 import numpy as np
 import pytest
-from prefetch_fakes import DEFLECTION, PERIOD, STEPS, Rows, gaps, run_loop
+from prefetch_fakes import DEFLECTION, PERIOD, STEPS, Hook, Rows, gaps, run_loop
+
+VALUES = [0.0, 6.0, 12.0, 18.0, 24.0]
+"""Chunk ``c``'s index-0 action; its index-``k`` action is ``VALUES[c] + k`` (the fake's formula)."""
+
+DECAY = 0.1
 
 
-@pytest.mark.parametrize("compute_cycles", [2.0, 5.0])
-def test_the_async_stream_takes_one_cycle_per_tick_and_the_sync_one_pays_its_computes(compute_cycles):
-    """The station gets one action per cycle with prefetch, and one pause per chunk without it.
+# ---------------------------------------------------------------- one action per tick
 
-    The station sleeps one period per step in both runs, so a tick's station gap is the period plus
-    whatever the loop did between two steps: with a worker that is nothing, at a synchronous boundary
-    it is the whole compute.
+
+@pytest.mark.parametrize("compute_cycles", [0.0, 2.0, 5.0])
+def test_the_loop_sends_exactly_one_action_per_tick_and_pays_no_compute_between_two(compute_cycles):
+    """The station gets one action per cycle whichever the compute costs: the worker pays it.
+
+    The station sleeps one period per step, so a tick's station gap is the period plus whatever the
+    loop did between two steps. A compute of two or five periods would show up as such a gap if it ran
+    on the control thread; none does.
     """
     ticks = 4 * STEPS
-    async_station, async_bundle = run_loop(prefetch=True, compute_cycles=compute_cycles, ticks=ticks)
-    sync_station, sync_bundle = run_loop(prefetch=False, compute_cycles=compute_cycles, ticks=ticks)
-    async_gaps, sync_gaps = gaps(async_station), gaps(sync_station)
-    compute = compute_cycles * PERIOD
+    station, bundle = run_loop(compute_cycles=compute_cycles, ticks=ticks)
 
-    assert len(async_station.actions) == len(sync_station.actions) == ticks  # one action per tick
-    assert np.mean(async_gaps) < np.mean(sync_gaps)
-    pause = np.mean(async_gaps) + compute / 2
-    assert len([gap for gap in async_gaps if gap > pause]) <= 1  # not the three boundary pauses
-    assert max(sync_gaps) > pause  # the synchronous boundary is exactly such a pause
-    async_total = async_station.stamps[-1] - async_station.stamps[0]
-    sync_total = sync_station.stamps[-1] - sync_station.stamps[0]
-    assert sync_total - async_total > compute  # three boundaries' pauses are paid only by the sync run
-    assert async_bundle.acts >= ticks  # the executed chunks cover every tick
-    assert sync_bundle.acts == 4 * STEPS  # one full chunk per boundary, nothing prefetched
+    assert station.ticks == ticks and len(station.actions) == ticks  # one action per control tick
+    assert all(np.all(np.isfinite(action)) for action in station.actions)
+    durations = np.array(gaps(station))
+    assert durations.mean() < 3 * PERIOD  # a tick is the station's period, not a compute
+    if compute_cycles:
+        # A compute on the control thread would add a gap of this size at every chunk boundary
+        # (about one tick in two here); one OS hiccup must not decide the test.
+        compute = compute_cycles * PERIOD
+        assert int((durations >= compute).sum()) <= 2
+    assert bundle.prepares > 0
 
 
-def test_the_first_chunk_is_synchronous_and_the_later_ones_are_not():
-    """Tick 0 pays the whole compute (there is no previous chunk to run); later boundaries do not."""
-    ticks = 4 * STEPS
+def test_the_first_chunk_is_synchronous_and_the_worker_is_busy_from_tick_one():
+    """Tick 0 pays the whole first compute (there is nothing else to execute); from tick 1 one worker
+    is kept busy, and a chunk is only ever installed by a take.
+
+    A two-cycle compute therefore cannot start a chunk one tick after the previous start: the row's
+    tick is the observation tick of a compute that began after the previous chunk was taken.
+    """
+    rows = Rows()
     started = time.perf_counter()
-    station, _ = run_loop(prefetch=True, compute_cycles=2.0, ticks=ticks)
+    station, _ = run_loop(compute_cycles=2.0, ticks=4 * STEPS, states=rows)
+
     first_tick = station.stamps[0] - started
-    later = gaps(station)
+    assert first_tick > 1.5 * np.median(gaps(station))  # tick 0 blocks for the first chunk's compute
+    assert rows.starts[0] == 0  # the synchronous first chunk, at the observation it was computed from
+    assert rows.starts[1] == 1  # the worker's first compute: busy from tick 1 on
+    gaps_between_starts = [b - a for a, b in zip(rows.starts, rows.starts[1:], strict=False)]
+    assert all(gap >= 2 for gap in gaps_between_starts[1:])  # a take, then the next compute starts
 
-    assert first_tick > 1.5 * np.median(later)  # tick 0 blocks for the first chunk's compute
-    assert max(later) < first_tick  # no later tick blocks as long as the first chunk did
 
+def test_a_take_immediately_starts_the_next_compute():
+    """An instant compute forces the starts onto consecutive ticks, which only a start-on-take does.
 
-def test_a_switch_executes_the_chunk_from_the_skip_index_not_from_zero():
-    """The observation is taken before the switch, so its first cycles are dropped: from ``skip`` on.
-
-    With an instant compute the schedule is ``d_est = ceil(0 / period) + 1 = 2`` cycles of slack, so
-    every switch skips exactly two actions and the executed value names that index: it is
-    ``chunk * L + 2``, never ``chunk * L``.
+    A start at every tick can happen only if each take (the chunk installed that tick) is followed by
+    the next compute in the same tick; a start deferred to the following tick would leave holes.
     """
     rows = Rows()
-    station, _ = run_loop(prefetch=True, compute_cycles=0.0, ticks=3 * STEPS, states=rows)
-    executed = [int(round(float(action[0]))) for action in station.actions]
+    station, bundle = run_loop(compute_cycles=0.0, ticks=6, states=rows)
 
-    starts = [row["tick"] for row in rows.calls]  # one row per computed chunk: its observation tick
-    switches = [t for t in range(1, len(executed)) if executed[t] // STEPS != executed[t - 1] // STEPS]
-    assert switches == [STEPS, 2 * STEPS - 2, 3 * STEPS - 4]
-    assert starts == [0, STEPS - 2, 2 * STEPS - 4, 3 * STEPS - 6]
-    for chunk, switch in enumerate(switches, start=1):
-        skip = switch - starts[chunk]
-        assert skip == 2  # d_est = ceil(instant / period) + 1
-        assert executed[switch] == chunk * STEPS + skip  # actions[skip], not actions[0]
+    assert rows.starts == [0, 1, 2, 3, 4, 5]
+    assert bundle.prepares == 6 and station.ticks == 6
 
 
-def test_a_slower_compute_moves_the_skip_with_the_actual_elapsed_ticks():
-    """The switch's index is ``switch_tick - chunk.tick``, not a constant: the schedule is dynamic."""
+# ---------------------------------------------------------------- the ensemble
+
+
+def test_decay_zero_is_the_uniform_mean_of_every_covering_chunk():
+    """``ensemble_decay = 0`` is the plain mean over the chunks that still cover the tick.
+
+    With an instant compute the installed chunks at tick ``t`` are 0..``t - 1`` (tick 0's is the
+    synchronous chunk alone); chunk ``c`` predicts ``VALUES[c] + (t - c)`` for it, so the means are
+    exactly 0, 1, 9/2, 8 and 23/2.
+    """
+    hook = Hook()
+    run_loop(compute_cycles=0.0, ensemble_decay=0.0, ticks=5, values=VALUES, hook=hook)
+
+    assert [call[0] for call in hook.calls] == [0, 1, 2, 3, 4]  # every tick executed
+    np.testing.assert_array_equal(hook.executed, [0.0, 1.0, 4.5, 8.0, 11.5])
+    assert hook.executed[3] == (3.0 + 8.0 + 13.0) / 3  # the same number, written out
+
+
+def test_the_weights_are_exp_minus_decay_times_the_age_and_are_normalised():
+    """The decayed mean, as an exact number: at tick 2 the terms are chunk 0's age-2 prediction (2) and
+    chunk 1's age-1 prediction (7), weighted ``e^-0.2`` and ``e^-0.1`` and divided by their sum.
+
+    ``(e^-0.2 * 2 + e^-0.1 * 7) / (e^-0.2 + e^-0.1) = 4.624895937394699``; at tick 3 the age-3, age-2
+    and age-1 predictions are 3, 8 and 13, and the mean is ``8.332778978775991``; at tick 4 the four
+    predictions 4, 9, 14, 19 give ``12.123235910519478``. An un-normalised sum would be e^-0.2 * 2 +
+    e^-0.1 * 7 = 7.97..., not 4.62..., so the division is part of the asserted number.
+    """
+    hook = Hook()
+    run_loop(compute_cycles=0.0, ensemble_decay=DECAY, ticks=5, values=VALUES, hook=hook)
+
+    expected = [0.0, 1.0, 4.624895937394699, 8.332778978775991, 12.123235910519478]
+    for got, want in zip(hook.executed, expected, strict=True):
+        assert got == pytest.approx(want, abs=1e-12)
+
+
+def test_the_newest_covering_chunk_supplies_the_plan_and_the_served_command():
+    """The executed action is the ensemble, the reported plan and command are one chunk's.
+
+    At tick 3, chunk 2 (started at tick 2) is the newest installed chunk and predicts 13 for it, while
+    the ensemble is 8: the plan is 13, not the ensemble and not the older chunks' predictions (3 and
+    8). The served command is the one that chunk was computed with, which is the row at its start.
+    """
+    rows, hook = Rows(), Hook()
+    run_loop(
+        compute_cycles=0.0,
+        ensemble_decay=0.0,
+        ticks=4,
+        values=VALUES,
+        states=rows,
+        hook=hook,
+    )
+
+    tick = 3
+    assert rows.starts[:3] == [0, 1, 2]  # one row per computed chunk, in compute order
+    assert hook.executed[tick] == 8.0  # the mean of 3, 8 and 13
+    assert hook.plans[tick] == 13.0  # chunk 2's own prediction for that tick
+    assert hook.served[tick] is not None
+    np.testing.assert_array_equal(hook.served[tick], rows.calls[2]["served"])
+
+
+def test_a_chunk_stops_contributing_when_its_age_reaches_the_chunk_length():
+    """A chunk of ``L`` actions is dropped once ``tick - chunk.tick == L``.
+
+    The chunks' predictions are constant per chunk here (``index_step = 0``), so the mean names the
+    covering set exactly: with ``L = 4`` and an instant compute, tick 3's mean is over chunks 0, 1 and
+    2 (0, 10, 20 -> 10) while tick 4's is over 1, 2 and 3 only (10, 20, 30 -> 20). A chunk 0 still in
+    the list would make tick 4's mean 15.
+    """
+    values = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0]
     rows = Rows()
-    station, _ = run_loop(prefetch=True, compute_cycles=2.0, ticks=3 * STEPS, states=rows)
-    executed = [int(round(float(action[0]))) for action in station.actions]
+    station, _ = run_loop(
+        compute_cycles=0.0,
+        ensemble_decay=0.0,
+        ticks=8,
+        n_action_steps=4,
+        values=values,
+        index_step=0.0,
+        states=rows,
+    )
 
-    starts = [row["tick"] for row in rows.calls]
-    switches = [t for t in range(1, len(executed)) if executed[t] // STEPS != executed[t - 1] // STEPS]
-    assert len(switches) >= 2
-    for chunk, switch in enumerate(switches, start=1):
-        skip = switch - starts[chunk]
-        assert 2 <= skip < STEPS  # more than the instant case's one, less than the whole chunk
-        assert executed[switch] == chunk * STEPS + skip
+    executed = [float(action[0]) for action in station.actions]
+    assert rows.starts == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert executed == [0.0, 0.0, 5.0, 10.0, 20.0, 30.0, 40.0, 50.0]
 
 
-def test_an_overrunning_compute_warns_once_and_still_produces_actions(capsys):
-    """A compute longer than the chunk cannot hide: the loop warns once and falls back, without hang."""
-    short = 4
-    station, bundle = run_loop(
-        prefetch=True, compute_cycles=2.0 * short, ticks=3 * short, n_action_steps=short
+# ---------------------------------------------------------------- the coverage fallback
+
+
+def test_a_compute_that_overruns_the_whole_chunk_holds_the_last_action_and_warns_once(capsys):
+    """No covering chunk: the station still gets an action -- the last executed one -- and one warning.
+
+    The first chunk (``L = 4``) covers ticks 0..3; the worker's next compute is scripted at ten cycles,
+    so it cannot be taken before tick 11 and ticks 4..7 have nothing to average. The held plan is the
+    one the held action was reported with.
+    """
+    hook = Hook()
+    station, _ = run_loop(
+        compute_cycles=[0.0, 10.0],
+        ticks=8,
+        n_action_steps=4,
+        ensemble_decay=0.0,
+        hook=hook,
     )
 
     out = capsys.readouterr().out
-    assert out.count("prefetch cannot keep up") == 1
-    assert len(station.actions) == 3 * short
+    assert out.count("no chunk covers") == 1  # once per episode, not once per held tick
+    assert [float(action[0]) for action in station.actions] == [0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0]
+    assert hook.executed[4:] == [3.0] * 4  # the last executed action, re-sent
+    assert hook.plans[4:] == [3.0] * 4  # ... with the plan it was reported with
     assert all(np.all(np.isfinite(action)) for action in station.actions)
-    assert bundle.acts >= 3 * short
 
 
-def test_the_recorder_row_lands_at_the_prefetch_start_with_the_new_chunks_command():
-    """The row is the observation the new chunk saw, at the tick it was captured, not at the switch."""
+# ---------------------------------------------------------------- the recorder rows and the counts
+
+
+def test_every_compute_records_its_own_start_observation_and_command():
+    """The recorder row is written at each compute's start, for the observation it is computed from.
+
+    An instant compute starts one chunk per tick (tick 0's is synchronous, tick 1's is the worker's
+    first, and every later take starts the next), so the rows are ticks 0, 1, 2, ... and each row's
+    served command is the one that chunk's ``act`` later received.
+    """
     rows = Rows()
-    station, bundle = run_loop(prefetch=True, compute_cycles=0.0, ticks=STEPS + 1, states=rows)
+    _, bundle = run_loop(compute_cycles=0.0, ticks=3, states=rows)
 
-    assert len(rows.calls) == 2
-    first, second = rows.calls
-    assert first["tick"] == 0  # the episode's first chunk: the boundary and the capture are tick 0
-    assert second["tick"] == STEPS - 2  # the prefetch start (two-cycle slack), before the switch
-    assert second["batch"] is bundle.batches[1]  # the raw batch the worker prepared
-    np.testing.assert_array_equal(second["deflection"], DEFLECTION)
-    np.testing.assert_array_equal(second["served"], bundle.commands[1])  # the new chunk's command
-    assert len(station.actions) == STEPS + 1
+    assert rows.starts == [0, 1, 2]
+    for chunk, row in enumerate(rows.calls):
+        np.testing.assert_array_equal(row["deflection"], DEFLECTION)
+        np.testing.assert_array_equal(row["served"], bundle.commands[chunk])
+        assert row["batch"]["task"] == "pick the cube"  # the un-preprocessed batch, before prepare
+
+
+def test_the_counts_are_one_prepare_and_a_full_chunk_of_acts_per_compute():
+    """One ``prepare`` and ``L`` ``act`` calls per compute, at whatever cadence the compute allows.
+
+    An instant compute is one chunk per tick; a two-cycle compute is one chunk every second tick, so
+    the counts follow the recorded starts rather than a fixed schedule.
+    """
+    instant = Rows()
+    _, instant_bundle = run_loop(compute_cycles=0.0, ticks=6, states=instant)
+    assert instant_bundle.prepares == len(instant.starts) == 6
+    assert instant_bundle.acts == 6 * STEPS  # the tail chunk finished during the last station step
+
+    rows = Rows()
+    _, bundle = run_loop(compute_cycles=2.0, ticks=4 * STEPS, states=rows)
+    assert bundle.prepares == len(rows.starts)  # every recorded start is one prepare
+    # every completed chunk is a full chunk of acts; the run closes a compute still in flight
+    assert (bundle.prepares - 1) * STEPS <= bundle.acts <= bundle.prepares * STEPS
