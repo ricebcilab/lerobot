@@ -32,6 +32,8 @@ uv run --extra pi python -c "import threepio; print(threepio.__version__)"
 `neodroid-threepio` is not on PyPI: `uv build` builds every workspace package, and the install brings
 `threepio` plus `numpy` and `websocket-client` -- no station packages, no `torch`. Do not install
 `neodroid` from PyPI: that name is an unrelated project, and `neodroid-artoo` belongs on `bb8` only.
+`uv sync` prunes the manually installed client, so repeat the `neodroid-threepio` install after any
+sync; a plain `uv run` afterwards does not prune it.
 The shorthand `uv run mars-franka <command>` works after that `uv sync --extra pi`; every command in
 this folder passes `--extra pi` explicitly, the form that does not depend on which extras the
 environment was last synced with.
@@ -912,8 +914,9 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
 - **`Disconnected`** — the client cannot reach `artoo` at `10.42.0.1:9090`: the station is not
   running, `r2d2-droid` still owns the arm, or the port is wrong. Stop the container
   (`docker rm -f r2d2-droid`), check the cable to `bb8`, start `.venv/bin/artoo --config artoo.toml`
-  and read its stderr log, then `ping 10.42.0.1`. The probe's station section is safe to run until it
-  passes.
+  and read its stderr log, then `ping 10.42.0.1`. Connection refused with artoo started usually
+  means artoo exited at startup because one device failed to open; read its stderr. The probe's
+  station section is safe to run until it passes.
 - **`SessionBusy`** — another client owns the station. Close it, or wait for its socket to time out;
   one session owns the station at a time.
 - **`ActionTimeout`** — no request reached the station within `action_timeout_s`. Raise it in

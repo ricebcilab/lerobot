@@ -224,6 +224,20 @@ class FakeStation:
         """Nothing to discard: neodroid records no dataset."""
 
 
+def is_client_error(error: BaseException) -> bool:
+    """Whether ``error`` is one threepio raises: the station is down, busy, slow or misbehaving.
+
+    Imported lazily so ``station`` stays importable without the client (the suite and ``--dry-run``).
+    If threepio is not installed at all, the ImportError is already the user-facing error, so no
+    client error can be in flight here.
+    """
+    try:
+        import threepio
+    except ImportError:
+        return False
+    return isinstance(error, threepio.ThreepioError)
+
+
 # ---------------------------------------------------------------- the action and the two dictionaries
 
 

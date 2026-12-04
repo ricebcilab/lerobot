@@ -13,6 +13,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import types
 from dataclasses import replace
 from pathlib import Path
 
@@ -1136,6 +1137,31 @@ def test_study_reaches_the_runner_with_the_configs_block(tmp_path, monkeypatch, 
         }
     ]
     assert f"study: {tmp_path / 'study' / 'run1'}" in capsys.readouterr().out
+
+
+def test_a_client_error_is_one_line_and_exit_two(tmp_path, monkeypatch, capsys):
+    """A station that is down raises threepio's ``Disconnected``: a user error, not a traceback."""
+    threepio = types.ModuleType("threepio")
+
+    class ThreepioError(Exception):
+        pass
+
+    class Disconnected(ThreepioError):  # noqa: N818 -- threepio's own name
+        pass
+
+    threepio.ThreepioError = ThreepioError
+    threepio.Disconnected = Disconnected
+    monkeypatch.setitem(sys.modules, "threepio", threepio)
+
+    def refuse(*args, **kwargs):
+        raise Disconnected("cannot connect to ws://10.42.0.1:9090: timed out")
+
+    monkeypatch.setattr(cli, "ThreepioStation", refuse)
+    config_path = _study_config(tmp_path)
+    assert cli.main(["study", "--config", str(config_path), "--prompt", "pick"]) == 2
+    error = capsys.readouterr().err
+    assert error.strip().splitlines() == ["mars-franka: cannot connect to ws://10.42.0.1:9090: timed out"]
+    assert "Traceback" not in error
 
 
 def test_study_hands_the_runner_its_condition(tmp_path, monkeypatch):

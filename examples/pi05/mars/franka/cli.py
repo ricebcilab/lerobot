@@ -91,6 +91,7 @@ from typing import Any
 
 import interface
 import numpy as np
+import station
 from bridge import ARM_DIMS
 from config import (
     SESSION_COMMANDS,
@@ -182,6 +183,11 @@ def main(argv: list[str] | None = None) -> int:
         print("\nmars-franka: interrupted", file=sys.stderr)
         return 130
     except (ValueError, OSError, ImportError) as error:  # config, composition, missing device/asset/client
+        print(f"mars-franka: {error}", file=sys.stderr)
+        return 2
+    except Exception as error:  # a station that is down, busy or slow is a user error, not a bug
+        if not station.is_client_error(error):
+            raise
         print(f"mars-franka: {error}", file=sys.stderr)
         return 2
 
