@@ -568,8 +568,9 @@ def _device(bundle: Bundle) -> Any:
 def teleop_action(served7: NDArray, gripper_closed: bool) -> NDArray:
     """The operator's 8-wide action: the served 7 joint commands and the binarized gripper button.
 
-    Teleop never touches a policy: the station's response is ``[served7, 1.0 if closed else 0.0]`` in
-    action units (``station.action_dict`` clips the first seven and binarizes the gripper at 0.5).
+    Teleop never touches a policy: the action is ``[served7, 1.0 if closed else 0.0]`` in action units.
+    The operator's button is already 0 or 1, and the station's ``served_action`` clips the joints and
+    the gripper to [0, 1]; it does not binarize.
     """
     served = np.asarray(served7, dtype=np.float64).reshape(-1)
     if served.shape != (ARM_DIMS,):

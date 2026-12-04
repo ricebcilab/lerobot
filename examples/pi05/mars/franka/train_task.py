@@ -204,8 +204,8 @@ def _demos_path(path: str | Path) -> Path:
     path = Path(path)
     if not path.is_dir():
         raise ValueError(
-            f"[task] demos: {path} is not a downloaded demonstrations dataset. Record demonstrations first "
-            "with `mars-franka teleop --record NAME` (it downloads one to [recording] dir), then point "
+            f"[task] demos: {path} is not a downloaded demonstrations dataset. Record demonstrations "
+            "first (the archived mars-franka branch's `teleop --record NAME` still does), then point "
             "[task] demos at that dataset"
         )
     return path

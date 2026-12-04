@@ -1156,12 +1156,17 @@ def test_study_hands_the_runner_its_condition(tmp_path, monkeypatch):
     assert seen == [True]
 
 
-def test_study_reports_a_missing_dependency_as_one_line(tmp_path, capsys):
-    """The runner opens the station before the block; without threepio that is one line, no traceback."""
+def test_study_reports_a_missing_dependency_as_one_line(tmp_path, monkeypatch, capsys):
+    """The runner opens the station before the block; a missing client is one line, no traceback."""
+
+    def missing(*args, **kwargs):
+        raise ImportError("threepio is not installed; build and install the neodroid client wheel")
+
+    monkeypatch.setattr(cli, "ThreepioStation", missing)
     config_path = _study_config(tmp_path)
     assert cli.main(["study", "--config", str(config_path), "--prompt", "pick"]) == 2
     error = capsys.readouterr().err
-    assert "threepio" in error and "Traceback" not in error
+    assert "threepio is not installed" in error and "Traceback" not in error
     assert len(error.strip().splitlines()) == 1
 
 

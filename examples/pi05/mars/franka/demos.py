@@ -33,10 +33,11 @@ raw station observation dict -- full ``(H, W, C)`` uint8 frames, not letterboxed
 why the trainer feeds it to ``station.observation_batch`` and then its own pre-processors; doing that
 here would hide the station's one letterbox behind a second one.
 
-**Sampling.** The control loop asks the policy for a chunk once every ``n_action_steps`` ticks
-(``loop.Loop._tick``), so a sample starts at each of those boundaries and its action chunk is the
-next ``chunk_size`` recorded actions, clamped at the episode's end by repeating the last one. An
-episode shorter than ``chunk_size`` has no whole chunk to demonstrate and is refused by episode.
+**Sampling.** The control loop computes a chunk whenever its prefetch worker is free and executes the
+temporal ensemble of every chunk still covering the tick (``loop.Loop``); the states recorder writes
+one row per compute start, so a sample starts at each recorded row and its action chunk is the next
+``chunk_size`` recorded actions, clamped at the episode's end by repeating the last one. An episode
+shorter than ``chunk_size`` has no whole chunk to demonstrate and is refused by episode.
 
 ``open_demos`` is the only place that imports ``lerobot.datasets`` (lazily, inside the function):
 the ``dataset`` extra is optional, so this module and its tests stay numpy-only. :func:`split` is
