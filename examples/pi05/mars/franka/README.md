@@ -30,7 +30,7 @@ uv run --extra pi python -c "import threepio; print(threepio.__version__)"
 ```
 
 `neodroid-threepio` is not on PyPI: `uv build` builds every workspace package, and the install brings
-`threepio` plus `numpy` and `websocket-client` — no station packages, no `torch`. Do not install
+`threepio` plus `numpy` and `websocket-client` -- no station packages, no `torch`. Do not install
 `neodroid` from PyPI: that name is an unrelated project, and `neodroid-artoo` belongs on `bb8` only.
 The shorthand `uv run mars-franka <command>` works after that `uv sync --extra pi`; every command in
 this folder passes `--extra pi` explicitly, the form that does not depend on which extras the
@@ -72,7 +72,7 @@ the install; the arm is not involved.
 
 ## The station on bb8
 
-The arm, the two ZED cameras and the Robotiq gripper are on `bb8`, which runs `artoo` — neodroid's
+The arm, the two ZED cameras and the Robotiq gripper are on `bb8`, which runs `artoo` -- neodroid's
 station, a native process from a `uv` venv, not the old `r2d2-droid` Docker container. The two stacks
 must never own the arm at once, so stop the container before starting the station:
 
@@ -97,7 +97,7 @@ the franky wheel installed above.
 `artoo.toml` is `~/neodroid/artoo.toml`. Its `[server]` keeps port **9090** and `rate_hz = 15.0`;
 `[robot]` sets `reset_on_start = true`; `[gripper]` names the Robotiq by its stable path,
 `/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAAL8UB3-if00-port0`; `[cameras]` names the two ZED serials
-by the policy keys — `observation/wrist_image_left` (14452055) and
+by the policy keys -- `observation/wrist_image_left` (14452055) and
 `observation/exterior_image_1_left` (23474280), each 320x180 RGB. Set `action_timeout_s = 3600.0`,
 not the migration's 10 s: the session preloads the policy before its first `reset()`, and both the
 session prompt and the study's outcome prompt block on the operator, so a short timeout would close
@@ -106,7 +106,7 @@ the station while a human reads the screen.
 Before the policy, with the e-stop in reach:
 
 1. Desk: joints unlocked, FCI active, end-effector load 1.1 kg / CoM `[0, 0, 0.057]`.
-2. `id -nG | grep dialout` — the gripper's serial needs the group; log out and in if it is missing.
+2. `id -nG | grep dialout` -- the gripper's serial needs the group; log out and in if it is missing.
 3. `.venv/bin/python scripts/hardware_check.py --ip 172.16.0.2 --wrist-serial 14452055 \
    --exterior-serial 23474280 --yes` is green.
 4. `.venv/bin/python scripts/station_smoke.py --config artoo.toml --yes` starts and stops the real
@@ -196,7 +196,7 @@ Copy the report's hardware facts into the config while the report is fresh:
 | reset pose | `reset pose q (...)` | `[command] q0` is pinned to the measured session pose; `[]` would take the station's reset pose each session |
 | the lift and the gain | `q0:`, `F7 (7x7, ...)`, `gain:` | the session record: this is the file's `[readout]`, which a run applies only when it passes `--corrupted` |
 | noise sigma | `noise sigma (8 dims: 7 command dims + gripper; the loop's noise is the first 7)` | check it against `[readout] noise`; the loop's command is 7 wide, the gripper is not noised |
-| gripper ends | by hand at the first teleop: which `gripper_position` value closes the jaws | the session record; `1.0` is the closed end in `station.action_dict` |
+| gripper ends | by hand at the first teleop: which `gripper_position` value closes the jaws | the session record; the station clips the dim to [0, 1] (0 open, 1 closed) and does not binarize it |
 | third image | `third camera: omitted ...` or `present` | `[cameras] third` |
 | checkpoint facts | `type:`, `chunk_size:`, `n_action_steps:`, `num_inference_steps:`, `dims`, `dtype`, `use_relative_actions`, `image keys` | the session record; the config overrides `n_action_steps` and `dtype` |
 
@@ -225,10 +225,12 @@ which uses the **clean** readout: no corruption and no noise.
 uv run --extra pi mars-franka teleop --config /tmp/mars-franka-bringup.toml
 ```
 
-The arm should follow the stick gently and stop when you let go. The gripper toggles on a button
-press. The header's `source:` line names the hidraw node the source picked and its tare; leave the
-stick at rest at start-up (the device reports only when the stick changes), and the first push selects
-the node, so the header may say `no translation report yet, the first to report is used` until then.
+The arm should follow the stick gently and stop when you let go. The gripper is a continuous dim on
+the wire, 0 open and 1 closed, and the button commands the two ends; the station clips whatever the
+policy sends to [0, 1]. The header's `source:` line names the hidraw node the source picked and its
+tare; leave the stick at rest at start-up (the device reports only when the stick changes), and the
+first push selects the node, so the header may say `no translation report yet, the first to report is
+used` until then.
 If the arm does not move while you push, no node delivered a report: each device exposes several
 nodes and only one carries the motion, so a node silent while you push is a wrong node, not a dead
 device. If an axis moves the wrong way, fix `[spacemouse] source` or `sign` and run it again;
@@ -247,10 +249,10 @@ uv run --extra pi mars-franka autonomous --prompt "put the red block in the bowl
 ```
 
 The policy alone, no operator, and nothing to serve a command against: the readout is not involved.
-It should move toward the object and pause once per chunk; the probe's
-`chunk time` says how long that pause is. An arm that barely moves, or moves somewhere unrelated,
-has a prompt, a camera or a state-vector problem, not a steering one: check the camera frames and the
-probe's brightness numbers before changing anything.
+It should move toward the object continuously; the prefetch (below) computes the next chunk while the
+current one runs, so the probe's `chunk time` is compute that overlaps the motion, not a pause. An arm
+that barely moves, or moves somewhere unrelated, has a prompt, a camera or a state-vector problem, not
+a steering one: check the camera frames and the probe's brightness numbers before changing anything.
 
 ### 3. Teleop with the corrupted readout (explicit)
 
@@ -360,12 +362,18 @@ composed lazily, so a bad line -- an unknown command, a bad flag, a missing chec
 config that does not decode -- prints one line and leaves the session up, with the model it already
 has.
 
-**Async chunk prefetch.** `configs/franka-async.toml` is the shipped config with the prefetch path on
-(`[policy] prefetch = true`, `n_action_steps = 15`, `[steering] pinned_steps = 15`): one worker thread
-computes the next chunk while the loop executes the installed one, so the station gets one action per
-66.7 ms cycle instead of 133-324 ms of silence at every boundary. Pass it to any session command with
-`--config examples/pi05/mars/franka/configs/franka-async.toml`; `diagnose` on that run should then show
-a `step_wait` near 66 ms (not the compute time) and about 15 steps/s, with no boundary pause.
+**Chunk prefetch.** The loop always prefetches: one worker thread computes the next chunk while the
+loop executes the installed one, so the station gets one action per 66.7 ms cycle instead of 135-322 ms
+of silence at every boundary. The schedule is dynamic -- a chunk records its observation tick and
+compute wall time, and the next compute starts `d_est = ceil(seconds / period) + 1` cycles before the
+installed actions run out -- and the prefetched chunk was observed `d` cycles before the switch, so
+the loop discards its first `d` actions (their cycles already passed) and runs the rest. A chunk of
+`L` actions yields `L - d` usable ones, so a continuous stream needs `L >= 2d`; under FRS `d` is about
+5, and the one config executes the checkpoint's own 15-action chunk (`n_action_steps = 15`) and pins
+all of it (`pinned_steps = 15`). There is one policy path: no flag, no second config. The first chunk
+is still computed synchronously at tick 0, so each episode opens with one small burst. If a step is
+late anyway, artoo applies it at arrival and sends the observation at once, so the loop catches up in
+a burst instead of drifting.
 
 ## Phase B: train and validate the user module
 
@@ -918,18 +926,36 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
 
 ## Troubleshooting
 
-- **`ModuleNotFoundError: c3po`** — install it editable from the lerobot checkout:
-  `uv pip install -e ../c3po`. It is not on PyPI, so a fresh machine needs the clone.
-- **The station is unreachable** — c3po raises `RobotNotFoundError` (or the probe's station section
-  prints `[UNAVAILABLE] ImportError`/`RobotNotFoundError`). Check the Ethernet cable to `bb8`, that
-  r2d2 is running, and `ping 10.42.0.1`. The probe's station section is safe to run until it passes.
+- **`ModuleNotFoundError: threepio`** — the client is not installed. Build and install it from the
+  neodroid checkout as in Install (`uv build --all-packages --out-dir dist`, then
+  `uv pip install --find-links dist neodroid-threepio`). It is not on PyPI.
+- **`Disconnected`** — the client cannot reach `artoo` at `10.42.0.1:9090`: the station is not
+  running, `r2d2-droid` still owns the arm, or the port is wrong. Stop the container
+  (`docker rm -f r2d2-droid`), check the cable to `bb8`, start `.venv/bin/artoo --config artoo.toml`
+  and read its stderr log, then `ping 10.42.0.1`. The probe's station section is safe to run until it
+  passes.
+- **`SessionBusy`** — another client owns the station. Close it, or wait for its socket to time out;
+  one session owns the station at a time.
+- **`ActionTimeout`** — no request reached the station within `action_timeout_s`. Raise it in
+  `artoo.toml` (this example runs `3600.0`): the session preloads the policy before the first
+  `reset()`, and both the session prompt and the study's outcome prompt block on the operator.
+- **franky `IncompatibleVersionException`** — the franky wheel does not match the robot server.
+  Install the `by-robot-server-version/5/` wheel from Install and restart with `.venv/bin/artoo`.
+- **The gripper's serial reports `Permission denied`** — the user is not in `dialout`, or a stale
+  session hides the group. `id -nG | grep dialout`, then add the group and log out and in (or
+  `newgrp dialout`), and run `hardware_check.py` again.
+- **`uv run artoo` loses franky** — `uv run` re-syncs the venv from the lockfile and removes the
+  manually installed franky wheel. Use `.venv/bin/artoo`.
+- **Ctrl-C mid-step desyncs the connection** — an interrupted step leaves threepio's strict request
+  sequence out of step. The session closes and reopens the station after the aborted trial (one
+  printed line); if the next command still fails, start a new session.
 - **A 401 from the tokenizer** — the PaliGemma tokenizer is gated: accept the license for
   `google/paligemma-3b-pt-224` on the Hub and run `hf auth login` (or set `HF_TOKEN`). Everything
   cached? Set `HF_HUB_OFFLINE=1` to skip the check.
-- **`--dry-run` passes but the real run fails** — the dry run builds fakes: no c3po, no SpaceMouse, no
-  checkpoint, no station. A real run needs all of them, plus the statistics file when the readout has
-  noise. The dry run also runs `mars-t`/`mars` without their task checkpoints (they are gitignored), so
-  it checks the composition, not the hardware or the assets.
+- **`--dry-run` passes but the real run fails** — the dry run builds fakes: no threepio, no SpaceMouse,
+  no checkpoint, no station. A real run needs all of them, plus the statistics file when the readout
+  has noise. The dry run also runs `mars-t`/`mars` without their task checkpoints (they are
+  gitignored), so it checks the composition, not the hardware or the assets.
 - **`lerobot/pi05_base` is missing (the scene tokens)** — the task module's scene reads the frozen
   VLM's image tokens, and its `SceneEncoder` loads `lerobot/pi05_base` (about 14 GB) on first use, at
   `train-task` and at `mars-t`/`mars`. Without the weights it refuses to encode rather than run a
@@ -990,37 +1016,20 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   bytes, and its second triple is the rotation. Fix a direction with `[spacemouse] source`/`sign`
   after a low-gain jog; put a per-axis sensitivity in `[spacemouse] gain`, not in the sign, which is
   strictly +1/-1. The probe cannot see a sign because that needs motion.
-- **The arm starts and stops at every replan** — the chunk-boundary pause, not a control fault. The
-  operator's traces measure the client at 135 ms (autonomous), 260 ms (`fc`) or 322 ms (`frs`; the
-  reversal adds ~60 ms) per chunk, and the arm holds its last target meanwhile: at
-  `n_action_steps = 8` that is a 135-322 ms hold every 533 ms. The loop does not hide it (no prefetch,
-  no compile, no real-time chunking). Check that c3po's `fresh-step` branch is installed first: an
-  older `Robot.step` returns the oldest queued observation, so the client bursts 3-5 actions into one
-  cycle and the station keeps only the last; reinstall it editable from that branch with
-  `uv pip install -e ../c3po`. If the pause itself matters, copy the config and set
-  `[policy] n_action_steps = 15` (the checkpoint's own chunk): the same chunk cost then spans 1000 ms of
-  actions instead of 533 ms, halving the pause frequency, at the cost of a longer executed prefix
-  before the operator's next command is read. The steered modes pin 8 of the executed steps
-  (`[modes.*] pinned_steps`), so their mix changes; raise `pinned_steps` with it. The probe prints this
-  cost once as `chunk time` and `steered chunk time fc`/`frs`.
-- **The arm moves about a fifth of what I ask** — expected, not a scale fault. A `joint_velocity`
-  action is a target delta (`q_d = q + 0.2·v`), and DROID's 1 kHz impedance loop realises only
-  0.2-0.28 of it per cycle, so one action unit moves the arm ~0.04-0.056 rad per 15 Hz cycle, not 0.2.
-  The `0.2 rad per unit` in `DESIGN.md` is the target. `jog.py` holds one constant command and reports
-  the realised speed; a ratio of 0.2-0.28 to the convention is the design, not a fault. The jog also
-  prints the reset hold separately: `reset()` homes the arm with a blocking slew, so a trial's first
-  ~0.5 s is the tail of that motion, not a response to the command.
-- **The wrist hovers and does not move** — partly the hardware. r2d2's controller notes a ~0.045 rad
-  stiction deadband on joint 7 that swallows fine wrist corrections, mitigated by raising K7 from 10
-  to 30 (which shrinks the deadband to ~0.015 rad) and trimming the elbow and wrist action gains to
-  0.7 and 0.6 (`station.droid.yaml`). Some of the apparent hover was also the dropped commands above.
-  The same jog with `--joint 6` measures the joint.
-
-Two throwaway scripts measure these directly, from this folder: `python diagnose.py --config
-configs/franka.toml --mode frs --steps 200 --prompt "pick the cube" --out /tmp/diag_frs.npz` then
-`python diagnose.py --report /tmp/diag_frs.npz` prints one run's plant, gripper and step-clock report,
-and `python jog.py --config configs/franka.toml --joint 3 --amplitudes 0.05 0.1 0.2 0.35 --seconds 0.8
---settle 0.4 --out /tmp/jog.npz` holds one joint at a constant command. Neither is a runbook command.
+- **The arm moves less than the command convention says** — expected, and the ratio is this stack's.
+  A `joint_velocity` action is a target delta (`q_d = q + 0.2·v`), and the impedance loop realises only
+  part of it per cycle; artoo is DROID-exact (no n-droids damping, per-joint gains or pace clamp), so
+  measure the realised fraction on this station before trusting a number. The old stack's 0.2-0.28
+  band is not artoo's: its data and these are not comparable. `jog` holds one constant command and
+  reports the realised speed, and it prints the reset hold separately: `reset()` homes the arm with a
+  blocking slew, so a trial's first ~0.5 s is the tail of that motion, not a response to the command.
+- **The wrist hovers and does not move** — the DROID plant's wrist deadband, back on this stack. The
+  old station deviated from DROID to hide it: K7 30 instead of 10, KQD 1.7, and elbow/wrist action
+  trims of 0.7 and 0.6, against a ~0.045 rad deadband on joint 7. artoo uses DROID's exact gains
+  (`artoo/droid.py`, no trims), so expect the deadband and a stronger elbow/wrist response per action.
+  Measure joint 7 with `python jog.py --config configs/franka.toml --joint 6 --amplitudes 0.05 0.1 0.2
+  0.35 --seconds 0.8 --settle 0.4 --out /tmp/jog.npz` before changing a number, and do not re-create
+  the old trims. The jog is a throwaway script, not a runbook command, and the station now paces it.
 
 - **`train-user`/`validate-user` refuse a states file collected under a different interface** — the
   states meta records the interface's SHA-256 (the `[spacemouse]` mapping and scales, the `[command]`
