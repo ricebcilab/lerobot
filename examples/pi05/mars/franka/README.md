@@ -14,7 +14,9 @@ robot, and the design of that block is in the Phase C section. Phase D runs that
 a block of trials over the config's arms, with a scene reset and one y/n outcome per trial, and
 `analyse` reads the block's records and prints the per-arm table and the paired tests. There is no
 recording on neodroid yet: `--record` fails with one line, and the datasets the trainers read are the
-old stack's. `DESIGN.md` is the interface contract; this file is the runbook.
+old stack's. `DESIGN.md` is the interface contract; [`RUNBOOK.md`](RUNBOOK.md) is the copy-paste
+hardware sequence (station, install, probe, jog, teleop, block, analyse, failure table), and this file
+is the reference behind it.
 
 Everything below runs from the lerobot checkout on `chopper`.
 
@@ -26,6 +28,8 @@ uv sync --extra pi
 git clone https://github.com/andywang0321/neodroid.git ~/neodroid-src
 (cd ~/neodroid-src && uv build --all-packages --out-dir dist)
 uv pip install --find-links ~/neodroid-src/dist neodroid-threepio
+# or, when a neodroid checkout already exists (no wheel build):
+# uv pip install -e ~/neodroid/packages/neodroid-threepio
 uv run --extra pi python -c "import threepio; print(threepio.__version__)"
 ```
 
