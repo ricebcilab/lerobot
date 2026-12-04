@@ -1,19 +1,20 @@
 # Running MARS on the Franka
 
-This folder runs π0.5-DROID on an N-Droids Franka station through `c3po`, steered by a 3Dconnexion
-SpaceMouse. The policy runs on `chopper` (the GPU machine, a 5090); the arm, the two ZED cameras and
-the Robotiq gripper are on `bb8`, which runs the r2d2 server that c3po talks to at `10.42.0.1:9090`.
-Phase A can do six things: `teleop` (the operator alone, and the demo-recording path), `autonomous`
-(the policy alone), and `fc`, `frs`, `mars-f` (the three methods whose numbers already exist), plus
+This folder runs π0.5-DROID on a neodroid Franka station: `threepio` on `chopper` (the GPU machine, a
+5090) drives `artoo` on `bb8` at `10.42.0.1:9090`, with a 3Dconnexion SpaceMouse. The arm, the two ZED
+cameras and the Robotiq gripper are on `bb8`; the station is a native process from a `uv` venv, not
+the old `r2d2-droid` container. Phase A can do six things: `teleop` (the operator alone), `autonomous`
+(the policy alone), `fc`, `frs`, `mars-f` (the three methods whose numbers already exist), plus
 `probe` (the read-only bring-up report). Phase B adds the learned user module: `--record-states`
 collects the states a session visits, `train-user` calibrates the module on them, `validate-user`
 compares it offline against the fixed methods, and `mars-u` runs it. Phase C adds the learned task
-module: `teleop --record` records demonstrations, `train-task` trains the module on them, and `mars-t`
-(FRS with the task module) and the composed `mars` (FRS with both learned modules) run it; S2's
-verdict is task success on the robot, and the design of that block is in the Phase C section.
-Phase D runs that verdict: `study` is a block of trials over the config's arms, with a scene reset and
-one y/n outcome per trial, and `analyse` reads the block's records and prints the per-arm table and
-the paired tests. `DESIGN.md` is the interface contract; this file is the runbook.
+module: `train-task` trains it on a demonstrations dataset, and `mars-t` (FRS with the task module)
+and the composed `mars` (FRS with both learned modules) run it; S2's verdict is task success on the
+robot, and the design of that block is in the Phase C section. Phase D runs that verdict: `study` is
+a block of trials over the config's arms, with a scene reset and one y/n outcome per trial, and
+`analyse` reads the block's records and prints the per-arm table and the paired tests. There is no
+recording on neodroid yet: `--record` fails with one line, and the datasets the trainers read are the
+old stack's. `DESIGN.md` is the interface contract; this file is the runbook.
 
 Everything below runs from the lerobot checkout on `chopper`.
 
@@ -21,13 +22,19 @@ Everything below runs from the lerobot checkout on `chopper`.
 
 ```bash
 uv sync --extra pi
-uv pip install -e ../c3po
+# the client: build threepio's wheels from the neodroid checkout, then install them here
+git clone https://github.com/andywang0321/neodroid.git ~/neodroid-src
+(cd ~/neodroid-src && uv build --all-packages --out-dir dist)
+uv pip install --find-links ~/neodroid-src/dist neodroid-threepio
+uv run --extra pi python -c "import threepio; print(threepio.__version__)"
 ```
 
-`c3po` is not on PyPI: clone it beside the lerobot checkout and install it editable. The shorthand
-`uv run mars-franka <command>` works after that `uv sync --extra pi`; every command in this folder
-passes `--extra pi` explicitly, the form that does not depend on which extras the environment was last
-synced with.
+`neodroid-threepio` is not on PyPI: `uv build` builds every workspace package, and the install brings
+`threepio` plus `numpy` and `websocket-client` — no station packages, no `torch`. Do not install
+`neodroid` from PyPI: that name is an unrelated project, and `neodroid-artoo` belongs on `bb8` only.
+The shorthand `uv run mars-franka <command>` works after that `uv sync --extra pi`; every command in
+this folder passes `--extra pi` explicitly, the form that does not depend on which extras the
+environment was last synced with.
 
 The checkpoint needs openpi's DROID statistics, which it does not ship. Download them once, exactly as
 [`assets/README.md`](assets/README.md) records:
@@ -54,7 +61,7 @@ run `hf auth login` once, or put a token in `HF_TOKEN`. With every file already 
 `HF_HUB_OFFLINE=1` skips the check. A 401 at start-up is that token, not the arm.
 
 Sanity check the install without hardware: a dry run builds a fake station, a fake source and a fake
-bundle, prints every action and never imports c3po, torch or a checkpoint.
+bundle, prints every action and never imports threepio, torch or a checkpoint.
 
 ```bash
 uv run --extra pi mars-franka teleop --dry-run --steps 4
@@ -63,11 +70,56 @@ uv run --extra pi mars-franka teleop --dry-run --steps 4
 Four trace lines and an exit status of 0 mean the composition is wired. If this fails, the problem is
 the install; the arm is not involved.
 
+## The station on bb8
+
+The arm, the two ZED cameras and the Robotiq gripper are on `bb8`, which runs `artoo` — neodroid's
+station, a native process from a `uv` venv, not the old `r2d2-droid` Docker container. The two stacks
+must never own the arm at once, so stop the container before starting the station:
+
+```bash
+docker rm -f r2d2-droid 2>/dev/null || true
+```
+
+Install and serve from the neodroid checkout; the full install is `neodroid/docs/hardware-deploy.md`:
+
+```bash
+cd ~/neodroid
+uv sync --group dev
+uv pip install "franky-control==2.1.0+libfranka.0.9.2" \
+  --extra-index-url "https://timschneider42.github.io/franky/whl/by-robot-server-version/5/"
+uv pip install --python .venv/bin/python pyrobotiqgripper
+.venv/bin/artoo --config artoo.toml
+```
+
+Use `.venv/bin/artoo`, never `uv run artoo`: `uv run` re-syncs the venv from the lockfile and removes
+the franky wheel installed above.
+
+`artoo.toml` is `~/neodroid/artoo.toml`. Its `[server]` keeps port **9090** and `rate_hz = 15.0`;
+`[robot]` sets `reset_on_start = true`; `[gripper]` names the Robotiq by its stable path,
+`/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAAL8UB3-if00-port0`; `[cameras]` names the two ZED serials
+by the policy keys — `observation/wrist_image_left` (14452055) and
+`observation/exterior_image_1_left` (23474280), each 320x180 RGB. Set `action_timeout_s = 3600.0`,
+not the migration's 10 s: the session preloads the policy before its first `reset()`, and both the
+session prompt and the study's outcome prompt block on the operator, so a short timeout would close
+the station while a human reads the screen.
+
+Before the policy, with the e-stop in reach:
+
+1. Desk: joints unlocked, FCI active, end-effector load 1.1 kg / CoM `[0, 0, 0.057]`.
+2. `id -nG | grep dialout` — the gripper's serial needs the group; log out and in if it is missing.
+3. `.venv/bin/python scripts/hardware_check.py --ip 172.16.0.2 --wrist-serial 14452055 \
+   --exterior-serial 23474280 --yes` is green.
+4. `.venv/bin/python scripts/station_smoke.py --config artoo.toml --yes` starts and stops the real
+   station through the client: reset, ten steps, a second reset, both streams, and a clean exit.
+
+The station connects all hardware at startup and exits if the arm, a camera or the gripper cannot
+open; it has no idle grace yet. Protocol data never goes to stdout, so watch its stderr log.
+
 ## Probe first: read the hardware before it moves
 
 The probe loads the checkpoint on the GPU and reads the station and the SpaceMouse. It builds no
 action, so nothing in this folder can move the arm. Keep the e-stop in reach anyway: `reset()` is the
-station's own episode signal, and whatever r2d2 does on reset is r2d2's doing.
+station's own episode signal, and whatever artoo does on reset is artoo's doing.
 
 ```bash
 mkdir -p examples/pi05/mars/franka/outputs/mars_franka
