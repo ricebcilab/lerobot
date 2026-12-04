@@ -114,16 +114,18 @@ class PolicyConfig:
     path: str = "lerobot/pi05_droid"
     stats: Path = EXAMPLE_DIR / "assets" / "droid" / "norm_stats.json"
     device: str = "cuda"
-    n_action_steps: int = 8
+    n_action_steps: int = 15
     dtype: str = "bfloat16"
     # pi0.5 only: build on the meta device and read the checkpoint straight to the GPU, instead of
     # random-initializing 3 B parameters and copying the checkpoint over them. Any failure falls back
     # to the standard load with one warning line; `false` keeps it for the A/B (the default: other
     # callers and the shared policy class keep the standard load).
     fast_load: bool = False
-    # The async loop: compute the next chunk on a worker thread while the installed chunk executes.
-    # The default is the synchronous path (the pause at every chunk boundary is visible, not hidden).
-    prefetch: bool = False
+    # Real-time chunking's exponential temporal ensemble: a chunk's weight is exp(-decay * age), age
+    # in control ticks. 0 is the uniform mean of every chunk that still covers the tick; larger values
+    # trust the newest chunk more. The loop's per-tick action is this mean, so the value also sets how
+    # fast the readout's per-chunk noise is averaged down.
+    ensemble_decay: float = 0.1
 
 
 @dataclass(frozen=True)
@@ -169,7 +171,7 @@ class SteeringConfig:
     lam: int = 1
     ic_gain: str | float = "action"
     n_reversal_steps: int = 10
-    pinned_steps: int = 8
+    pinned_steps: int = 15
     adapter_matrix: str | tuple[tuple[float, ...], ...] | None = None
     adapter_user: Path | None = None
     adapter_task: Path | None = None
@@ -545,7 +547,7 @@ def _policy(table: Any) -> PolicyConfig:
             "n_action_steps": _integer,
             "dtype": _text,
             "fast_load": _flag,
-            "prefetch": _flag,
+            "ensemble_decay": _non_negative,
         },
         "[policy]",
     )

@@ -19,8 +19,14 @@ wrist = "wrist_zed"
 path = "lerobot/pi05_droid"
 stats = "assets/droid/norm_stats.json" # openpi's statistics; gitignored, see assets/README.md
 device = "cuda"
-n_action_steps = 8
+n_action_steps = 15 # the checkpoint's own chunk: one action per control step, one compute per chunk
 dtype = "bfloat16"
+# Real-time chunking's exponential temporal ensemble: a chunk's weight is exp(-decay * age) in control
+# ticks, and a tick executes the weighted mean of every chunk that still covers it. 0 is the plain mean.
+# 0.1 gives the newest chunk full weight and an age-k one e^(-0.1k); three overlapping chunks average the
+# per-step readout noise to ~0.6x its per-chunk value (raise [readout] noise by the inverse factor to keep
+# the per-step level).
+ensemble_decay = 0.1
 # pi0.5's fast load: build the 3 B parameters on the meta device (shapes only) and read the checkpoint
 # straight to the GPU, then assign its tensors, instead of random-initializing and copying them. It
 # needs a CUDA target and falls back to the standard load on any failure (one warning line). `false`
@@ -59,7 +65,7 @@ seed = 0
 
 [steering]
 n_reversal_steps = 10 # the full reversal (Tang et al.)
-pinned_steps = 8 # the executed prefix: 8/10 is the pin-executed ratio
+pinned_steps = 15 # pin every executed step (the FRS default): all 15 steps of the chunk
 
 # The methods this config ships as tables. `mars-u`, `mars-t` and the composed `mars` name Phase B/C
 # checkpoints that are gitignored until their trainers have run: a run names the missing file.

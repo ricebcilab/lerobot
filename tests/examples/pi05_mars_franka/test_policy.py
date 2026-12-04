@@ -595,7 +595,7 @@ def test_load_bundle_puts_the_run_config_on_the_checkpoint_and_installs_stats(tm
     assert ctx.fake_config.pretrained_path == "lerobot/pi05_droid"
     assert ctx.fake_config.device == "cpu"
     assert ctx.fake_config.dtype == "bfloat16"
-    assert ctx.fake_config.n_action_steps == 8
+    assert ctx.fake_config.n_action_steps == 15
     assert ctx.loaded.evaluations == 1  # the policy is evaluated before use
     assert bundle.policy is ctx.loaded
     assert bundle.preprocessor is ctx.preprocessor and bundle.postprocessor is ctx.postprocessor

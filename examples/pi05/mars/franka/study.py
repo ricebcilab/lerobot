@@ -24,16 +24,21 @@ outcome question, and the records. The reset happens **once**: the loop starts t
 same observation instead of resetting again, so the digest and the record's ``q0`` describe exactly
 the scene the trial's first action was computed on -- which matters because a station's ``reset()``
 is not known to be idempotent. The loop's hook is the per-tick record, called before
-``station.step``: the executed action, the base policy's own chunk step (``Bundle.plan8``), the
-served command and the joint positions the action came from.
+``station.step``: the executed action (in the shared modes the exponential ensemble of every chunk
+that covers the tick, not one chunk's action), the newest covering chunk's own step
+(``Chunk.plans``), the newest covering chunk's served command and the joint positions the action
+came from.
 
 **Authority** (DESIGN.md's formula, the number the depth knobs are supposed to buy): with ``a`` the
 executed action, ``p`` the policy's plan and ``r`` the served command, all in action units,
 ``authority = clip(<a - p, r - p> / ||r - p||^2, 0, 1)`` on dims 0-6, over the steps where ``r`` is
-above ``[command] deadband`` (``lerobot.teleoperators.readout.is_active``). A trial reports the mean
-over its engaged steps, the fraction of steps engaged, and the mean command magnitude while engaged.
-Steps with nothing to decide (``p = r``, no plan in teleop, no command in autonomous) are not measured;
-a trial with no measurable step reports ``null``, not zero.
+above ``[command] deadband`` (``lerobot.teleoperators.readout.is_active``). ``a`` is the tick's
+ensemble while ``p`` and ``r`` are the newest covering chunk's pair, so the number still answers
+"where did the executed action land between this chunk's plan and the command it was steered with",
+with the ensemble treated as the execution. A trial reports the mean over its engaged steps, the
+fraction of steps engaged, and the mean command magnitude while engaged. Steps with nothing to decide
+(``p = r``, no plan in teleop, no command in autonomous) are not measured; a trial with no measurable
+step reports ``null``, not zero.
 
 **Condition.** A block runs the **clean** readout (no corruption, no noise) unless `--corrupted` asks
 for the config's `[readout]` for the whole block. The condition is one flag, not per arm: every trial
@@ -178,8 +183,11 @@ def metrics(executed: NDArray, plan: NDArray, served: NDArray, deadband: float) 
     """The trial's authority, engaged fraction and mean command magnitude, from its rows.
 
     ``executed`` is (T, 8), ``plan`` (T, 8) and ``served`` (T, 7), all in action units (NaN where a
-    mode has no such value). The authority of a step is DESIGN.md's barycentric coordinate of the
-    executed action between the policy's plan and the operator's command, on dims 0-6,
+    mode has no such value). ``executed`` is the loop's per-tick action -- the exponential ensemble of
+    the covering chunks in the shared modes -- while ``plan`` and ``served`` are the newest covering
+    chunk's pair for the same tick (``loop.Loop._ensemble``); a step is therefore measured as the
+    ensemble's position, not one chunk's. The authority of a step is DESIGN.md's barycentric coordinate
+    of the executed action between the policy's plan and the operator's command, on dims 0-6,
     ``clip(<a - p, r - p> / ||r - p||^2, 0, 1)``; it is measured only where the command is above
     ``deadband`` and the step's three values exist. A step where ``p = r`` has nothing to decide and is
     not measured. ``mean_r`` is the mean L2 norm of the served command over the engaged steps.
