@@ -1,11 +1,13 @@
-"""The one control loop: one station step per action, per-chunk batches, readout, recording pattern.
+"""The one control loop: one station step per action, the ensembled policy action, readout, recording.
 
 No c3po, no torch, no checkpoint: the station is ``station.FakeStation``, the bundle and the steering
 policy are counting fakes, and the command source is ``source.py``'s ``FakeSource``. The tests check the
 contract the composition root relies on — one ``station.step`` per action and none elsewhere, one
-``bundle.prepare`` per chunk and one ``bundle.act`` per tick with the chunk's held command, the bridge's
-readout for a known deflection, the seeded corruption draws, the ``mars-f`` adapter sync, and c3po's
-documented recording episode pattern.
+``bundle.prepare`` per computed chunk and one ``bundle.act`` per tick of it, the bridge's readout for a
+known deflection, the seeded corruption draws, the ``mars-f`` adapter sync, and c3po's documented
+recording episode pattern. The real-time executor's own semantics (the ensemble, the worker, the
+fallback) are specified in ``test_prefetch_loop.py``; here a bundle means one compute per tick, because
+the fakes are instant.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,8 +51,19 @@ DEFLECTION = np.array([0.2, -0.1, 0.3, 0.05, -0.05, 0.1])
 # ---------------------------------------------------------------- the fakes
 
 
+CYCLE = 0.001
+"""One fake station cycle, in seconds.
+
+The real station blocks its whole period, and the shared modes' compute runs on a worker thread: with
+an instant ``FakeStation`` the control thread would hold the GIL in a tight loop and the worker could
+not finish between two polls, so the per-tick cadence would depend on the scheduler. A millisecond
+of sleep releases the GIL -- long enough for these tiny fakes -- and keeps the tests deterministic
+without paying the real 66.7 ms.
+"""
+
+
 class _Station(FakeStation):
-    """``FakeStation`` plus the per-step hook a test scripts."""
+    """``FakeStation`` plus one short paced cycle and the per-step hook a test scripts."""
 
     def __init__(self, observations, rate: float = 15.0) -> None:
         super().__init__(observations, rate)
@@ -63,6 +77,7 @@ class _Station(FakeStation):
 
     def step(self, action):
         observation = super().step(action)
+        time.sleep(CYCLE)  # the station's cycle: the prefetch worker gets the interpreter
         self.steps += 1
         if self.on_step is not None:
             self.on_step(self)
@@ -299,80 +314,10 @@ def test_teleop_carries_the_operator_gripper_latch_into_the_action():
 # ---------------------------------------------------------------- the chunk cadence
 
 
-def test_steered_prepares_once_per_chunk_and_holds_the_boundary_command():
-    """One ``prepare`` per chunk and one ``act`` per tick; the command read at the chunk's first tick
-    is held for the chunk, so a stick moved mid-chunk does not move the executed command until the
-    next boundary."""
-    station = _Station(_observations())
-    source = FakeSource(deflection=DEFLECTION)
-    bundle = _CountingBundle()
-    changed = np.array([-0.3, 0.2, 0.0, 0.0, 0.0, 0.0])
-
-    def change_mid_chunk(fake: _Station) -> None:
-        if fake.steps == 1:  # after the first tick, two ticks before the next boundary
-            source.deflection_vector = changed
-
-    station.on_step = change_mid_chunk
-    loop = Loop(
-        config=_config(n_action_steps=4),
-        station=station,
-        mode="steered",
-        source=source,
-        bundle=bundle,
-        steering=_steering(),
-    )
-
-    loop.run(prompt="pick the cube", max_steps=8)
-
-    assert len(bundle.batches) == 2
-    assert len(bundle.commands) == 8
-    assert source.reads == 2  # the stick is read at the two chunk boundaries only
-    assert bundle.resets == 1
-    for command in bundle.commands[:4]:
-        np.testing.assert_allclose(command, _expected_served(DEFLECTION, JOINT))
-    for command in bundle.commands[4:]:
-        np.testing.assert_allclose(command, _expected_served(changed, JOINT))
-
-
-def test_steered_holds_one_served_command_for_the_chunk_when_q_and_the_stick_move():
-    """The whole served command is the chunk boundary's, not each tick's: moving the stick *and* the
-    arm pose mid-chunk changes neither what ``act`` receives nor the trace's ``cmd[...]``."""
-    station = _Station(_observations(joints=[JOINT, JOINT + 0.1, JOINT + 0.2]))
-    source = FakeSource(deflection=DEFLECTION)
-    bundle = _CountingBundle()
-    changed = np.array([-0.3, 0.2, 0.0, 0.0, 0.0, 0.0])
-
-    def change_mid_chunk(fake: _Station) -> None:
-        if fake.steps == 1:  # after the first tick, two ticks before the next boundary
-            source.deflection_vector = changed
-
-    station.on_step = change_mid_chunk
-    loop = Loop(
-        config=_config(n_action_steps=4),
-        station=station,
-        mode="steered",
-        source=source,
-        bundle=bundle,
-        steering=_steering(),
-    )
-
-    loop.run(prompt="pick the cube", max_steps=8, trace=True)
-
-    assert len(bundle.commands) == 8
-    first, second = bundle.commands[0], bundle.commands[4]
-    for command in bundle.commands[:4]:
-        np.testing.assert_array_equal(command, first)  # identical, not merely close
-    for command in bundle.commands[4:]:
-        np.testing.assert_array_equal(command, second)
-    np.testing.assert_allclose(first, _expected_served(DEFLECTION, JOINT))  # tick 0's observation
-    np.testing.assert_allclose(second, _expected_served(changed, JOINT + 0.1))  # tick 4's observation
-    assert not np.allclose(first, second)
-    assert source.reads == 2  # the stick is read at the two chunk boundaries only
-
-
-def test_the_trace_prints_the_held_command_and_no_operator_gripper(capsys):
-    """The trace's ``cmd[...]`` is the command in force, i.e. the held per-chunk one, and the gripper
-    column is ``-`` in the shared modes: that button is not what moves the gripper there."""
+def test_the_trace_prints_the_newest_chunks_command_and_no_operator_gripper(capsys):
+    """The trace's ``cmd[...]`` is the newest covering chunk's served command, and the gripper column
+    is ``-`` in the shared modes: that button is not what moves the gripper there. (Here every compute
+    draws the same clean readout from the same constant pose, so every line's command is that one.)"""
     station = _Station(_observations())
     source = FakeSource(deflection=DEFLECTION, gripper=True)
     loop = Loop(
@@ -409,42 +354,6 @@ def test_the_trace_prints_the_operators_gripper_in_teleop(capsys):
 
     lines = [line for line in capsys.readouterr().out.splitlines() if " cmd[" in line]
     assert [line.rsplit("grip ", 1)[1] for line in lines] == ["0", "1"]
-
-
-def test_the_noise_is_drawn_once_per_chunk_not_once_per_tick(monkeypatch):
-    """The chunk boundary draws the noise: the same seed's commands are the same for 2 chunks whether
-    the chunk is 2 or 4 ticks (and the readout is drawn twice in both), so a seeded run's noise does
-    not depend on ``n_action_steps``."""
-    draws = []
-    real = bridge.readout
-
-    def spy(intent7, matrix7, noise_std7, gain=1.0, rng=None):
-        draws.append(1)
-        return real(intent7, matrix7, noise_std7, gain, rng)
-
-    monkeypatch.setattr(bridge, "readout", spy)
-
-    def chunk_commands(n_action_steps: int) -> tuple[list[np.ndarray], int]:
-        draws.clear()
-        bundle = _CountingBundle()
-        loop = Loop(
-            config=_config(n_action_steps=n_action_steps, readout=ReadoutConfig(noise=0.3, seed=7)),
-            station=_Station(_observations()),
-            mode="steered",
-            source=FakeSource(deflection=DEFLECTION),
-            bundle=bundle,
-            steering=_steering(),
-        )
-        loop.run(prompt="pick", max_steps=2 * n_action_steps)  # two chunks either way
-        return [bundle.commands[0], bundle.commands[n_action_steps]], len(draws)
-
-    short, short_draws = chunk_commands(2)
-    long, long_draws = chunk_commands(4)
-
-    assert short_draws == 2 and long_draws == 2  # one readout per chunk
-    for first, second in zip(short, long, strict=True):
-        np.testing.assert_array_equal(first, second)
-    assert not np.allclose(short[0], short[1])  # the noise is still there
 
 
 def test_the_raw_batch_is_the_stations_observation_under_the_configs_cameras():
@@ -515,16 +424,18 @@ def test_the_scene_pictures_do_not_change_the_actions():
     np.testing.assert_array_equal(np.stack(plain.actions), np.stack(with_scene.actions))
 
 
-def test_autonomous_prepares_once_per_chunk_and_acts_without_a_command():
+def test_autonomous_acts_without_a_command():
+    """Autonomous has no operator: every ``act`` the computes make is handed no command at all, and the
+    station still gets one action per tick (the executor's cadence is ``test_prefetch_loop``'s)."""
     station = _Station(_observations())
     bundle = _CountingBundle()
     loop = Loop(config=_config(n_action_steps=4), station=station, mode="autonomous", bundle=bundle)
 
     loop.run(prompt="pick", max_steps=8)
 
-    assert len(bundle.batches) == 2
-    assert len(bundle.commands) == 8
-    assert all(command is None for command in bundle.commands)
+    assert len(station.actions) == 8  # one action per control tick
+    assert len(bundle.batches) >= 1  # the tick-0 chunk was computed
+    assert bundle.commands and all(command is None for command in bundle.commands)
 
 
 # ---------------------------------------------------------------- the study's per-tick hook
@@ -581,9 +492,14 @@ def test_the_teleop_hook_reports_the_action_sent_the_command_and_the_pose():
         np.testing.assert_array_equal(q7, JOINT)
 
 
-def test_the_steered_hook_reports_the_bundles_plan_and_the_held_command():
-    """The shared modes hand the hook the bundle's ``plan8`` (here deliberately different from the
-    action) and the command held for the chunk, i.e. the one ``act`` received."""
+def test_the_steered_hook_reports_the_newest_chunks_plan_and_command():
+    """The shared modes hand the hook the newest covering chunk's ``plan8`` (here deliberately different
+    from the action, so the two are distinguishable) and that chunk's served command.
+
+    The commands are all the one clean readout of a constant stick and pose, and the plan is the same
+    fixed vector every compute: what this pins is that the hook reports the policy's plan, not the
+    executed action (the ensemble), and a real command.
+    """
     calls = []
     plan = np.linspace(-0.05, 0.05, STATION_DIMS)
     bundle = _CountingBundle(plan=plan)
@@ -599,18 +515,20 @@ def test_the_steered_hook_reports_the_bundles_plan_and_the_held_command():
 
     loop.run(prompt="pick", max_steps=6, on_tick=_hook(calls))
 
+    expected = _expected_served(DEFLECTION, JOINT)
     assert len(calls) == 6
     for tick, (_, action8, plan8, served7, q7) in enumerate(calls):
         np.testing.assert_allclose(action8, station.actions[tick])
-        np.testing.assert_array_equal(plan8, plan)  # the bundle's plan, not the action
-        np.testing.assert_allclose(served7, bundle.commands[tick])
+        np.testing.assert_array_equal(plan8, plan)  # the chunk's plan, not the executed action
+        np.testing.assert_allclose(served7, expected)
         np.testing.assert_array_equal(q7, JOINT)
     assert not np.allclose(plan, station.actions[0])
 
 
-def test_the_autonomous_hook_reports_no_command_and_the_action_as_the_plan():
-    """Autonomous: nothing steered, so the action is the base policy's own chunk step and ``served7``
-    is None."""
+def test_the_autonomous_hook_reports_no_command_and_the_chunks_own_step_as_the_plan():
+    """Autonomous: nothing steered, so ``served7`` is None and the plan is the newest covering chunk's
+    own step. This fake's action is the same vector every chunk and index, so that step equals the
+    executed ensemble; the executor's plan-vs-ensemble split is ``test_prefetch_loop``'s."""
     calls = []
     station = _Station(_observations())
     loop = Loop(
@@ -621,7 +539,7 @@ def test_the_autonomous_hook_reports_no_command_and_the_action_as_the_plan():
 
     for tick, (_, action8, plan8, served7, q7) in enumerate(calls):
         np.testing.assert_allclose(action8, station.actions[tick])
-        np.testing.assert_array_equal(plan8, action8)
+        np.testing.assert_allclose(plan8, action8)
         assert served7 is None
         np.testing.assert_array_equal(q7, JOINT)
 
@@ -1090,19 +1008,24 @@ def _recording_loop(mode: str, states, *, config=None, station=None):
     return loop, station, source, bundle
 
 
-@pytest.mark.parametrize("mode", ["teleop", "autonomous", "steered"])
-def test_a_recorder_gets_one_row_per_chunk_boundary_in_every_mode(mode):
-    """Recording is a chunk-boundary event in all three modes, teleop included (which has no batch)."""
+@pytest.mark.parametrize(
+    ("mode", "expected_ticks"),
+    [("teleop", [0, 4, 8]), ("autonomous", list(range(9))), ("steered", list(range(9)))],
+)
+def test_a_recorder_gets_one_row_per_compute_in_every_mode(mode, expected_ticks):
+    """A recorder row is a compute's start, in all three modes.
+
+    Teleop has no batch to compute, so it records every ``n_action_steps`` ticks. The shared modes
+    record every compute, and these fakes' compute is instant, so from tick 0's synchronous first
+    chunk on there is one per tick.
+    """
     recorder = _Recorder()
     loop, station, _, _ = _recording_loop(mode, recorder)
 
     loop.run(prompt="pick the cube", max_steps=9, states=recorder)
 
-    assert [(call["tick"], call["episode"], call["mode"]) for call in recorder.calls] == [
-        (0, 0, mode),
-        (4, 0, mode),
-        (8, 0, mode),
-    ]
+    assert [call["tick"] for call in recorder.calls] == expected_ticks
+    assert [(call["episode"], call["mode"]) for call in recorder.calls] == [(0, mode)] * len(expected_ticks)
     assert all(call["prompt"] == "pick the cube" for call in recorder.calls)
     for call in recorder.calls:
         np.testing.assert_array_equal(call["joint_position"], JOINT)
@@ -1111,8 +1034,10 @@ def test_a_recorder_gets_one_row_per_chunk_boundary_in_every_mode(mode):
     assert len(station.actions) == 9  # the recording adds no station step
 
 
-def test_the_steered_row_is_the_boundarys_raw_batch_and_held_command():
-    """The recorded batch is the pre-processor's input, and the served command is the chunk's held one."""
+def test_the_steered_row_is_its_owns_raw_batch_and_command():
+    """The recorded batch is the pre-processor's input at that compute's start, and the served command
+    is the one that chunk was computed with. The steer's start is the observation it saw: tick 1's row
+    is the second canned pose, not the first tick's."""
     observations = _observations(joints=[JOINT, JOINT + 0.1, JOINT + 0.2])
     station = _Station(observations)
     bundle = _CountingBundle()
@@ -1126,9 +1051,10 @@ def test_the_steered_row_is_the_boundarys_raw_batch_and_held_command():
         steering=_steering(),
     )
 
-    loop.run(prompt="pick the cube", max_steps=8, states=recorder)
+    loop.run(prompt="pick the cube", max_steps=2, states=recorder)
 
     first, second = recorder.calls
+    assert [first["tick"], second["tick"]] == [0, 1]
     assert first["batch"] is bundle.batches[0] and "prepared" not in first["batch"]
     assert second["batch"] is bundle.batches[1]
     expected = observation_batch(
@@ -1141,10 +1067,10 @@ def test_the_steered_row_is_the_boundarys_raw_batch_and_held_command():
         first["batch"]["observation.images.base_0_rgb"],
         expected["observation.images.base_0_rgb"],
     )
-    np.testing.assert_array_equal(first["served"], bundle.commands[0])
-    np.testing.assert_array_equal(second["served"], bundle.commands[4])
+    np.testing.assert_array_equal(first["served"], bundle.commands[0])  # chunk 0's first act
+    np.testing.assert_array_equal(second["served"], bundle.commands[4])  # chunk 1's first act (L=4)
     np.testing.assert_array_equal(first["deflection"], DEFLECTION)
-    # the state before the action: tick 4's boundary observation is the second canned pose
+    # the state before the action: tick 1's compute saw the second canned pose
     np.testing.assert_array_equal(first["joint_position"], JOINT)
     np.testing.assert_array_equal(second["joint_position"], JOINT + 0.1)
 
@@ -1179,9 +1105,9 @@ def test_an_autonomous_recording_stores_zeros_for_the_operator_columns():
         config=_config(n_action_steps=4), station=station, mode="autonomous", bundle=_CountingBundle()
     )
 
-    loop.run(prompt="pick", max_steps=8, states=recorder)
+    loop.run(prompt="pick", max_steps=2, states=recorder)
 
-    assert len(recorder.calls) == 2
+    assert [call["tick"] for call in recorder.calls] == [0, 1]  # one row per compute
     for call in recorder.calls:
         np.testing.assert_array_equal(call["served"], np.zeros(ARM_DIMS))
         np.testing.assert_array_equal(call["deflection"], np.zeros(TWIST_DIMS))
@@ -1204,7 +1130,8 @@ def test_the_actions_are_the_same_with_and_without_a_recorder(mode, tmp_path):
     recorder = _Recorder()
     with_states = actions(recorder)
 
-    assert len(recorder.calls) == 3  # boundaries at ticks 0, 3, 6
+    # teleop records every n_action_steps (ticks 0, 3, 6); the shared modes every compute (0..6)
+    assert len(recorder.calls) == (3 if mode == "teleop" else 7)
     assert len(without) == len(with_states) == 7
     for one, two in zip(without, with_states, strict=True):
         np.testing.assert_array_equal(one, two)
