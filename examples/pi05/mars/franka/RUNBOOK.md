@@ -22,22 +22,71 @@ expected output and the decision points.
 
 ## 1. Station on bb8
 
-```bash
-# 1.1 the old stack must not own the arm
-docker rm -f r2d2-droid 2>/dev/null || true
-pgrep -af "artoo|r2d2" || true          # expect nothing from the old stack
+**One process owns the arm's FCI and each ZED.** `hardware_check.py`, `station_smoke.py` and `artoo`
+all take them, so they run **one at a time, in this order** — the checks first with artoo stopped,
+then artoo. Running a check while artoo is up is the usual cause of `CAMERA NOT DETECTED` (the ZED
+is already owned) and of `recover failed: ... TCP connection got interrupted` (the FCI is).
 
-# 1.2 check the two settings this run needs in the existing station config
+```bash
+# 1.1 nothing may own the hardware yet
+docker rm -f r2d2-droid 2>/dev/null || true
+pgrep -af "artoo|r2d2" || true          # expect no output; if an artoo from an earlier attempt is there, stop it
+```
+
+```bash
+# 1.2 direct hardware check - artoo stopped
+cd ~/neodroid
+.venv/bin/python scripts/hardware_check.py --ip 172.16.0.2 \
+  --wrist-serial 14452055 --exterior-serial 23474280 --yes
+```
+
+Expected: a JSON object ending `"ok": true`, with `cameras` true. The arm is exercised first
+(connect, recover, reset, a 5 s hold, a 0.02 rad step), then each ZED opens and streams.
+
+- `FAIL wrist open: ... CAMERA NOT DETECTED` — the ZED SDK cannot see that camera. With artoo
+  stopped this is **not** a client conflict: check that both ZEDs appear in `lsusb` (they are
+  USB 3 devices; one per controller, not a shared hub), reseat the cable, power-cycle the camera,
+  and make sure no other process (a ZED sample, the old runner) has it open. Two commands pin it
+  down — one camera at a time, then what the SDK itself enumerates:
+
+  ```bash
+  .venv/bin/python scripts/hardware_check.py --ip 172.16.0.2 --wrist-serial 0 --exterior-serial 23474280 --yes
+  .venv/bin/python scripts/hardware_check.py --ip 172.16.0.2 --wrist-serial 14452055 --exterior-serial 0 --yes
+  .venv/bin/python -c "import pyzed.sl as sl; print([(d.serial_number, d.camera_model) for d in sl.Camera.get_device_list()])"
+  ```
+
+  An empty list is USB/driver; one serial missing is that camera or its cable; both present means
+  something else had them open. If artoo itself starts and streams both cameras, the cameras are
+  fine and the check raced a process that had them.
+- `connect ... NetworkException` on the arm — something else owns the FCI; find it with
+  `pgrep -af artoo`, or the arm still has an error from a previous run: unlock/reset it in Desk.
+
+```bash
+# 1.3 station smoke - it starts and stops its own artoo, so nothing else may run
+.venv/bin/python scripts/station_smoke.py --config artoo.toml --yes
+```
+
+Expected: `artoo smoke: starting the station from artoo.toml`, `station listening on <port>`, then a
+JSON object with `"ok": true` and `checks` for `reset`, `second_reset`, `cameras`, `fresh_frames`,
+`rate`, `clean_exit`. It uses the port in `artoo.toml` — the one the client must use too.
+
+- `"error": "internal: connection: recover failed: NetworkException: libfranka: TCP connection got
+  interrupted."` — another process still holds the FCI (a leftover artoo, or the check above has not
+  released it). Stop it, wait ~10 s, retry.
+
+```bash
+# 1.4 the config artoo will serve
 cd ~/neodroid
 $EDITOR artoo.toml
 ```
 
-Your `artoo.toml` already exists from the M3 pilot. It must contain, somewhere under `[server]`:
+Your `artoo.toml` already exists from the M3 pilot. It must match the client (`configs/franka.toml`,
+`10.42.0.1:9090`), so check these lines:
 
 ```toml
 [server]
-host = "0.0.0.0"
-port = 9090              # the client default; keep it
+host = "0.0.0.0"            # not 127.0.0.1: the chopper must reach it
+port = 9090                 # the client's port; an M3 config may still say 50051 - change it here
 rate_hz = 15.0
 action_timeout_s = 3600.0   # NOT 2 or 10: the session preloads the policy and both prompts block on you
 ```
@@ -54,25 +103,17 @@ Anything else (franky IP `172.16.0.2`, gripper by-id path, `reset_on_start`) is 
 leave it.
 
 ```bash
-# 1.3 start the station (never `uv run artoo`: it re-syncs and drops the franky wheel)
+# 1.5 start the station (never `uv run artoo`: it re-syncs and drops the franky wheel)
 .venv/bin/artoo --config artoo.toml
 ```
 
 Expected on its stderr: the arm, both ZEDs and the gripper opening, then `listening on
 ws://0.0.0.0:9090`. artoo exits immediately if any device fails to open — the last stderr line
-names it. It has no idle grace; it holds the arm wherever it is while it runs.
+names it. It has no idle grace; it holds the arm wherever it is while it runs. Leave it running for
+the rest of the session.
 
 ```bash
-# 1.4 preflight (second terminal on bb8, same venv)
-.venv/bin/python scripts/hardware_check.py --ip 172.16.0.2 \
-  --wrist-serial 14452055 --exterior-serial 23474280 --yes
-.venv/bin/python scripts/station_smoke.py --config artoo.toml --yes
-```
-
-Both must be green (smoke: reset, ten steps, a second reset, both streams, clean exit).
-
-```bash
-# 1.5 from chopper: the port is open and reachable
+# 1.6 from chopper: the port is open and reachable
 nc -vz 10.42.0.1 9090
 ```
 
@@ -295,6 +336,8 @@ error).
 | `... timed out` | wrong IP, cable/network, or artoo hung | `nc -vz 10.42.0.1 9090`; restart artoo |
 | `SessionBusy` | another client still owns the session | close the old client / wait a few seconds; one station, one client |
 | `ActionTimeout` | no request within `action_timeout_s` | keep 3600; something blocked longer than that |
+| `CAMERA NOT DETECTED` in `hardware_check` | another process holds that ZED, or it is not enumerated | stop artoo, `pgrep -af artoo`, `lsusb \| grep 2b03`, then the one-camera checks above |
+| `internal: connection: recover failed: NetworkException: TCP connection got interrupted` in `station_smoke` | the smoke starts its own artoo, so the FCI is already owned (artoo is running) | stop artoo, wait ~10 s, rerun the smoke |
 | `ModuleNotFoundError: threepio` | client removed by a sync | `uv pip install -e ~/neodroid/packages/neodroid-threepio` again |
 | `... does not answer request N` / `protocol` | Ctrl-C left an unread observation | the session reopens itself; otherwise start a new session |
 | franky `IncompatibleVersionException` | wrong franky wheel for the control box | the `by-robot-server-version/5/` wheel from `neodroid/docs/hardware-deploy.md` |
