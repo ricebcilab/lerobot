@@ -3,64 +3,45 @@
 Status: interface freeze for Phase A. Owner: lead. Implementers: subagents, one slice each, on their own
 branches. This file is the contract; a slice that must change it reports the change instead of making it.
 
-This example runs π0.5-DROID on an N-Droids Franka station through `c3po`, under teleop and six shared
-commands (`fc`, `frs`, `mars-f`, `mars-u`, `mars-t`, `mars`; the last three need checkpoints from Phases B/C).
-The methods are `lerobot.policies.steering`'s; this folder is plumbing. Replaces the `mars-franka` branch's
+This example runs π0.5-DROID on a neodroid Franka station: `threepio` on the GPU machine drives
+`artoo` on the robot PC, under teleop and six shared commands (`fc`, `frs`, `mars-f`, `mars-u`,
+`mars-t`, `mars`; the last three need checkpoints from Phases B/C). The methods are
+`lerobot.policies.steering`'s; this folder is plumbing. Replaces the `mars-franka` branch's
 example, which drove its own clock and was never brought up.
 
 ## Non-goals (Phase A)
 
 - No user-module training (Phase B), no task module, no scene tokens (Phase C).
-- No prefetch, no `torch.compile`, no real-time chunking. A chunk pause every `n_action_steps` is expected
-  and is measured by `probe`, not hidden.
-- No trial protocol, success entry, or analysis. Phase A records nothing but the station's own dataset.
+- No recording: neodroid has no recording API yet (M4). A session writes no dataset; the Phase D
+  records and `--record-states` are the only outputs.
+- No `torch.compile` and no synchronous chunk boundary: the temporal ensemble (below) keeps one action
+  per station tick, and the probe still measures the chunk cost.
+- No trial protocol, success entry, or analysis.
 - No sim, no fake policy, no fake robot outside tests and `--dry-run`.
 
 ## The control model
 
-**c3po owns the clock.** `robot.step(action)` sends the action and blocks until the station's next
-observation; that is the control cycle. The loop never calls `time.sleep`, never counts ticks per action, and
-never resends an action. The station is asked for the policy's action rate (`station.rate = 15.0`, one action
-per control step), which is what the checkpoint was trained at.
+**artoo owns the clock.** `robot.step(action)` sends the action and returns the observation captured
+after it was applied; the station keeps a fixed 15 Hz grid (`rate_hz = 15.0`, the checkpoint's action
+rate: one action per control step). The loop never calls `time.sleep`, never counts ticks per action,
+and never resends an action. If a client is late, the station applies the action on arrival, captures
+and sends the observation at once, and the next ticks run early until the client is back on the grid:
+the client catches up in a burst rather than losing the frames.
 
-One loop iteration:
-```
-obs (already in hand) -> command source -> method -> action8 -> obs = station.step(action8)
-```
-The first action of an episode is computed from the `reset()` observation.
+**The loop executes a temporal ensemble of chunks.** Every control tick the station gets exactly one
+action. A chunk of `L = 15` actions computed from the tick-`t0` observation predicts tick `t0 + k`;
+every chunk that still covers the current tick contributes its prediction for that tick, weighted
+`w = exp(-ensemble_decay * age)` (`age = t - t0`) and normalised, so the executed action is
+`sum(w a) / sum(w)`. There is no chunk boundary to wait for: as soon as a chunk is taken, the next
+compute starts from the current tick's observation, so the station gets an action every 66.7 ms and a
+compute that overruns cannot leave a gap (if every chunk expired, the loop re-sends the last action
+and warns once). The first chunk is computed synchronously at tick 0, so each episode begins with that
+one compute. A chunk's observation is one tick old when the loop can act, so index 0 of every chunk
+after the first is never executed; the ensemble reads each chunk's time-aligned index.
 
-**One action per cycle is the contract, and the drain keeps it.** The station applies at most one action
-per cycle (`action = self.latest_action; self.latest_action = None`) and sends the observation *before*
-applying that cycle's action, so the observation a client receives cannot reflect the action it sent to
-get it: one cycle of inherent latency. `c3po.Robot.step` used to return the oldest observation queued
-while the caller computed a chunk, so callers ran ahead and fired 3-5 actions within a millisecond
-(8 after the first chunk); the station kept the last and dropped the rest, and the policy steered from a
-2-5-cycle-old state. c3po's `fresh-step` branch makes `step` keep the contract: it drains the
-observations queued before the send, sends one action, and returns the first observation received after
-it. The loop relies on that guarantee.
-
-**The chunk boundary is a pause in the command stream.** Computing a chunk takes 135 ms (autonomous),
-260 ms (`fc`) or 322 ms (`frs`; the reversal adds ~60 ms), and the arm holds its last target for that
-time. At `n_action_steps = 8` the pause comes every 533 ms. The checkpoint's own chunk is 15, so
-`n_action_steps = 15` halves the pause frequency and doubles the compute budget (1000 ms of actions
-instead of 533); the steered modes pin 8 of the executed steps, so their mix changes with it. The
-shipped default stays 8: the synchronous path does not hide the pause (no compile, no real-time
-chunking), and the async variant below is opt-in.
-
-**The async variant overlaps the compute with the motion.** `[policy] prefetch = true` (see
-`configs/franka-async.toml`) hands each chunk's compute to one worker thread: the loop executes the
-installed chunk while the worker computes the next from an observation taken `d` cycles before the
-switch, and at the switch it discards the first `d` actions (their cycles already passed) and
-continues from index `d` — no blending. A chunk of `L` actions yields `L - d` usable ones and needs
-`d` cycles of compute, so a continuous 15 Hz stream needs `L - d >= d`, i.e. `L >= 2d`; under FRS
-`d` is about 5, which rules the 8-action chunk out, so the variant executes the checkpoint's own
-15-action chunk (`n_action_steps = 15`, `pinned_steps = 15`). The schedule is dynamic — a chunk
-records its observation tick and compute wall time, and the next prefetch starts
-`d_est = ceil(seconds / period) + 1` cycles before the installed actions run out — and the first
-chunk is synchronous at tick 0 (the initial pause is unavoidable). If `L < 2 d_est` the pipeline
-cannot keep up: the loop starts the compute at the next tick anyway, warns once, and the following
-switch waits for it; a chunk that is entirely stale is recomputed synchronously. The synchronous
-path stays the default, so every existing run and record is unchanged.
+The readout is drawn once per chunk, so the ensemble averages the draws: the per-step effective noise
+sigma is about `sqrt(sum w^2) / sum w` of the configured one -- roughly 0.6x with three chunks at
+`ensemble_decay = 0.1`.
 
 ## Units and the signal chain
 
@@ -69,7 +50,7 @@ path stays the default, so every existing run and record is unchanged.
 | SpaceMouse axes | deflection in [-1, 1] (raw counts / full scale, permuted by `source`, signed, scaled by `gain`) |
 | twist | 3 linear (m/s) + 3 angular (rad/s) |
 | joint velocity `qdot` | rad/s |
-| **action unit** | the checkpoint's action scale: one unit commands a 0.2 rad target delta per control step at 15 Hz (a 3 rad/s target); the impedance loop realises 0.2-0.28 of that delta |
+| **action unit** | the checkpoint's action scale: one unit commands a 0.2 rad target delta per control step at 15 Hz (a 3 rad/s target); artoo is DROID-exact, and the realised fraction of that delta is measured on this station |
 | normalized action | `(action - mean) / std`, the checkpoint's internal space (steering cores only) |
 
 ```
@@ -81,12 +62,14 @@ SpaceMouse 6 axes  (translation: command.translation_gain m/s at full deflection
   -> served7 = clip(gain * F @ intent7 + sigma * eps, -1, 1)     [action units]
         F      = I + J+(q0) (M6 - I) J(q0), the fixed 7x7 corruption lift; I when corruption is off
         sigma  = noise * action_std, per joint                       (`readout.noise`, std units)
-  -> method:
+  -> method: one action8 per chunk, its prediction for tick t0+k
        teleop      action8 = [served7, gripper]                   (no policy)
        autonomous  action8 = policy.select_action(batch)          (no command)
        fc/frs/mars* command = served7 into SteeringPolicy.select_action(batch)
-  -> action8 (8,) -> {arm}/joint_velocity = clip(action8[:7], -1, 1),
-                      {arm}/gripper_position = 1.0 if action8[7] > 0.5 else 0.0
+  -> executed8 = sum(w_k a_k) / sum(w_k), w_k = exp(-ensemble_decay * age_k)
+       every chunk that still covers this tick contributes its time-aligned prediction
+  -> station: {arm}/joint_velocity = clip(executed8[:7], -1, 1),
+              {arm}/gripper_position = clip(executed8[7], 0, 1)
 ```
 
 - **Why the corruption is lifted through `J(q0)`.** The command space is 7 joint velocities, but the
@@ -104,8 +87,10 @@ SpaceMouse 6 axes  (translation: command.translation_gain m/s at full deflection
   idle, so the interface's noise is present at rest too; that is the experiment's premise, not a bug.
 - **`q0`** is `command.q0` (7 joint angles) when set, else the station's `reset()` pose, captured once at
   connect. `probe` prints it, and the session record names it.
-- The **gripper** is the operator's in teleop (button: open/close) and **the policy's** in every shared mode
-  (it is dim 7 of an 8-wide action; the command covers dims 0-6 only and the steering core delegates 7+).
+- The **gripper** is one continuous dim, 0 open and 1 closed: `served_action` clips it to [0, 1] and
+  does not binarize it, so a policy's value passes through. It is the operator's in teleop (a button
+  that commands the two ends) and **the policy's** in every shared mode (it is dim 7 of an 8-wide
+  action; the command covers dims 0-6 only and the steering core delegates 7+).
 
 ### The interface is three layers
 
@@ -142,11 +127,12 @@ examples/pi05/mars/franka/
   README.md          runbook: exact commands, config, bring-up order, hardware facts (slice A6)
   config.py          TOML -> frozen dataclasses; unknown keys rejected; `null` does not exist in TOML,
                      so absent = default and `corruption = "none"` / `mode = "none"` are the explicit offs
-  bridge.py          pure numpy: Jacobian, IK, units, corruption lift, readout   (no c3po, no torch)
-  station.py         c3po port + fake: reset/step/close/record/download, obs -> raw batch dict, action dict
+  bridge.py          pure numpy: Jacobian, IK, units, corruption lift, readout   (no threepio, no torch)
+  station.py         neodroid's threepio port + fake: reset/step/close, obs -> raw batch dict,
+                     the 8-vector to the station
   policy.py          pi0.5 loading, normalization-statistics install, SteeringPolicy per mode, teleop action
   source.py          the operator's device: the DeflectionSource port, the SpaceMouse and a fake
-  loop.py            the one control loop, the record loop, the per-tick trace line
+  loop.py            the one control loop, the chunk ensemble, the per-tick trace line
   interface.py       pure: the semantic interface's SHA-256 (SpaceMouse mapping, [command], [readout])
   cli.py             `mars-franka <command>`: argument parsing, config load, composition root
   session.py         one station, one source, one load per task checkpoint, one Loop per line
@@ -160,7 +146,7 @@ tests/examples/pi05_mars_franka/     offline tests, one file per module above
 
 ## Module interfaces (frozen)
 
-### `bridge.py` — pure numpy, no I/O, no c3po, no torch
+### `bridge.py` — pure numpy, no I/O, no threepio, no torch
 
 ```python
 ARM_DIMS = 7
@@ -198,6 +184,8 @@ The Jacobian is copied from the hardware-validated implementation in `examples-f
 ### `station.py`
 
 ```python
+NEODROID_TIMEOUT_S = 20.0  # a real reset move takes 1-2 s; threepio's default receive timeout is 5 s
+
 @dataclass(frozen=True)
 class StationManifest: arms: tuple[str, ...]; cameras: tuple[str, ...]; action_keys: tuple[str, ...]
                        control_rate: float
@@ -208,20 +196,17 @@ class Station(Protocol):
     def reset(self) -> dict[str, NDArray]
     def step(self, action8: NDArray) -> dict[str, NDArray]
     def close(self) -> None
-    def cancel_episode(self) -> None                  # the recording loop's re-record
-class RecordingStation(Station, Protocol):            # C3poStation; FakeStation is not one
-    def record(self, name: str)                       # c3po's recording context manager
-    def download(self, name: str, dest: Path) -> Path
+    def cancel_episode(self) -> None                  # no-op: neodroid has no episode lifecycle
 
+def served_action(action8: NDArray) -> NDArray        # (8,): v clipped to [-1, 1], gripper to [0, 1]
 
-class C3poStation:      # lazily imports c3po in __init__, so tests never need it
-    def __init__(self, host: str, port: int, rate: float)
+class ThreepioStation:  # lazily imports threepio in __init__, so tests and --dry-run never need it
+    def __init__(self, host: str, port: int, rate: float, arm: str) -> None
     # Station, plus:
-    def record(self, name: str)          # c3po robot.recording(name) context manager
-    def download(self, name: str, dest: Path) -> Path   # c3po robot.download_dataset, called before close()
+    def action_shape(self) -> tuple[int, ...]         # (8,), for the probe
+    def spec(self) -> dict[str, Any]                  # threepio Robot.spec(), for the probe
 
 class FakeStation:      # deterministic, for tests and --dry-run; records the actions it was sent
-def action_dict(action8: NDArray, arm: str) -> dict[str, NDArray]
 def observation_batch(obs: dict, *, arm: str, cameras: dict, task: str) -> dict
     # {"observation.images.base_0_rgb": float32 (3,224,224) in [0,1], exterior letterboxed,
     #  "observation.images.left_wrist_0_rgb": ... wrist ...,
@@ -230,6 +215,16 @@ def observation_batch(obs: dict, *, arm: str, cameras: dict, task: str) -> dict
     # "observation.images.right_wrist_0_rgb" is OMITTED unless cameras["third"] names a feed.
 def resize_with_pad(image: NDArray, size: int = 224) -> NDArray   # openpi's letterbox, PIL bilinear
 ```
+
+- `ThreepioStation` calls `Robot(host, port, rate, timeout=NEODROID_TIMEOUT_S)` and normalizes the
+  keys: `observation/joint_position` -> `{arm}/joint_position`, `observation/joint_velocity` ->
+  `{arm}/joint_velocity`, `observation/gripper_position` -> `{arm}/gripper_position`. That is the only
+  translation; the cameras and the `neodroid/*` diagnostics pass through unchanged.
+- Its `manifest` is `arms=(arm,)`, `cameras=tuple(robot.manifest.cameras)`,
+  `action_keys=(f"{arm}/joint_velocity", f"{arm}/gripper_position")`, and
+  `control_rate=float(robot.control_rate)`.
+- It reads `robot.last_warnings` after every `reset`/`step` and ignores it, so the list cannot grow.
+- The lazy import's `ImportError` names the install step.
 
 ### `policy.py` and `stats.py`
 
@@ -280,47 +275,45 @@ class Loop:
     def run(self, *, prompt: str, max_steps: int | None = None, trace: bool = False,
             states: statefiles.Recorder | None = None, on_tick: TickHook | None = None,
             initial_obs: Mapping | None = None) -> None
-    def run_recording(self, *, name: str, dest: Path, prompt: str, trace: bool = False,
-                      states: statefiles.Recorder | None = None, on_tick: TickHook | None = None,
-                      initial_obs: Mapping | None = None) -> Path
 ```
-The loop owns the readout, not the caller: it resolves the corruption spec and `q0` at the first episode,
-applies gain/noise, and redraws a per-trial `random` family at every episode — including the `mars-f` adapter
-matrix, because that matrix *is* the session's corruption.
-- The command is read **once per chunk** in the shared modes (at the boundary, or at the prefetch start
-  when `[policy] prefetch` is on) and **every tick** in teleop; the steering core reads the batch's command
-  only when its queue is empty, so a per-tick read would change nothing. The whole served command — IK at
-  the boundary pose, the corruption, the gain and **one noise draw** — is computed at that boundary and
-  held for the chunk, so a seeded run's noise sequence does not depend on `n_action_steps`.
-- `run_recording` follows c3po's documented `recording()` pattern (`n`/`r`/`q` flags, `cancel_episode`),
-  takes a `RecordingStation`, downloads the dataset with its `download` after the recording context exits and
-  before `close`, and returns its local path.
+- `Loop` keeps the chunks that still cover the current tick and executes their weighted mean
+  (`sum(w a) / sum(w)`, `w = exp(-ensemble_decay * age)`); each chunk records its observation tick, so
+  its time-aligned index for the tick is `t - chunk.tick`. As soon as a chunk is taken, the next compute
+  starts from the current tick's observation, so no boundary waits for the policy.
+- The command is read **once per chunk**, at the observation that chunk is computed from, and **every
+  tick** in teleop; the steering core reads the batch's command only when its queue is empty, so a
+  per-tick read would change nothing. The whole served command — IK at the chunk's pose, the
+  corruption, the gain and **one noise draw** — is computed once per chunk, so a seeded run's noise
+  sequence does not depend on `n_action_steps`.
+- There is no record loop: neodroid has no recording API (M4), so `--record` fails with one line and
+  the station's `cancel_episode` is a no-op.
 - The loop owns the readout and the adapter sync: it resolves the corruption spec and `q0` at the first
   episode, applies `gain = 1/||F7||2` (`auto`) and `sigma = readout.noise * action_std[:7]`, and redraws a
   per-trial `random` family (F7, gain and the `mars-f` adapter matrix) at every episode. It prints the resolved
   corruption, `q0`, `F7` and gain once, when it first resolves them.
-- No sleeps, no counters of station ticks. `trace` prints one line per tick: tick, mode, the command in force
-  for that chunk, the action, the joint positions before it, and the operator's gripper bit (a dash in the
-  shared modes, where the gripper is the policy's).
+- No sleeps, no counters of station ticks. `trace` prints one line per tick: tick, mode, the newest
+  covering chunk's command, the ensemble action, the joint positions before it, and the operator's
+  gripper bit (a dash in the shared modes, where the gripper is the policy's).
 
 ### `cli.py`
 
 ```
-mars-franka <command> [--config PATH] [--prompt TEXT] [--record NAME] [--record-states NAME]
+mars-franka <command> [--config PATH] [--prompt TEXT] [--record-states NAME]
            [--steps N] [--trace] [--dry-run] [--corrupted]
 commands: autonomous, teleop, fc, frs, mars-f, mars-u, mars-t, mars, session, probe
           (Phases B-D add train-user, validate-user, train-task, study, analyse)
 ```
 `teleop` without `--corrupted` uses the **clean** readout (no corruption, no noise), as does every
-other session command: that is the faithfulness baseline and the demonstration-collection path.
-`--corrupted` applies `[readout]` unchanged and is accepted on any session command, and `study` takes
-it for the whole block. Clean also means `command.gain = "auto"` resolves to 1.0, the seed is inert
-and a clean teleop needs no statistics file. `--dry-run` uses `FakeStation` and never imports c3po or
-torch, and prints every action. `--config` defaults to `examples/pi05/mars/franka/configs/franka.toml`.
+other session command: that is the faithfulness baseline. `--corrupted` applies `[readout]` unchanged
+and is accepted on any session command, and `study` takes it for the whole block. Clean also means
+`command.gain = "auto"` resolves to 1.0, the seed is inert and a clean teleop needs no statistics
+file. `--dry-run` uses `FakeStation` and never imports threepio or torch, and prints every action.
+`--config` defaults to `examples/pi05/mars/franka/configs/franka.toml`.
 `--prompt` is required by every command that runs a policy or a session (the seven policy commands and
-`session`) and optional for `teleop`/`probe`/`analyse`; `--record` and `--record-states` work for every
-session command but `probe` and `session`; `--steps` caps a non-recording run, and a session caps each
-of its trials. A dry run with a corrupted readout and no statistics file prints that it substituted a
+`session`) and optional for `teleop`/`probe`/`analyse`; `--record-states` works for every session
+command but `probe` and `session`; `--steps` caps a session command's run, and a session caps each of
+its trials. `--record` is refused with one line (no recording API before M4). A dry run with a
+corrupted readout and no statistics file prints that it substituted a
 stand-in action std, and only there. `cli.loop_config(corrupted, config)` is the public rule that
 returns the config the loop runs under, so the study's provenance describes the effective readout.
 
@@ -341,9 +334,11 @@ to force clean in a corrupted session. The header names the condition.
 The prompt uses readline, so arrow keys and line history work. A `reset` line homes the arm at the
 prompt and prints the pose the station's reset returned, `session: reset: q[...] grip 0.00`; a fault
 there is one stderr line and the prompt. Ctrl-C inside a trial stops that trial and prints its step
-count; Ctrl-C at the prompt is a blank line; Ctrl-C during a reset is one line too, and cannot corrupt
-the next trial, which resets the station itself; `quit`/`q`/EOF exits 0. A `study` block also loads one
-base bundle per distinct task checkpoint, not one per arm.
+count; a step interrupted between request and observation desyncs threepio's strict request sequence,
+so the session closes and reopens the station for the next trial (one printed line). Ctrl-C at the
+prompt is a blank line; Ctrl-C during a reset is one line too, and cannot corrupt the next trial, which
+resets the station itself; `quit`/`q`/EOF exits 0. A `study` block also loads one base bundle per
+distinct task checkpoint, not one per arm.
 
 ### `probe.py` — the command calibration at `q0`
 
@@ -389,9 +384,10 @@ These were checked against `lerobot/pi05_droid`'s `config.json`, the cached pre/
 
 ```toml
 [station]   host = "10.42.0.1" ; port = 9090 ; arm = "follower" ; rate = 15.0
-[cameras]   exterior = "scene_zed" ; wrist = "wrist_zed"        # third: absent = omit the third image key
+[cameras]   exterior = "observation/exterior_image_1_left" ; wrist = "observation/wrist_image_left"
+            # third: absent = omit the third image key
 [policy]    path = "lerobot/pi05_droid" ; stats = "assets/droid/norm_stats.json" ; device = "cuda"
-            n_action_steps = 8 ; dtype = "bfloat16"
+            n_action_steps = 15 ; ensemble_decay = 0.1 ; dtype = "bfloat16"
 [command]   translation_gain = 0.6 ; rotation_gain = 1.0 ; twist_length = 0.2
             deadband = 0.0 ; gain = "auto"
             q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]   # the probe's reset pose
@@ -400,47 +396,47 @@ These were checked against `lerobot/pi05_droid`'s `config.json`, the cached pre/
             # --corrupted` asks for a whole block). Every condition is clean by default: the built-in
             # defaults are that neutral off state (corruption off, noise 0.0, seed 0), and a variant
             # file overrides the corrupted values or writes "none" to clear one.
-[steering]  n_reversal_steps = 10 ; pinned_steps = 8
+[steering]  n_reversal_steps = 10 ; pinned_steps = 15
 [modes.fc]      mode = "flow_control" ; tau = 8 ; lam = 1 ; ic_gain = "action"
 [modes.frs]     mode = "frs"
 [modes.mars-f]  mode = "frs" ; adapter_matrix = "corruption"     # or "corruption_inverse" or 7x7 rows
 [modes.mars-u]  mode = "frs" ; adapter_user = "assets/user/<condition>/user.pt"
 [modes.mars-t]  mode = "frs" ; adapter_task = "assets/task/<task>/task.pt"
 [modes.mars]    mode = "frs" ; adapter_user = ... ; adapter_task = ...
-[spacemouse] path = "/dev/hidraw8" ; hid_id = "" ; full_scale = 350.0 ; rotation_full_scale = 350.0
+[spacemouse] path = "" ; hid_id = "" ; full_scale = 350.0 ; rotation_full_scale = 350.0
              source = [1, 0, 2, 4, 3, 5] ; sign = [1, 1, -1, 1, 1, -1]
              gain = [1, 1, 1, 1, 1, 1.5] ; tare = true
-             # path "" = search for the node that delivers translation reports; the shipped value pins it
+             # path "" = search for the node that delivers translation reports; a shipped pin rots
              # sign is strictly +1/-1; gain is the per-channel sensitivity, applied after the sign
              # tare subtracts the rest six-vector, or reads a silent-at-rest node as a zero offset
-[recording] dir = "outputs/mars_franka"
 ```
 Unknown keys are rejected. Values are the method's own defaults unless the file sets them: FC's `tau=8`
 and `lam=1` are Kao et al.'s DROID numbers (flow-steering's constants), and `ic_gain = "action"` writes
 `(command - mean) / std` (a numeric gain is in the noise prior's sigma, not action units); FRS's
-`n_reversal_steps=10` is the full reversal and `pinned_steps=8` the executed prefix (Tang et al.'s
-pin-executed ratio). The `[command]` gains are the 2026-11-30 calibration: the experiment's interface,
-not comfort settings (see "The interface is three layers"). The `[readout]` values are the corrupted
-condition's, not a default: they apply only under `--corrupted`.
+`n_reversal_steps=10` is the full reversal and `pinned_steps=15` the executed prefix, the whole chunk
+(Tang et al.'s 8/10 ratio was the old 8-action synchronous path's). The `[command]` gains are the
+2026-11-30 calibration: the experiment's interface, not comfort settings (see "The interface is three
+layers"). The `[readout]` values are the corrupted condition's, not a default: they apply only under
+`--corrupted`.
 
 ### The station's action contract [V-R]
 
-The action keys are `{arm}/joint_velocity` (7,) and `{arm}/gripper_position` (1,), the gripper a position
-binarized at 0.5. That is not a guess: the previous project's client
-(`examples-from-unrelated-project/droid.py`) sends exactly these two keys to this station, was run on it, and its
-logs are the source of the plant measurements in `flow-steering/docs/plant.md` (bb8 integrates a joint-velocity
-unit as `q_d = q + 0.2 v`). The probe prints the manifest's own `action_keys` on every session, so a station that
-disagrees is named before anything moves. The camera feed names (`[cameras]`), the gripper's physical ends and
-whether `reset()` restores the scene remain probe facts.
+The action keys are `{arm}/joint_velocity` (7,) and `{arm}/gripper_position` (1,). `served_action` clips
+the 8-vector -- joint velocities to [-1, 1], the gripper to [0, 1] -- and that is the only change to
+the action; the gripper is a continuous position (0 open, 1 closed), not a binarized one. The keys
+are DROID's: `artoo/droid.py` is the station's reference, it writes `q_d = q + 0.2·v`, and the probe
+prints the manifest's own `action_keys` on every session, so a station that disagrees is named before
+anything moves. The camera keys (`[cameras]`), the gripper's physical ends and whether `reset()`
+restores the scene remain probe facts.
 
-**That 0.2 is a target delta, not the realised move.** The executor writes `q_d = q_live + 0.2·v`
-(`MAX_JOINT_DELTA = 0.2`, `impedance_loop.py`), holds that target for one 15 Hz cycle and lets DROID's
-1 kHz impedance loop chase it. That loop realises 0.2-0.28 of the delta per cycle *by design* — it is the
-recorded DROID plant's ratio, and the executor is calibrated to 0.92-1.08x of it — so one action unit
-moves the arm ~0.04-0.056 rad in a cycle. The "0.2 rad per unit" in "Units and the signal chain" is the
-target, not the displacement to expect; reading the realised motion against it is what made the
-operator's first traces look like a 5x attenuation. `jog.py` measures the realised speed directly with
-a constant command.
+**One unit is a 0.2 rad target delta, not the realised move.** artoo is DROID-exact: it writes
+`q_d = q + 0.2·v` and runs franky's `JointImpedanceTrackingMotion` with DROID's gains and rate limit,
+and no per-joint trims. The realised fraction of that delta is a property of the DROID plant and must
+be measured on this stack -- `jog.py` holds one constant command and reports the realised speed. The
+old n-droids station applied its own damping, per-joint gains (K7 30 instead of 10, KQD 1.7, elbow and
+wrist trims 0.7/0.6) and pace clamp, so its 0.2-0.28 band is not artoo's and data from the two stacks
+is not comparable. Expect the wrist deadband back and a stronger elbow/wrist response per action; read
+the realised motion on the new station before comparing it with the convention.
 
 ## The one `src/` change
 
@@ -469,9 +465,9 @@ and leaves the gripper (dim 7) and the padding to the policy.
 | A1 steering patch | `src/lerobot/policies/steering/{configuration,modeling}_steering.py`, `tests/policies/steering/test_steering_action_space.py` | new tests: FRS reference from a 7-wide command on 32-wide stats equals `(command-mean)/std` in dims 0-6 and zero beyond, with `reference_step`; `n_dims=7` delegates dims 7+ and pins dims 0-6 for the executed prefix; FC writes dims 0..6 of `x_t`; cursor and LIBERO masks bit-identical; defaults unchanged (existing suites green) |
 | A2 SpaceMouse rotation | `src/lerobot/teleoperators/spacemouse/teleop_spacemouse.py`, `tests/teleoperators/test_spacemouse.py` | report id 2 parses to `(rx, ry, rz)`; `SpaceMouseReader.rotation`; 6-axis mapping class; additive (existing tests untouched and green) |
 | A3 config + bridge | `examples/.../config.py`, `bridge.py`, `tests/.../test_config.py`, `test_bridge.py` | config parses the schema from a TOML written in the test, rejects unknown keys, and has neutral defaults; Jacobian agrees with a finite difference of `flange_pose` and with a pinned DROID-reset pose; `lift_inverse(F) @ F == I` for the three families; the three matrix specs equal `readout.matrix_spec`'s; IK round-trips a small twist; readout clips and seeds |
-| A4 station | `examples/.../station.py`, `tests/.../test_station.py` | fake station round-trip; `observation_batch` keys/shapes/dtypes and the 32-wide state padding; `action_dict` clip/binarize; c3po never imported at module level |
+| A4 station | `examples/.../station.py`, `tests/.../test_station.py` | fake station round-trip; `observation_batch` keys/shapes/dtypes and the 32-wide state padding; `served_action` clips the 8-vector continuously; threepio never imported at module level |
 | A5 policy | `examples/.../policy.py`, `tests/.../test_policy.py` | `install_stats` on the real `norm_stats.json` installs 32-wide `q01`/`q99` for `action` and `observation.state` on the right steps and returns the 8-wide action mean/std; a real `NormalizerProcessorStep`/`UnnormalizerProcessorStep` round-trip an 8-wide action through them; the full end-to-end pipeline test is skipped when the gated PaliGemma tokenizer is not cached (it runs on chopper) |
-| A6 integration | `examples/.../loop.py`, `cli.py`, `probe.py`, `configs/franka.toml`, `README.md`, `src/lerobot/scripts/mars_franka.py`, `pyproject.toml` | loop drives a fake station and a fake sampler with exactly one `step` per action and no sleeps; every command and every mode reaches the right composition; `--dry-run` runs offline |
+| A6 integration | `examples/.../loop.py`, `cli.py`, `probe.py`, `configs/franka.toml`, `README.md`, `src/lerobot/scripts/mars_franka.py`, `pyproject.toml` | loop drives a fake station and a fake sampler with exactly one `step` per action and no sleeps; the ensemble weights the covering chunks by `exp(-decay * age)` and normalises them; every command and every mode reaches the right composition; `--dry-run` runs offline |
 
 ## Verification gates
 
@@ -480,14 +476,16 @@ and leaves the gripper (dim 7) and the padding to the policy.
   shipped command> --dry-run --steps 4 --prompt ...`. [V]
 - **Hardware (you, chopper), in this order:** `probe` -> `autonomous --prompt ...` -> `teleop` (6-DoF, low
   gain) -> `teleop --corrupted` -> `fc` -> `frs` -> `mars-f` (the last three clean, the faithfulness
-  baseline); then the same three with `--corrupted`, and `teleop --record <name>` for demos.
+  baseline); then the same three with `--corrupted`. There is no recording gate: `--record` fails with
+  one line until neodroid's M4.
   The probe prints the station manifest, `q0`, `F`, the checkpoint facts, the action statistics, the chunk
   time on the 5090, the command calibration at `q0` (with its SNR warning), and the third-camera
   convention, so the session record names what it ran under.
 
 ## Decisions record
 
-1. c3po owns the clock: one action per `step`, station asked for 15 Hz, no sleeps, no held actions.
+1. artoo owns the clock: one action per `step`, a fixed 15 Hz grid, no sleeps, and the loop executes the
+   temporal ensemble of the chunks that cover the tick so no boundary waits for a compute.
 2. The command is 7 joint velocities in action units (IK of a 6-D twist); the gripper is the policy's in
    shared modes and the button's in teleop.
 3. Corruption is applied in command space and lifted once through `J(q0)` to a fixed invertible 7x7, so
@@ -563,14 +561,14 @@ are the recorded deflections × `translation_gain` (`cues.magnitudes`) and the r
 config. And its active-row weight is `[command] deadband`, the same threshold the control loop steers by,
 not the readout module's default.
 
-**State collection.** `mars-franka <any session command> --record-states NAME` writes chunk-boundary states
-(the same `prepare` boundary the loop already has) to `assets/states/NAME/states.npz`, alongside whatever the
-station records. It adds no control behaviour. Format (frozen; numpy, no pickle):
+**State collection.** `mars-franka <any session command> --record-states NAME` writes one row per chunk --
+the observation that chunk is computed from -- to `assets/states/NAME/states.npz`. It adds no control
+behaviour, and it is the example's only recording. Format (frozen; numpy, no pickle):
 `image_exterior`/`image_wrist` `(N,3,224,224) uint8`, `joint_position` `(N,7)`, `gripper` `(N,1)`,
 `deflection` `(N,6)`, `served` `(N,7)`, `q0` `(7,)` (an `add` argument: only the loop knows the reset pose),
 `episode`/`tick` `(N,) int32`, `prompt`/`mode` `(N,)` str, `meta` (JSON: policy path, stats path, station,
 corruption spec, config path and digest, noise, seed, the interface and its SHA-256, timestamp, format
-version). A re-recorded take retracts its rows (`Recorder.drop_episode`).
+version).
 
 **Validation (offline, no arm, no env).** The trainer's own held-out split; one fresh cue per held-out state
 (seed `[seed, 2]`, sigma fixed at the middle of `[user] sigma`); for each FRS depth in `val_depths`, every arm
@@ -625,13 +623,15 @@ demonstrated chunk in action units (normalized by the postprocessor's statistics
 A fresh module is the identity. The method is the model's own: this folder supplies the data, the scene tokens
 and the wiring. MARS is `user ∘ task`: `forward task(v)`, `backward user(task(v))`.
 
-**Demonstrations.** `teleop --record NAME` (Phase A) writes a LeRobot v3 dataset through c3po and downloads it
-to `[recording] dir/NAME`. `[task] demos` names one; the trainer reads it. The loader **discovers** the
-station's feature names from the dataset metadata (an arm's `joint_position`/`gripper_position` observation, the
-action keys, the cameras) and refuses anything it cannot map, naming the missing feature: the exact schema is
-r2d2's and is verified on the first session, not assumed. A sample is (observation raw batch, action chunk):
-the action chunk is the next `chunk_size` recorded actions (7 joint velocities in action units + the gripper),
-starting at every chunk boundary of the episode and clamped at its end.
+**Demonstrations.** The task module trains on a demonstrations dataset, and neodroid cannot make one:
+recording is M4, `--record` fails with one line, and the station has no recording API. `[task] demos`
+names an existing dataset -- the old n-droids station's LeRobot v3 recording (the archived
+`mars-franka` branch has that path) -- and the trainer reads it. The loader **discovers** the
+station's feature names from the dataset metadata (an arm's `joint_position`/`gripper_position`
+observation, the action keys, the cameras) and refuses anything it cannot map, naming the missing
+feature: the exact schema is the old recorder's, not assumed. A sample is (observation raw batch,
+action chunk): the action chunk is the next `chunk_size` recorded actions (7 joint velocities in
+action units + the gripper), starting at every chunk boundary of the episode and clamped at its end.
 
 **Scene tokens.** The task module's `token_source` is recorded in its checkpoint (`vlm_image` only for now —
 the `cnn`/`discs`/`vlm_prefix`/`vlm_views` sources are out of scope). The inference batch therefore carries
@@ -658,7 +658,7 @@ the S2 build with the block protocol and the success entry, which neither study 
 
 **Config additions.**
 ```toml
-[task]   demos = "assets/demos/<name>"     # a downloaded `teleop --record` dataset
+[task]   demos = "assets/demos/<name>"     # an existing demonstrations dataset (the old stack's)
          out = "assets/task/<name>"        # train-task writes <out>/task.pt and train_log.json
          checkpoint = "assets/task/<name>/task.pt"
          token_source = "vlm_image" ; render_size = 224 ; scene_rank = null
@@ -668,7 +668,7 @@ the S2 build with the block protocol and the success entry, which neither study 
 ```
 
 **Slices.** C1 the demonstration loader (pure mapping + a lazy `LeRobotDataset` open, accepting both a single
-8-wide `action` feature and namespace-separated action keys, since r2d2's schema is unverified); C2 the scene
+8-wide `action` feature and namespace-separated action keys, since the old recorder's schema varies); C2 the scene
 step and the bundle's task wiring (`scene.py`); C3 the task trainer (`train_task.py`, sharing `training.py`'s
 loop with the user trainer); C3b a default-preserving steering fix (a module narrower than the base's action
 width: the loss slices the field to the module's dims, `forward` pads the normalized chunk to the base's
@@ -695,13 +695,14 @@ the unpaired remainder. This is the LIBERO analysis's rule and it is the honest 
 may not restore the scene.
 
 **Per-tick record (the loop's hook).** `Loop.run(..., on_tick=callback)` calls
-`callback(tick, action8, plan8 | None, served7 | None, q7)` once per control step, before `station.step`. `plan8`
-is the base policy's own chunk step for that tick, unnormalized (`Bundle.plan8`), or None under teleop; `served7`
-is the command in force (None under autonomous). Nothing else in the loop changes. The study writes those rows to
+`callback(tick, action8, plan8 | None, served7 | None, q7)` once per control step, before `station.step`. `action8`
+is the ensemble the station receives; `plan8` and `served7` come from the **newest** chunk that covers the tick
+(`Bundle.plan8` and that chunk's command), unnormalized for `plan8`, or None under teleop and autonomous as
+before. Nothing else in the loop changes. The study writes those rows to
 `<out>/<run>/trials/<arm>-<pair>.npz` (`executed` (T,8), `plan` (T,8), `served` (T,7), `q` (T,7)).
 
-**Authority.** Per step, with `a` the executed action, `p` the policy's plan and `r` the served command, all in
-action units:
+**Authority.** Per step, with `a` the ensemble the station received, `p` the newest covering chunk's
+policy step and `r` that chunk's served command, all in action units:
 `authority = clip(<a - p, r - p> / ||r - p||^2, 0, 1)` on the steps where the command is above the deadband
 (0 where it is idle). With the shipped `deadband = 0.0` nothing is idle: the noise makes the command nonzero
 at rest, so the engaged fraction is near 1 and the metric includes that contribution. Phase A's command is
