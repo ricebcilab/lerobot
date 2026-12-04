@@ -98,10 +98,10 @@ the franky wheel installed above.
 `[robot]` sets `reset_on_start = true`; `[gripper]` names the Robotiq by its stable path,
 `/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAAL8UB3-if00-port0`; `[cameras]` names the two ZED serials
 by the policy keys -- `observation/wrist_image_left` (14452055) and
-`observation/exterior_image_1_left` (23474280), each 320x180 RGB. Set `action_timeout_s = 3600.0`,
-not the 10 s a cold policy needs: the session preloads the policy before its first `reset()`, and
-both the session prompt and the study's outcome prompt block on the operator, so a short timeout would
-close the station while a human reads the screen.
+`observation/exterior_image_1_left` (23474280), each 320x180 RGB. Set `[server]`'s `action_timeout_s`
+to `3600.0`, not the 10 s a cold policy needs: the session preloads the policy before its first
+`reset()`, and both the session prompt and the study's outcome prompt block on the operator, so a
+short timeout would close the station while a human reads the screen.
 
 Before the policy, with the e-stop in reach:
 
