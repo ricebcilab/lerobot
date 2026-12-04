@@ -103,8 +103,10 @@ class StationConfig:
 
 @dataclass(frozen=True)
 class CameraConfig:
-    exterior: str = "scene_zed"
-    wrist: str = "wrist_zed"
+    """The observation keys the two camera images come from; the DROID station streams them."""
+
+    exterior: str = "observation/exterior_image_1_left"
+    wrist: str = "observation/wrist_image_left"
     third: str | None = None  # absent: the third image key is omitted, not filled with zeros
 
 

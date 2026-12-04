@@ -21,8 +21,10 @@ from numpy.typing import NDArray
 from PIL import Image
 
 NEODROID_TIMEOUT_S = 20.0
-"""Synchronous-mode reset and step timeout to the station's receive timeout (threepio defaults to 5 s;
-a real reset move takes 1-2 s). The station's own ``action_timeout_s`` is a server setting."""
+"""threepio's per-receive timeout, in seconds: how long one reset or step waits for the station's
+reply. It is longer than threepio's 5 s default because a real reset move takes 1-2 s. This is a
+client setting; the station's own ``action_timeout_s`` (how long it waits for a request) is a server
+setting and lives in ``artoo.toml``, not here."""
 
 IMAGE_SIZE = 224
 """The checkpoint's image size: pi05_droid's example input is (224, 224, 3)."""

@@ -44,8 +44,8 @@ def _observation() -> dict[str, np.ndarray]:
     return {
         "follower/joint_position": JOINT.copy(),
         "follower/gripper_position": np.zeros(1),
-        "scene_zed": np.zeros((8, 8, 3), dtype=np.uint8),
-        "wrist_zed": np.zeros((8, 8, 3), dtype=np.uint8),
+        "observation/exterior_image_1_left": np.zeros((8, 8, 3), dtype=np.uint8),
+        "observation/wrist_image_left": np.zeros((8, 8, 3), dtype=np.uint8),
     }
 
 
@@ -62,9 +62,13 @@ class _Station:
         self.actions: list[np.ndarray] = []
         self.closes = 0
         self.interrupt_after: int | None = None
+        self.interrupt_reset = False
 
     def reset(self) -> dict[str, np.ndarray]:
         self.resets += 1
+        if self.interrupt_reset:
+            self.interrupt_reset = False
+            raise KeyboardInterrupt
         return _observation()
 
     def step(self, action: np.ndarray) -> dict[str, np.ndarray]:
@@ -433,13 +437,32 @@ def test_ctrl_c_reopens_the_station_and_the_next_command_runs(tmp_path, rig, mon
 
     out = capsys.readouterr().out
     assert "session: frs: stopped after 3 steps" in out
-    assert "session: station reopened after the interrupted trial" in out
+    assert "session: station reopened after the interrupted station call" in out
     assert "session: frs: ran 10 steps" in out
     assert len(rig.stations) == 2
     first, second = rig.stations
     assert len(first.actions) == 3 and first.closes == 1
     assert len(second.actions) == 10 and second.closes == 1
     assert len(rig.loaded) == 1
+
+
+def test_ctrl_c_in_reset_reopens_the_station_and_the_next_trial_runs(tmp_path, rig, monkeypatch, capsys):
+    """An interrupted ``reset`` leaves its observation unread like an interrupted trial, so the station
+    is reopened and the next trial runs on the new one instead of dead-ending on the stale message."""
+    rig.station.interrupt_reset = True
+    path = _config(tmp_path)
+    _operator(monkeypatch, "reset", "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    out = capsys.readouterr().out
+    assert "session: reset: interrupted" in out
+    assert "session: station reopened after the interrupted station call" in out
+    assert "session: teleop: ran 1 step" in out
+    assert len(rig.stations) == 2
+    first, second = rig.stations
+    assert first.closes == 1 and second.closes == 1
+    assert len(second.actions) == 1
 
 
 def test_ctrl_c_at_the_prompt_does_not_exit_and_teleop_runs(tmp_path, rig, monkeypatch):
@@ -516,27 +539,6 @@ def test_a_failing_reset_is_one_stderr_line_and_the_next_trial_runs(tmp_path, ri
     error = capsys.readouterr().err
     assert error.splitlines() == ["session: reset: ConnectionError: threepio: the station did not answer"]
     assert len(rig.station.actions) == 1  # the teleop after the failure ran
-
-
-def test_ctrl_c_during_reset_prints_one_line_and_the_session_stays(tmp_path, rig, monkeypatch, capsys):
-    """Ctrl-C during the blocking reset is one line, and the next command still runs."""
-    original = rig.station.reset
-    calls: list[int] = []
-
-    def interrupt_the_typed_reset() -> dict[str, np.ndarray]:
-        calls.append(1)
-        if len(calls) == 1:
-            raise KeyboardInterrupt
-        return original()
-
-    monkeypatch.setattr(rig.station, "reset", interrupt_the_typed_reset)
-    path = _config(tmp_path)
-    _operator(monkeypatch, "reset", "teleop", "quit")
-
-    assert _session(path, "--steps", "1") == 0
-
-    assert "session: reset: interrupted" in capsys.readouterr().out
-    assert len(rig.station.actions) == 1
 
 
 def test_help_lists_reset_without_resetting_anything(tmp_path, rig, monkeypatch, capsys):
