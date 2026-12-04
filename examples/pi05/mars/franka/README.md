@@ -99,7 +99,7 @@ the franky wheel installed above.
 `/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAAL8UB3-if00-port0`; `[cameras]` names the two ZED serials
 by the policy keys -- `observation/wrist_image_left` (14452055) and
 `observation/exterior_image_1_left` (23474280), each 320x180 RGB. Set `action_timeout_s = 3600.0`,
-not the station's 10 s start value: the session preloads the policy before its first `reset()`, and
+not the 10 s a cold policy needs: the session preloads the policy before its first `reset()`, and
 both the session prompt and the study's outcome prompt block on the operator, so a short timeout would
 close the station while a human reads the screen.
 
@@ -1035,7 +1035,7 @@ two stacks is not comparable.
 | --- | --- |
 | date, host, station | 2026-11-25; `chopper` (RTX 5090) ↔ `bb8` (n-droids station); arm `follower` |
 | station native control rate (Hz) | **15**, and the loop's requested 15 matches it (probe `[PASS] rate`) |
-| arms, action keys | one arm, `follower`; actions `follower/joint_velocity` (7,) + `follower/gripper_position` (1,); command mode advertised `joint_velocity` |
+| arms, action keys | one arm, `follower`; actions `follower/joint_velocity` (7,) + `follower/gripper_position` (1,) |
 | station holds with no command | yes: max \|dq\| 0.0000 rad over 1.07 s (a compute overrun does not drift the arm) |
 | camera feeds (exterior / wrist / third) | old station: exterior `scene_zed` 480x853x3 uint8 (mean 111/255), wrist `wrist_zed` 480x853x3 uint8 (mean 124/255); `wrist_zed_depth` 480x853 uint16 is present and unused; no third feed. artoo streams `observation/exterior_image_1_left` and `observation/wrist_image_left` at 320x180x3 (re-measure the means) |
 | SpaceMouse node and HID id | 3Dconnexion **SpaceMouse Wireless** via its Universal Receiver, HID `0003:0000256F:0000C652`; the 3D-mouse interface is a **combined 13-byte report id 1** (translations at offset 1, rotations at offset 7). The 2026-11-30 session found the motion node at **`/dev/hidraw7`**, with `/dev/hidraw8` belonging to another device (`0003:000030FA:00002031`), so the pin was retired: `path = ""` and the source takes the first 3Dconnexion node that reports |
