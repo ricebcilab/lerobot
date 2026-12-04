@@ -1,19 +1,20 @@
 # Running MARS on the Franka
 
-This folder runs π0.5-DROID on an N-Droids Franka station through `c3po`, steered by a 3Dconnexion
-SpaceMouse. The policy runs on `chopper` (the GPU machine, a 5090); the arm, the two ZED cameras and
-the Robotiq gripper are on `bb8`, which runs the r2d2 server that c3po talks to at `10.42.0.1:9090`.
-Phase A can do six things: `teleop` (the operator alone, and the demo-recording path), `autonomous`
-(the policy alone), and `fc`, `frs`, `mars-f` (the three methods whose numbers already exist), plus
+This folder runs π0.5-DROID on a neodroid Franka station: `threepio` on `chopper` (the GPU machine, a
+5090) drives `artoo` on `bb8` at `10.42.0.1:9090`, with a 3Dconnexion SpaceMouse. The arm, the two ZED
+cameras and the Robotiq gripper are on `bb8`; the station is a native process from a `uv` venv, not
+the old `r2d2-droid` container. Phase A can do six things: `teleop` (the operator alone), `autonomous`
+(the policy alone), `fc`, `frs`, `mars-f` (the three methods whose numbers already exist), plus
 `probe` (the read-only bring-up report). Phase B adds the learned user module: `--record-states`
 collects the states a session visits, `train-user` calibrates the module on them, `validate-user`
 compares it offline against the fixed methods, and `mars-u` runs it. Phase C adds the learned task
-module: `teleop --record` records demonstrations, `train-task` trains the module on them, and `mars-t`
-(FRS with the task module) and the composed `mars` (FRS with both learned modules) run it; S2's
-verdict is task success on the robot, and the design of that block is in the Phase C section.
-Phase D runs that verdict: `study` is a block of trials over the config's arms, with a scene reset and
-one y/n outcome per trial, and `analyse` reads the block's records and prints the per-arm table and
-the paired tests. `DESIGN.md` is the interface contract; this file is the runbook.
+module: `train-task` trains it on a demonstrations dataset, and `mars-t` (FRS with the task module)
+and the composed `mars` (FRS with both learned modules) run it; S2's verdict is task success on the
+robot, and the design of that block is in the Phase C section. Phase D runs that verdict: `study` is
+a block of trials over the config's arms, with a scene reset and one y/n outcome per trial, and
+`analyse` reads the block's records and prints the per-arm table and the paired tests. There is no
+recording on neodroid yet: `--record` fails with one line, and the datasets the trainers read are the
+old stack's. `DESIGN.md` is the interface contract; this file is the runbook.
 
 Everything below runs from the lerobot checkout on `chopper`.
 
@@ -21,13 +22,19 @@ Everything below runs from the lerobot checkout on `chopper`.
 
 ```bash
 uv sync --extra pi
-uv pip install -e ../c3po
+# the client: build threepio's wheels from the neodroid checkout, then install them here
+git clone https://github.com/andywang0321/neodroid.git ~/neodroid-src
+(cd ~/neodroid-src && uv build --all-packages --out-dir dist)
+uv pip install --find-links ~/neodroid-src/dist neodroid-threepio
+uv run --extra pi python -c "import threepio; print(threepio.__version__)"
 ```
 
-`c3po` is not on PyPI: clone it beside the lerobot checkout and install it editable. The shorthand
-`uv run mars-franka <command>` works after that `uv sync --extra pi`; every command in this folder
-passes `--extra pi` explicitly, the form that does not depend on which extras the environment was last
-synced with.
+`neodroid-threepio` is not on PyPI: `uv build` builds every workspace package, and the install brings
+`threepio` plus `numpy` and `websocket-client` -- no station packages, no `torch`. Do not install
+`neodroid` from PyPI: that name is an unrelated project, and `neodroid-artoo` belongs on `bb8` only.
+The shorthand `uv run mars-franka <command>` works after that `uv sync --extra pi`; every command in
+this folder passes `--extra pi` explicitly, the form that does not depend on which extras the
+environment was last synced with.
 
 The checkpoint needs openpi's DROID statistics, which it does not ship. Download them once, exactly as
 [`assets/README.md`](assets/README.md) records:
@@ -54,7 +61,7 @@ run `hf auth login` once, or put a token in `HF_TOKEN`. With every file already 
 `HF_HUB_OFFLINE=1` skips the check. A 401 at start-up is that token, not the arm.
 
 Sanity check the install without hardware: a dry run builds a fake station, a fake source and a fake
-bundle, prints every action and never imports c3po, torch or a checkpoint.
+bundle, prints every action and never imports threepio, torch or a checkpoint.
 
 ```bash
 uv run --extra pi mars-franka teleop --dry-run --steps 4
@@ -63,11 +70,56 @@ uv run --extra pi mars-franka teleop --dry-run --steps 4
 Four trace lines and an exit status of 0 mean the composition is wired. If this fails, the problem is
 the install; the arm is not involved.
 
+## The station on bb8
+
+The arm, the two ZED cameras and the Robotiq gripper are on `bb8`, which runs `artoo` -- neodroid's
+station, a native process from a `uv` venv, not the old `r2d2-droid` Docker container. The two stacks
+must never own the arm at once, so stop the container before starting the station:
+
+```bash
+docker rm -f r2d2-droid 2>/dev/null || true
+```
+
+Install and serve from the neodroid checkout; the full install is `neodroid/docs/hardware-deploy.md`:
+
+```bash
+cd ~/neodroid
+uv sync --group dev
+uv pip install "franky-control==2.1.0+libfranka.0.9.2" \
+  --extra-index-url "https://timschneider42.github.io/franky/whl/by-robot-server-version/5/"
+uv pip install --python .venv/bin/python pyrobotiqgripper
+.venv/bin/artoo --config artoo.toml
+```
+
+Use `.venv/bin/artoo`, never `uv run artoo`: `uv run` re-syncs the venv from the lockfile and removes
+the franky wheel installed above.
+
+`artoo.toml` is `~/neodroid/artoo.toml`. Its `[server]` keeps port **9090** and `rate_hz = 15.0`;
+`[robot]` sets `reset_on_start = true`; `[gripper]` names the Robotiq by its stable path,
+`/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAAL8UB3-if00-port0`; `[cameras]` names the two ZED serials
+by the policy keys -- `observation/wrist_image_left` (14452055) and
+`observation/exterior_image_1_left` (23474280), each 320x180 RGB. Set `[server]`'s `action_timeout_s`
+to `3600.0`, not the 10 s a cold policy needs: the session preloads the policy before its first
+`reset()`, and both the session prompt and the study's outcome prompt block on the operator, so a
+short timeout would close the station while a human reads the screen.
+
+Before the policy, with the e-stop in reach:
+
+1. Desk: joints unlocked, FCI active, end-effector load 1.1 kg / CoM `[0, 0, 0.057]`.
+2. `id -nG | grep dialout` -- the gripper's serial needs the group; log out and in if it is missing.
+3. `.venv/bin/python scripts/hardware_check.py --ip 172.16.0.2 --wrist-serial 14452055 \
+   --exterior-serial 23474280 --yes` is green.
+4. `.venv/bin/python scripts/station_smoke.py --config artoo.toml --yes` starts and stops the real
+   station through the client: reset, ten steps, a second reset, both streams, and a clean exit.
+
+The station connects all hardware at startup and exits if the arm, a camera or the gripper cannot
+open; it has no idle grace yet. Protocol data never goes to stdout, so watch its stderr log.
+
 ## Probe first: read the hardware before it moves
 
 The probe loads the checkpoint on the GPU and reads the station and the SpaceMouse. It builds no
 action, so nothing in this folder can move the arm. Keep the e-stop in reach anyway: `reset()` is the
-station's own episode signal, and whatever r2d2 does on reset is r2d2's doing.
+station's own episode signal, and whatever artoo does on reset is artoo's doing.
 
 ```bash
 mkdir -p examples/pi05/mars/franka/outputs/mars_franka
@@ -144,7 +196,7 @@ Copy the report's hardware facts into the config while the report is fresh:
 | reset pose | `reset pose q (...)` | `[command] q0` is pinned to the measured session pose; `[]` would take the station's reset pose each session |
 | the lift and the gain | `q0:`, `F7 (7x7, ...)`, `gain:` | the session record: this is the file's `[readout]`, which a run applies only when it passes `--corrupted` |
 | noise sigma | `noise sigma (8 dims: 7 command dims + gripper; the loop's noise is the first 7)` | check it against `[readout] noise`; the loop's command is 7 wide, the gripper is not noised |
-| gripper ends | by hand at the first teleop: which `gripper_position` value closes the jaws | the session record; `1.0` is the closed end in `station.action_dict` |
+| gripper ends | by hand at the first teleop: which `gripper_position` value closes the jaws | the session record; the station clips the dim to [0, 1] (0 open, 1 closed) and does not binarize it |
 | third image | `third camera: omitted ...` or `present` | `[cameras] third` |
 | checkpoint facts | `type:`, `chunk_size:`, `n_action_steps:`, `num_inference_steps:`, `dims`, `dtype`, `use_relative_actions`, `image keys` | the session record; the config overrides `n_action_steps` and `dtype` |
 
@@ -173,10 +225,12 @@ which uses the **clean** readout: no corruption and no noise.
 uv run --extra pi mars-franka teleop --config /tmp/mars-franka-bringup.toml
 ```
 
-The arm should follow the stick gently and stop when you let go. The gripper toggles on a button
-press. The header's `source:` line names the hidraw node the source picked and its tare; leave the
-stick at rest at start-up (the device reports only when the stick changes), and the first push selects
-the node, so the header may say `no translation report yet, the first to report is used` until then.
+The arm should follow the stick gently and stop when you let go. The gripper is a continuous dim on
+the wire, 0 open and 1 closed, and the button commands the two ends; the station clips whatever the
+policy sends to [0, 1]. The header's `source:` line names the hidraw node the source picked and its
+tare; leave the stick at rest at start-up (the device reports only when the stick changes), and the
+first push selects the node, so the header may say `no translation report yet, the first to report is
+used` until then.
 If the arm does not move while you push, no node delivered a report: each device exposes several
 nodes and only one carries the motion, so a node silent while you push is a wrong node, not a dead
 device. If an axis moves the wrong way, fix `[spacemouse] source` or `sign` and run it again;
@@ -195,10 +249,11 @@ uv run --extra pi mars-franka autonomous --prompt "put the red block in the bowl
 ```
 
 The policy alone, no operator, and nothing to serve a command against: the readout is not involved.
-It should move toward the object and pause once per chunk; the probe's
-`chunk time` says how long that pause is. An arm that barely moves, or moves somewhere unrelated,
-has a prompt, a camera or a state-vector problem, not a steering one: check the camera frames and the
-probe's brightness numbers before changing anything.
+It should move toward the object continuously; the ensemble (below) recomputes each chunk as soon as
+the previous one is taken, so the probe's `chunk time` is compute that overlaps the motion, not a
+pause. An arm that barely moves, or moves somewhere unrelated, has a prompt, a camera or a
+state-vector problem, not a steering one: check the camera frames and the probe's brightness numbers
+before changing anything.
 
 ### 3. Teleop with the corrupted readout (explicit)
 
@@ -245,8 +300,8 @@ makes the same push through FRS, which is where the two are compared.
 uv run --extra pi mars-franka frs --prompt "put the red block in the bowl" --trace
 ```
 
-Stronger authority than FC: the executed prefix is pinned to the reversal of your command for eight
-actions, then the policy resumes. Release the stick and the arm continues on the policy.
+Stronger authority than FC: the executed prefix is pinned to the reversal of your command for the
+chunk's 15 actions, then the policy resumes. Release the stick and the arm continues on the policy.
 
 ### 6. The fixed-adapter arm
 
@@ -262,21 +317,7 @@ command should be pulled back toward what you intended. This is the Phase A meth
 user module (`mars-u`) is Phase B, below, and the task module (`mars-t` and the composed `mars`) is
 Phase C.
 
-### 7. Record demonstrations
-
-```bash
-uv run --extra pi mars-franka teleop --record pilot
-```
-
-Plain teleop is the clean-readout path, so the demonstrations are the operator's own commands.
-c3po's recording keys apply: `n` ends and keeps the episode, `r` discards it for a re-record, `q`
-stops and finalizes the dataset. The station records a LeRobot v3.0 dataset on `bb8`; c3po downloads
-it when the recording context exits, and the command prints `dataset: <path>`. `--record` works for
-every session command but `session`; the probe refuses it because it records nothing. These are Phase C's
-demonstrations: the dataset lands in `[recording] dir` and `[task] demos` points at it, so Phase C,
-below, starts here.
-
-### 8. A session: one load, many trials
+### 7. A session: one load, many trials
 
 Loading `lerobot/pi05_droid` costs about a minute. When you are comparing methods by running one
 trial, watching it, and killing it if it is wrong, open a session instead: the station, the source and
@@ -308,12 +349,21 @@ composed lazily, so a bad line -- an unknown command, a bad flag, a missing chec
 config that does not decode -- prints one line and leaves the session up, with the model it already
 has.
 
-**Async chunk prefetch.** `configs/franka-async.toml` is the shipped config with the prefetch path on
-(`[policy] prefetch = true`, `n_action_steps = 15`, `[steering] pinned_steps = 15`): one worker thread
-computes the next chunk while the loop executes the installed one, so the station gets one action per
-66.7 ms cycle instead of 133-324 ms of silence at every boundary. Pass it to any session command with
-`--config examples/pi05/mars/franka/configs/franka-async.toml`; `diagnose` on that run should then show
-a `step_wait` near 66 ms (not the compute time) and about 15 steps/s, with no boundary pause.
+**The chunk ensemble.** Every control tick the station gets exactly one action, and every chunk that
+still covers the tick contributes to it. A chunk of 15 actions computed from the tick-`t0` observation
+predicts tick `t0 + k`; its prediction for the current tick is weighted `exp(-ensemble_decay * age)` by
+its age (`age = t - t0`) and normalised with the other chunks', so the executed action is
+`sum(w a) / sum(w)`. A chunk compute is 2-5 ticks, so several chunks cover a tick and the ensemble
+blends them instead of switching at a boundary. A new chunk is computed continuously: as soon as one
+is taken, the next compute starts from the current tick's observation. Nothing is discarded and there
+is no chunk-boundary pause; a compute that overruns cannot leave a gap (if every chunk expired, the
+loop re-sends the last action and warns once). The first chunk is computed synchronously at tick 0, so
+each episode begins with that one compute. The one config sets `n_action_steps = 15`,
+`[steering] pinned_steps = 15` and `[policy] ensemble_decay = 0.1`; there is no `prefetch` flag and no
+second config. A chunk's
+observation is one tick old when the loop can act, so index 0 of every chunk after the first is never
+executed; the ensemble uses each chunk's time-aligned index. If a step is late anyway, artoo applies it
+at arrival and sends the observation at once, so the loop catches up in a burst instead of drifting.
 
 ## Phase B: train and validate the user module
 
@@ -329,8 +379,8 @@ until `validate-user` shows the module moving the executed heading toward the fa
 
 `--record-states NAME` writes one row per chunk boundary -- the observation the policy's chunk starts
 from, the joints, the operator's deflection and the served command -- to
-`assets/states/NAME/states.npz`, alongside whatever the station records. It changes no behaviour, and
-it composes with `--record`.
+`assets/states/NAME/states.npz`. It is the only recording the example does, and it changes no
+behaviour.
 
 Collect from the study scene, under the study's prompt, with the methods whose field the module will
 correct: a few `frs`/`fc` sessions with the operator pushing, plus an `autonomous` session or two for
@@ -443,34 +493,20 @@ so it is a policy-level adaptation and it is always attached to a base policy, n
 own. `[task]` names the demonstrations, the output and the module's shape; `[modes.mars-t]` and
 `[modes.mars]` name the checkpoint the trainer writes. This section makes that checkpoint and runs it.
 
-### 1. Record demonstrations
+### 1. Point `[task]` at the dataset, and train
 
-The demonstrations are plain teleop: the clean readout, the operator's own commands, the station's own
-cameras (step 7 of the bring-up order).
-
-```bash
-uv run --extra pi mars-franka teleop --record pilot
-```
-
-`n` ends and keeps an episode, `r` discards the take that just ended for a re-record, and `q` finishes
-the session. The station records a LeRobot v3.0 dataset on `bb8`; when the recording context exits,
-c3po downloads it and the command prints `dataset: <path>`. The dataset lands in `[recording] dir`, so
-the shipped config's download is `examples/pi05/mars/franka/outputs/mars_franka/pilot/`.
-
-The task module learns the grasp timing, so the recorded action has to carry the gripper. The shipped
-station writes `{arm}/joint_velocity` (7) and `{arm}/gripper_position` (1), and the loader accepts the
-single 8-wide `action` column too; it refuses a 7-wide action or a feature it cannot map by name
-(Troubleshooting). Record with the shipped station and config: the dataset's schema is r2d2's, and the
-first recording is where it is verified.
-
-### 2. Point `[task]` at the dataset, and train
-
-`[task] demos` has to name the downloaded dataset. Move the download under the example's gitignored
-assets (the shipped value), or point `[task] demos` at wherever it sits:
+The task module trains on demonstrations, and neodroid cannot record them yet: recording is M4, and
+`--record` fails with one line. `[task] demos` names an existing dataset -- the old n-droids station's
+LeRobot v3 recording (the archived `mars-franka` branch has that path) -- and the loader still reads
+one: it discovers the schema and accepts a single 8-wide `action` feature or the
+`<arm>/joint_velocity` + `<arm>/gripper_position` keys, and each configured camera role
+(`[cameras] exterior`/`wrist`) must match an image or video feature. The action must carry the
+gripper: the task module learns the grasp timing. Point `[task] demos` at wherever the dataset sits;
+the shipped value is under the example's gitignored assets:
 
 ```bash
 mkdir -p examples/pi05/mars/franka/assets/demos
-mv examples/pi05/mars/franka/outputs/mars_franka/pilot examples/pi05/mars/franka/assets/demos/pilot
+mv <dataset> examples/pi05/mars/franka/assets/demos/pilot
 ```
 
 Then train, with the study's prompt:
@@ -505,7 +541,7 @@ design below.
 Budget tens of minutes to an hour on the 5090 for the first run, and put the wall time and the final
 held-out loss in the hardware facts table. `[training] steps` is a config key, not a flag.
 
-### 3. Then `mars-t`
+### 2. Then `mars-t`
 
 ```bash
 uv run --extra pi mars-franka mars-t --prompt "put the red block in the bowl" --trace
@@ -555,7 +591,9 @@ A **study** is a block of trials. A trial is one **arm** (a command name: `auton
 Rounds organise the block: round `r` runs every arm once, so the round number is the pairing key. The
 operator resets the scene between trials and ends the trial; after each trial the operator answers one
 question on the terminal -- did the task succeed? That y/n entry is the only human label the study
-needs. The numbers are the apparatus check first and a study second: see "How to read the tables".
+needs, and it is also the data: there is no recording API, so a block's evidence is the outcome
+entered at the prompt plus the run's `run.json`, `trials.jsonl` and per-tick npz. The numbers are the
+apparatus check first and a study second: see "How to read the tables".
 
 ### The two blocks
 
@@ -599,8 +637,8 @@ order:
 
 `y`/`yes` records a success, anything else -- a blank line included -- a failure. `q`, Ctrl-C or
 Ctrl-D stops the block: the trials whose outcome was entered stay recorded, the trial that was running
-or unanswered is not, and the command exits 130. There is no `--steps`, `--record`, `--trace` or
-`--dry-run`: the block comes from `[study]` and a study runs the configured sessions. The readout
+or unanswered is not, and the command exits 130. There is no `--steps`, `--record-states`, `--trace`
+or `--dry-run`: the block comes from `[study]` and a study runs the configured sessions. The readout
 condition is the one flag a study takes, because it is a run condition and not a block parameter.
 
 `round` is 0-based (`pair = 0` is the first round). `order = "shuffled"` draws each round's arm order
@@ -631,12 +669,13 @@ Each `trials.jsonl` line has `run` (the run directory's name), `arm`, `pair`, `p
 `steps`, `duration_s`, `authority`, `engaged_fraction`, `mean_r`, `q0` (the reset pose), `scene_hash`,
 `config`, `config_sha256` and `timestamp`. A number the mode cannot measure is JSON `null`: a teleop
 trial has no policy plan, so its authority is null; an autonomous trial has no command, so its
-`mean_r` and authority are null, and its `engaged_fraction` is 0. In the npz, a value the mode does not
-have is NaN in its array -- the shapes stay `(T, 8)/(T, 7)`, so a re-analysis can tell "not measured"
-from a measured zero.
+`mean_r` and authority are null, and its `engaged_fraction` is 0. In the npz, `plan` and `served` are
+the newest chunk that covers the tick, while `executed` is the temporal ensemble the station received;
+a value the mode does not have is NaN in its array -- the shapes stay `(T, 8)/(T, 7)`, so a re-analysis
+can tell "not measured" from a measured zero.
 
-**Authority** is the study's one continuous metric: with `a` the executed action, `p` the base
-policy's own chunk step for that tick and `r` the served command, all in action units,
+**Authority** is the study's one continuous metric: with `a` the ensemble the station received, `p` the
+newest covering chunk's policy step and `r` that chunk's served command, all in action units,
 `clip(<a-p, r-p> / ||r-p||^2, 0, 1)` on dims 0-6, over the steps where the command is above
 `[command] deadband`. It is the fraction of the distance from the policy's plan to the operator's
 command that the executed action actually travelled; 1 means the method delivered the operator's
@@ -691,9 +730,8 @@ larger one; a block with a broken reset or a failed arm is a bring-up fact, not 
 ## Commands
 
 ```bash
-uv run --extra pi mars-franka <command> [--config PATH] [--prompt TEXT] [--record NAME]
-                                      [--record-states NAME] [--steps N] [--trace] [--dry-run]
-                                      [--corrupted]
+uv run --extra pi mars-franka <command> [--config PATH] [--prompt TEXT] [--record-states NAME]
+                                      [--steps N] [--trace] [--dry-run] [--corrupted]
 uv run --extra pi mars-franka analyse --run DIR [--run DIR ...] [--out DIR]
 ```
 
@@ -719,11 +757,10 @@ uv run --extra pi mars-franka analyse --run DIR [--run DIR ...] [--out DIR]
 | --- | --- |
 | `--config PATH` | the config file; default `examples/pi05/mars/franka/configs/franka.toml` |
 | `--prompt TEXT` | the task text; required by every command that runs a policy or a session, optional for `teleop`, `probe` and `analyse` |
-| `--record NAME` | record episodes and print the downloaded dataset path; refused by `probe` and `session` |
 | `--record-states NAME` | keep the chunk-boundary states in `<config.states.dir>/NAME/states.npz`; every session command but `session` takes it, and `probe` refuses it |
-| `--steps N` | stop after N control steps; non-recording runs only, and a session caps each of its trials |
+| `--steps N` | stop after N control steps; session commands only, and a session caps each of its trials |
 | `--trace` | print one line per tick: tick, mode, served command, action, the joints before it, gripper |
-| `--dry-run` | fake station, source and bundle: no c3po, no torch, no checkpoint, no device |
+| `--dry-run` | fake station, source and bundle: no threepio, no torch, no checkpoint, no device |
 | `--corrupted` | run with the config's `[readout]` instead of the clean readout; every session command, and `study` for the whole block. `probe` refuses it (it resolves `[readout]` as the interface calibration) |
 | `--run DIR` | `analyse` only, repeatable: a run directory, or a directory holding run directories |
 | `--out DIR` | `analyse` only: where `per_arm.csv` and `paired.csv` go (default: beside the runs) |
@@ -732,8 +769,8 @@ Ctrl-C ends a run and closes the station and the source; the exit status is 130 
 130 when the operator stops a block, with the finished trials recorded). The one exception is a
 `session`: Ctrl-C inside a trial stops that trial and returns to the `session>` prompt (the model stays
 loaded), and Ctrl-C at the prompt does nothing. A user error (config, missing
-device, missing asset, missing c3po) prints one line to stderr and exits 2. `study`, `analyse` and the
-trainers are not sessions: `study` refuses `--steps`, `--record`, `--record-states`, `--trace` and
+device, missing asset, missing threepio) prints one line to stderr and exits 2. `study`, `analyse` and
+the trainers are not sessions: `study` refuses `--steps`, `--record-states`, `--trace` and
 `--dry-run` (it takes the block's `--corrupted`), the trainers and `analyse` refuse every session flag
 including `--corrupted`, and `analyse` also refuses `--config` and `--prompt` because it reads only the
 records.
@@ -762,11 +799,11 @@ A variant file overrides individual keys, so a study condition is a file the rep
 | section | knobs that matter, and where the number comes from |
 | --- | --- |
 | `[station]` | `host`/`port` (`10.42.0.1:9090`), `arm` (must be the single arm the probe prints), `rate = 15.0` |
-| `[cameras]` | `exterior`/`wrist`/`third`: the feed names the probe's manifest prints. Absent `third` omits the image key, and the model fills it with a zero mask |
-| `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 8`, `dtype = "bfloat16"`, `fast_load = true` |
+| `[cameras]` | `exterior`/`wrist`/`third`: the station's camera keys (`observation/exterior_image_1_left`, `observation/wrist_image_left`). Absent `third` omits the image key, and the model fills it with a zero mask |
+| `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 15`, `ensemble_decay = 0.1`, `dtype = "bfloat16"`, `fast_load = true` |
 | `[command]` | `translation_gain = 0.6`, `rotation_gain = 1.0`, `twist_length = 0.2`, `deadband = 0.0`, `gain = "auto"`, `q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]` |
 | `[readout]` | the corrupted condition: `corruption = {rotation_z_deg = 20}`, `noise = 0.35`, `seed = 0`. No session applies it unless it says `--corrupted`; the built-in defaults are the neutral off state (corruption off, noise 0.0) |
-| `[steering]` | `n_reversal_steps = 10`, `pinned_steps = 8` |
+| `[steering]` | `n_reversal_steps = 10`, `pinned_steps = 15` |
 | `[modes.fc]` | `mode = "flow_control"`, `tau = 8`, `lam = 1`, `ic_gain = "action"` |
 | `[modes.frs]` | `mode = "frs"` |
 | `[modes.mars-f]` | `mode = "frs"`, `adapter_matrix = "corruption"` (or `"corruption_inverse"`, or 7×7 rows) |
@@ -775,11 +812,10 @@ A variant file overrides individual keys, so a study condition is a file the rep
 | `[modes.mars]` | `mode = "frs"`, `adapter_user` and `adapter_task`: the composed method, both modules; each absent until its trainer has run |
 | `[states]` | `dir = "assets/states"`: a session's `--record-states NAME` lands at `<dir>/NAME/states.npz` |
 | `[user]` | `states` (the file or the session directory), `out` (`user.pt`, `train_log.json`, `validation.json`), `checkpoint` (`validate-user` and the study read it), `cues`, `sigma`, and the module's shape (`horizon`, `d`, `tdim`, `time_embedding`, `step_rank`, `cross_step_rank`, `additive`, `correct_by`) |
-| `[task]` | `demos` (the downloaded `teleop --record` dataset), `out` (`task.pt`, `train_log.json`), `checkpoint` (`[modes.mars-t]`/`[modes.mars]` read it), `token_source = "vlm_image"`, `render_size = 224`, `scene_rank`, `d`, `tdim`, `lambda_id` |
+| `[task]` | `demos` (an existing demonstrations dataset; the old stack made it), `out` (`task.pt`, `train_log.json`), `checkpoint` (`[modes.mars-t]`/`[modes.mars]` read it), `token_source = "vlm_image"`, `render_size = 224`, `scene_rank`, `d`, `tdim`, `lambda_id` |
 | `[training]` | `steps`, `batch`, `lr`, `val_frac`, `seed`, `log_every`, `val_depths`, `device`: the trainer's loop, its held-out split and the depths the validator runs |
 | `[study]` | Phase D's block: `arms` (command names and `[modes.<name>]` tables, each must resolve), `trials` (the rounds: every arm once per round), `order = "shuffled"` or `"blocked"`, `max_steps` (a trial's cap, then the outcome question), `out` (the run-directory parent), `seed` (the shuffled order's) |
 | `[spacemouse]` | `path` (empty by default: the search), `hid_id`, `full_scale`, `rotation_full_scale`, `source`, `sign` (strictly +1/-1), `gain` (per-channel sensitivity), `tare` |
-| `[recording]` | `dir = "outputs/mars_franka"`, relative to this folder |
 
 The provenance of the numbers, because the runbook is also the record:
 
@@ -791,10 +827,11 @@ The provenance of the numbers, because the runbook is also the record:
   magnitude in action units and hence its SNR against `[readout] noise`. Freeze them per study; a states
   file records the interface they belong to and `train-user`/`validate-user` refuse another.
   `twist_length = 0.2` is the mixed-unit scale of the bridge's 6-row solve (metres and radians weighted
-  alike), not the plant's gain. The action unit's target delta is separate: `q_d = q + 0.2·v`, and the
-  impedance loop realises 0.2-0.28 of it per cycle, so one unit moves the arm ~0.04-0.056 rad, not 0.2
-  (`DESIGN.md`, "The station's action contract"). The measured plant profile is in
-  `flow-steering/docs/plant.md` (beside the lerobot checkout, not in this repository). On this 7-DoF arm
+  alike), not the plant's gain. The action unit's target delta is separate: `q_d = q + 0.2·v`, and
+  artoo is DROID-exact (no n-droids damping, per-joint gains or pace clamp), so the realised fraction
+  of that delta is the DROID plant's and is measured on this station with `jog`
+  (`DESIGN.md`, "The station's action contract"). The n-droids station's 0.2-0.28 band was its own
+  damping and gains; do not carry it over. On this 7-DoF arm
   `twist_length` is inert: the damped solve's weighting cancels, `F7` is the same to float precision, and
   the command moves <0.1% between 0.2 and 1.0 (`test_bridge` pins it), so it is a unit, not a feel knob.
 - `[command] deadband = 0.0` action units means the operator is never idle: the interface's noise is
@@ -808,15 +845,18 @@ The provenance of the numbers, because the runbook is also the record:
   the clean readout unless it asks for this with `--corrupted`, and so does a study block.
 - `[readout] noise = 0.35` is per joint in action-standard-deviation units (the statistics file
   supplies the std). The study sets it; no paper does, and it applies only under `--corrupted`.
-- `[steering] n_reversal_steps = 10` is the full reversal and `pinned_steps = 8` the executed prefix,
-  8/10 being Tang et al.'s pin-executed ratio [R].
+- `[steering] n_reversal_steps = 10` is the full reversal and `pinned_steps = 15` the executed prefix,
+  the whole chunk, so all 15 predictions of every chunk are steered by the command; 8/10 was the old
+  8-action synchronous path's Tang et al. ratio [R].
 - `[modes.fc] tau = 8` and `lam = 1` are Kao et al.'s DROID numbers [R]. `ic_gain = "action"` writes
   `(command - mean) / std`, the arm the recorded human study ran. A numeric `ic_gain` multiplies the
   command in the noise prior's sigma, but this command is already in action units, so a numeric gain of
   `15` wrote ~15 sigma and the post-processed action saturated at the station's `[-1, 1]` clip: the 2026-11-30
   `fc` log shows `|action|/|command|` ~ 6 with 100% of steps above 1 (max 5.29).
-- `[policy] n_action_steps = 8` is the chunk prefix executed before the policy is recomputed. Nothing
-  in the papers sets 8; it is a study choice, and the probe measures the pause it causes.
+- `[policy] n_action_steps = 15` is the checkpoint's own chunk and `ensemble_decay = 0.1` the weight
+  `exp(-0.1 * age)` for each chunk that still covers the tick; with a 2-5 tick compute about three
+  chunks contribute to each action. Nothing in the papers sets the decay; it is the shipped study
+  choice.
 - `[spacemouse] full_scale` and `rotation_full_scale` are **measured 350** on this station (2026-11-25):
   a stop-to-stop push and a stop-to-stop twist each reached ~350 raw counts on all three axes. A device
   that reports rotation as its own id 2 works too, with the same scales.
@@ -866,18 +906,39 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
 
 ## Troubleshooting
 
-- **`ModuleNotFoundError: c3po`** — install it editable from the lerobot checkout:
-  `uv pip install -e ../c3po`. It is not on PyPI, so a fresh machine needs the clone.
-- **The station is unreachable** — c3po raises `RobotNotFoundError` (or the probe's station section
-  prints `[UNAVAILABLE] ImportError`/`RobotNotFoundError`). Check the Ethernet cable to `bb8`, that
-  r2d2 is running, and `ping 10.42.0.1`. The probe's station section is safe to run until it passes.
+- **`ModuleNotFoundError: threepio`** — the client is not installed. Build and install it from the
+  neodroid checkout as in Install (`uv build --all-packages --out-dir dist`, then
+  `uv pip install --find-links dist neodroid-threepio`). It is not on PyPI.
+- **`Disconnected`** — the client cannot reach `artoo` at `10.42.0.1:9090`: the station is not
+  running, `r2d2-droid` still owns the arm, or the port is wrong. Stop the container
+  (`docker rm -f r2d2-droid`), check the cable to `bb8`, start `.venv/bin/artoo --config artoo.toml`
+  and read its stderr log, then `ping 10.42.0.1`. The probe's station section is safe to run until it
+  passes.
+- **`SessionBusy`** — another client owns the station. Close it, or wait for its socket to time out;
+  one session owns the station at a time.
+- **`ActionTimeout`** — no request reached the station within `action_timeout_s`. Raise it in
+  `artoo.toml` (this example runs `3600.0`): the session preloads the policy before the first
+  `reset()`, and both the session prompt and the study's outcome prompt block on the operator.
+- **franky `IncompatibleVersionException`** — the franky wheel does not match the robot server.
+  Install the `by-robot-server-version/5/` wheel from Install and restart with `.venv/bin/artoo`.
+- **The gripper's serial reports `Permission denied`** — the user is not in `dialout`, or a stale
+  session hides the group. `id -nG | grep dialout`, then add the group and log out and in (or
+  `newgrp dialout`), and run `hardware_check.py` again.
+- **`uv run artoo` loses franky** — `uv run` re-syncs the venv from the lockfile and removes the
+  manually installed franky wheel. Use `.venv/bin/artoo`.
+- **Ctrl-C mid-step desyncs the connection** — an interrupted step leaves threepio's strict request
+  sequence out of step. The session closes and reopens the station after the aborted trial (one
+  printed line); if the next command still fails, start a new session.
+- **`--record` exits with one line** — neodroid has no recording API yet (M4). The archived
+  `mars-franka` branch records; today the evidence is the trial outcome entered at the study prompt
+  plus the run's `run.json`, `trials.jsonl` and per-tick npz.
 - **A 401 from the tokenizer** — the PaliGemma tokenizer is gated: accept the license for
   `google/paligemma-3b-pt-224` on the Hub and run `hf auth login` (or set `HF_TOKEN`). Everything
   cached? Set `HF_HUB_OFFLINE=1` to skip the check.
-- **`--dry-run` passes but the real run fails** — the dry run builds fakes: no c3po, no SpaceMouse, no
-  checkpoint, no station. A real run needs all of them, plus the statistics file when the readout has
-  noise. The dry run also runs `mars-t`/`mars` without their task checkpoints (they are gitignored), so
-  it checks the composition, not the hardware or the assets.
+- **`--dry-run` passes but the real run fails** — the dry run builds fakes: no threepio, no SpaceMouse,
+  no checkpoint, no station. A real run needs all of them, plus the statistics file when the readout
+  has noise. The dry run also runs `mars-t`/`mars` without their task checkpoints (they are
+  gitignored), so it checks the composition, not the hardware or the assets.
 - **`lerobot/pi05_base` is missing (the scene tokens)** — the task module's scene reads the frozen
   VLM's image tokens, and its `SceneEncoder` loads `lerobot/pi05_base` (about 14 GB) on first use, at
   `train-task` and at `mars-t`/`mars`. Without the weights it refuses to encode rather than run a
@@ -888,14 +949,14 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   names and refuses what it cannot map, naming the feature or role: it needs one `<arm>/joint_position`
   observation, that arm's `gripper_position`, and an action that is either one 8-wide float `action`
   or `<prefix>/joint_velocity` plus its `gripper_position` sibling; each configured camera role
-  (`[cameras] exterior`/`wrist`) must match an image or video feature. The schema is r2d2's and is
-  verified on the first recording; a refusal naming the action schema means a dataset from a
-  different station build or a recording made with a 7-wide action (the task module learns the grasp
-  timing, so the gripper dim is required). Re-record with the shipped station and config.
+  (`[cameras] exterior`/`wrist`) must match an image or video feature. The schema is the old n-droids
+  recorder's; a refusal naming the action schema means a dataset from another station build or one
+  recorded with a 7-wide action (the task module learns the grasp timing, so the gripper dim is
+  required). There is no recording path on neodroid yet, so use a dataset the old stack wrote.
 - **`mars-t`/`mars` names a missing task checkpoint** — the tables name `[task] checkpoint`
   (`assets/task/pilot/task.pt`), which is gitignored and absent until `train-task --prompt "<task>"`
-  has run (with `[task] demos` pointed at the recorded dataset). The error names the file and the
-  command that writes it; a dry run does not need it.
+  has run (with `[task] demos` pointed at the demonstrations dataset). The error names the file and
+  the command that writes it; a dry run does not need it.
 - **`train-task` refuses a checkpoint trained under another prompt** — a task module shapes one
   prompt-conditioned field, so the checkpoint records the prompt it was trained with and `train-task`
   refuses to overwrite a module recorded under another one. Point `[task] out`/`checkpoint` elsewhere
@@ -938,37 +999,20 @@ sessions. The probe prints both the pose and the 7×7 `F` it produces.
   bytes, and its second triple is the rotation. Fix a direction with `[spacemouse] source`/`sign`
   after a low-gain jog; put a per-axis sensitivity in `[spacemouse] gain`, not in the sign, which is
   strictly +1/-1. The probe cannot see a sign because that needs motion.
-- **The arm starts and stops at every replan** — the chunk-boundary pause, not a control fault. The
-  operator's traces measure the client at 135 ms (autonomous), 260 ms (`fc`) or 322 ms (`frs`; the
-  reversal adds ~60 ms) per chunk, and the arm holds its last target meanwhile: at
-  `n_action_steps = 8` that is a 135-322 ms hold every 533 ms. The loop does not hide it (no prefetch,
-  no compile, no real-time chunking). Check that c3po's `fresh-step` branch is installed first: an
-  older `Robot.step` returns the oldest queued observation, so the client bursts 3-5 actions into one
-  cycle and the station keeps only the last; reinstall it editable from that branch with
-  `uv pip install -e ../c3po`. If the pause itself matters, copy the config and set
-  `[policy] n_action_steps = 15` (the checkpoint's own chunk): the same chunk cost then spans 1000 ms of
-  actions instead of 533 ms, halving the pause frequency, at the cost of a longer executed prefix
-  before the operator's next command is read. The steered modes pin 8 of the executed steps
-  (`[modes.*] pinned_steps`), so their mix changes; raise `pinned_steps` with it. The probe prints this
-  cost once as `chunk time` and `steered chunk time fc`/`frs`.
-- **The arm moves about a fifth of what I ask** — expected, not a scale fault. A `joint_velocity`
-  action is a target delta (`q_d = q + 0.2·v`), and DROID's 1 kHz impedance loop realises only
-  0.2-0.28 of it per cycle, so one action unit moves the arm ~0.04-0.056 rad per 15 Hz cycle, not 0.2.
-  The `0.2 rad per unit` in `DESIGN.md` is the target. `jog.py` holds one constant command and reports
-  the realised speed; a ratio of 0.2-0.28 to the convention is the design, not a fault. The jog also
-  prints the reset hold separately: `reset()` homes the arm with a blocking slew, so a trial's first
-  ~0.5 s is the tail of that motion, not a response to the command.
-- **The wrist hovers and does not move** — partly the hardware. r2d2's controller notes a ~0.045 rad
-  stiction deadband on joint 7 that swallows fine wrist corrections, mitigated by raising K7 from 10
-  to 30 (which shrinks the deadband to ~0.015 rad) and trimming the elbow and wrist action gains to
-  0.7 and 0.6 (`station.droid.yaml`). Some of the apparent hover was also the dropped commands above.
-  The same jog with `--joint 6` measures the joint.
-
-Two throwaway scripts measure these directly, from this folder: `python diagnose.py --config
-configs/franka.toml --mode frs --steps 200 --prompt "pick the cube" --out /tmp/diag_frs.npz` then
-`python diagnose.py --report /tmp/diag_frs.npz` prints one run's plant, gripper and step-clock report,
-and `python jog.py --config configs/franka.toml --joint 3 --amplitudes 0.05 0.1 0.2 0.35 --seconds 0.8
---settle 0.4 --out /tmp/jog.npz` holds one joint at a constant command. Neither is a runbook command.
+- **The arm moves less than the command convention says** — expected, and the ratio is this stack's.
+  A `joint_velocity` action is a target delta (`q_d = q + 0.2·v`), and the impedance loop realises only
+  part of it per cycle; artoo is DROID-exact (no n-droids damping, per-joint gains or pace clamp), so
+  measure the realised fraction on this station before trusting a number. The old stack's 0.2-0.28
+  band is not artoo's: its data and these are not comparable. `jog` holds one constant command and
+  reports the realised speed, and it prints the reset hold separately: `reset()` homes the arm with a
+  blocking slew, so a trial's first ~0.5 s is the tail of that motion, not a response to the command.
+- **The wrist hovers and does not move** — the DROID plant's wrist deadband, back on this stack. The
+  old station deviated from DROID to hide it: K7 30 instead of 10, KQD 1.7, and elbow/wrist action
+  trims of 0.7 and 0.6, against a ~0.045 rad deadband on joint 7. artoo uses DROID's exact gains
+  (`artoo/droid.py`, no trims), so expect the deadband and a stronger elbow/wrist response per action.
+  Measure joint 7 with `python jog.py --config configs/franka.toml --joint 6 --amplitudes 0.05 0.1 0.2
+  0.35 --seconds 0.8 --settle 0.4 --out /tmp/jog.npz` before changing a number, and do not re-create
+  the old trims. The jog is a throwaway script, not a runbook command, and the station now paces it.
 
 - **`train-user`/`validate-user` refuse a states file collected under a different interface** — the
   states meta records the interface's SHA-256 (the `[spacemouse]` mapping and scales, the `[command]`
@@ -981,33 +1025,36 @@ and `python jog.py --config configs/franka.toml --joint 3 --amplitudes 0.05 0.1 
 Fill this in after the probe and the first teleop, and keep it with the run outputs. These are the
 facts the code cannot know.
 
-Session of 2026-11-25 (probe only; the first teleop has not run yet, so the rows it unlocks say so),
-with the 2026-11-30 mapping and command-calibration rows marked.
+The measured rows are the 2026-11-25 session on the **old n-droids station** (probe only; the first
+teleop did not run), with the 2026-11-30 SpaceMouse mapping and command-calibration rows marked. The
+SpaceMouse and checkpoint rows carry over to artoo; the station, camera, plant and chunk rows do not:
+re-derive them (probe, first teleop, `jog`) and record the date and the stack with them. Data from the
+two stacks is not comparable.
 
 | fact | this session |
 | --- | --- |
-| date, host, station | 2026-11-25; `chopper` (RTX 5090) ↔ `bb8` (r2d2 station); arm `follower` |
+| date, host, station | 2026-11-25; `chopper` (RTX 5090) ↔ `bb8` (n-droids station); arm `follower` |
 | station native control rate (Hz) | **15**, and the loop's requested 15 matches it (probe `[PASS] rate`) |
-| arms, action keys | one arm, `follower`; actions `follower/joint_velocity` (7,) + `follower/gripper_position` (1,); command mode advertised `joint_velocity` |
-| station holds with no command | yes: max \|dq\| 0.0000 rad over 1.07 s (a chunk pause does not drift the arm) |
-| camera feeds (exterior / wrist / third) | exterior `scene_zed` 480x853x3 uint8 (mean 111/255), wrist `wrist_zed` 480x853x3 uint8 (mean 124/255); `wrist_zed_depth` 480x853 uint16 is present and unused; no third feed |
+| arms, action keys | one arm, `follower`; actions `follower/joint_velocity` (7,) + `follower/gripper_position` (1,) |
+| station holds with no command | yes: max \|dq\| 0.0000 rad over 1.07 s (a compute overrun does not drift the arm) |
+| camera feeds (exterior / wrist / third) | old station: exterior `scene_zed` 480x853x3 uint8 (mean 111/255), wrist `wrist_zed` 480x853x3 uint8 (mean 124/255); `wrist_zed_depth` 480x853 uint16 is present and unused; no third feed. artoo streams `observation/exterior_image_1_left` and `observation/wrist_image_left` at 320x180x3 (re-measure the means) |
 | SpaceMouse node and HID id | 3Dconnexion **SpaceMouse Wireless** via its Universal Receiver, HID `0003:0000256F:0000C652`; the 3D-mouse interface is a **combined 13-byte report id 1** (translations at offset 1, rotations at offset 7). The 2026-11-30 session found the motion node at **`/dev/hidraw7`**, with `/dev/hidraw8` belonging to another device (`0003:000030FA:00002031`), so the pin was retired: `path = ""` and the source takes the first 3Dconnexion node that reports |
 | translation full scale (`[spacemouse] full_scale`) | **350** measured (a stop-to-stop push reached 350 on x, y and z across the two runs) |
 | rotation full scale (`[spacemouse] rotation_full_scale`) | **350** measured (a stop-to-stop twist reached 350 on rx, ry and rz) |
 | `source` / `sign` / `gain` | 2026-11-30 mapping: `[1, 0, 2, 4, 3, 5]` / `[+1, +1, -1, +1, +1, -1]` / `[1, 1, 1, 1, 1, 1.5]`; the signs are strictly +1/-1 and the rz axis's 1.5 is a feel choice (the per-channel gain), so a jog still confirms a direction |
 | rest-state six-vector | **assumed zero this session**: the device reports only when the stick changes, so a stick already at rest is silent and the source reads that as a zero offset after the bounded wait (the run header says `rest assumed zero: the node has not reported`); an earlier session saw x = +0.154, which is why `tare = true` |
-| gripper ends: the `gripper_position` value that closes the jaws | **not yet verified**; the loop binarizes at 0.5 and sends 1.0/0.0 -- confirm at the first teleop |
-| reset pose `q0` | `[+0.010, -0.629, -0.002, -2.511, -0.010, +1.906, +0.007]` rad (reproducible to ~0.001 rad across the two probes; pinned in `[command] q0`) |
+| gripper ends: the `gripper_position` value that closes the jaws | **not yet verified** on artoo; the station clips the continuous value to [0, 1] (0 open, 1 closed) -- confirm at the first teleop |
+| reset pose `q0` | `[+0.010, -0.629, -0.002, -2.511, -0.010, +1.906, +0.007]` rad (old station, reproducible to ~0.001 rad across the two probes; pinned in `[command] q0` -- re-check artoo's `reset_on_start` pose and re-pin if it differs) |
 | `||F7||2`, auto gain, noise sigma | 1.3846; auto gain 0.7222 (= 1/||F7||2); noise 0.35 sigma -> action units `[+0.158, +0.275, +0.157, +0.301, +0.226, +0.229, +0.262]` for the 7 command dims (the 8th, +0.175, is the gripper dim the operator does not command) |
 | command calibration at `q0` (2026-11-30) | noise floor **0.623** (0.35 x action std); full-push served / SNR: `+x 0.599 / 0.96`, `+y 0.430 / 0.69`, `+z 0.510 / 0.82`, `+rx 0.238 / 0.38`, `+ry 0.303 / 0.49`, `+rz 0.229 / 0.37`; the best is below 1.5, so the probe prints `[WARN]` |
-| chunk time (ms) at `n_action_steps`: autonomous / `fc` / `frs` | prepare 21; autonomous **670** (the first, cold chunk; the later warm chunks are inferred ~250-300) / `fc` 299 / `frs` 368; the 8-action window is 533 ms, so the warm chunks fit and only the session's first chunk overruns |
+| chunk time (ms) at `n_action_steps`: autonomous / `fc` / `frs` | old 8-action synchronous path: prepare 21; autonomous **670** (the first, cold chunk; the later warm chunks are inferred ~250-300) / `fc` 299 / `frs` 368; the 8-action window is 533 ms, so the warm chunks fit and only the session's first chunk overruns. artoo's ensemble recomputes continuously with `n_action_steps = 15`, so the compute overlaps the motion -- re-measure the first chunk and the steady state |
 | checkpoint / statistics | `lerobot/pi05_droid`, chunk 15, 10 denoising steps, 8-d action; cold `load_bundle` 57 s (the load prints `load_bundle: <total> s (config, model, weights, processors, stats)`, and π0.5 prints `pi05 load: <total> s (build, read, copy)` first); statistics installed from the 8 meaningful dims of openpi's 32-wide file; both image keys present |
 | third camera convention | `right_wrist_0_rgb` omitted -> the model fills it with a -1 image and a zero mask (verified on the real pipeline: only `base_0_rgb` and `left_wrist_0_rgb` in the prepared batch) |
 | user module: states file, scene, collecting runs | pending -- Phase B (unlocked by `--record-states` on the pilot runs) |
 | `train-user` wall time, final held-out loss | pending -- Phase B |
 | `validate-user`: per-arm cosines at each depth (paste the table) | pending -- Phase B |
 | `mars-u` session check (date, what the push did) | pending -- Phase B, after `validate-user` passes the gate |
-| demonstrations: `[task] demos` dataset, episode count, action schema it recorded | pending -- Phase C (unlocked by `teleop --record`); the loader accepts a single 8-wide `action` column or namespace-separated action keys |
+| demonstrations: `[task] demos` dataset, episode count, action schema it recorded | pending -- Phase C (needs a dataset the old stack recorded; recording is M4); the loader accepts a single 8-wide `action` column or namespace-separated action keys |
 | `lerobot/pi05_base` cache location and size (the scene encoder) | pending -- Phase C (about 14 GB, a second VLM in the process) |
 | `train-task` wall time, final held-out flow-matching loss (`train_log.json`) | pending -- Phase C |
 | `mars-t` / `mars` session check (date, what the task module changed) | pending -- Phase C |
