@@ -99,9 +99,9 @@ the franky wheel installed above.
 `/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAAL8UB3-if00-port0`; `[cameras]` names the two ZED serials
 by the policy keys -- `observation/wrist_image_left` (14452055) and
 `observation/exterior_image_1_left` (23474280), each 320x180 RGB. Set `action_timeout_s = 3600.0`,
-not the migration's 10 s: the session preloads the policy before its first `reset()`, and both the
-session prompt and the study's outcome prompt block on the operator, so a short timeout would close
-the station while a human reads the screen.
+not the station's 10 s start value: the session preloads the policy before its first `reset()`, and
+both the session prompt and the study's outcome prompt block on the operator, so a short timeout would
+close the station while a human reads the screen.
 
 Before the policy, with the e-stop in reach:
 
@@ -352,14 +352,15 @@ has.
 **The chunk ensemble.** Every control tick the station gets exactly one action, and every chunk that
 still covers the tick contributes to it. A chunk of 15 actions computed from the tick-`t0` observation
 predicts tick `t0 + k`; its prediction for the current tick is weighted `exp(-ensemble_decay * age)` by
-its age and normalised with the other chunks', so the executed action is `sum(w a) / sum(w)`. A chunk
-compute is 2-5 ticks, so several chunks cover a tick and the ensemble blends them instead of switching
-at a boundary. A new chunk is computed continuously: as soon as one is taken, the next compute starts
-from the current tick's observation. Nothing is discarded and there is no chunk-boundary pause; a
-compute that overruns cannot leave a gap (if every chunk expired, the loop re-sends the last action and
-warns once). The first chunk is computed synchronously at tick 0, so each episode begins with that one
-compute. The one config sets `n_action_steps = 15`, `[steering] pinned_steps = 15` and
-`[policy] ensemble_decay = 0.1`; there is no `prefetch` flag and no second config. A chunk's
+its age (`age = t - t0`) and normalised with the other chunks', so the executed action is
+`sum(w a) / sum(w)`. A chunk compute is 2-5 ticks, so several chunks cover a tick and the ensemble
+blends them instead of switching at a boundary. A new chunk is computed continuously: as soon as one
+is taken, the next compute starts from the current tick's observation. Nothing is discarded and there
+is no chunk-boundary pause; a compute that overruns cannot leave a gap (if every chunk expired, the
+loop re-sends the last action and warns once). The first chunk is computed synchronously at tick 0, so
+each episode begins with that one compute. The one config sets `n_action_steps = 15`,
+`[steering] pinned_steps = 15` and `[policy] ensemble_decay = 0.1`; there is no `prefetch` flag and no
+second config. A chunk's
 observation is one tick old when the loop can act, so index 0 of every chunk after the first is never
 executed; the ensemble uses each chunk's time-aligned index. If a step is late anyway, artoo applies it
 at arrival and sends the observation at once, so the loop catches up in a burst instead of drifting.
@@ -673,8 +674,8 @@ the newest chunk that covers the tick, while `executed` is the temporal ensemble
 a value the mode does not have is NaN in its array -- the shapes stay `(T, 8)/(T, 7)`, so a re-analysis
 can tell "not measured" from a measured zero.
 
-**Authority** is the study's one continuous metric: with `a` the executed action, `p` the base
-policy's own chunk step for that tick and `r` the served command, all in action units,
+**Authority** is the study's one continuous metric: with `a` the ensemble the station received, `p` the
+newest covering chunk's policy step and `r` that chunk's served command, all in action units,
 `clip(<a-p, r-p> / ||r-p||^2, 0, 1)` on dims 0-6, over the steps where the command is above
 `[command] deadband`. It is the fraction of the distance from the policy's plan to the operator's
 command that the executed action actually travelled; 1 means the method delivered the operator's
