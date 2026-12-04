@@ -32,8 +32,8 @@ def observations() -> list[dict]:
         {
             "follower/joint_position": JOINT.copy(),
             "follower/gripper_position": np.zeros(1),
-            "scene_zed": np.full((8, 8, 3), 10, dtype=np.uint8),
-            "wrist_zed": np.full((8, 8, 3), 20, dtype=np.uint8),
+            "observation/exterior_image_1_left": np.full((8, 8, 3), 10, dtype=np.uint8),
+            "observation/wrist_image_left": np.full((8, 8, 3), 20, dtype=np.uint8),
         }
     ]
 

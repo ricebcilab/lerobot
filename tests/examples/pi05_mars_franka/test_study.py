@@ -51,7 +51,9 @@ class _Station:
 
     @property
     def manifest(self):
-        return SimpleNamespace(arms=("follower",), cameras=("scene_zed", "wrist_zed"))
+        return SimpleNamespace(
+            arms=("follower",), cameras=("observation/exterior_image_1_left", "observation/wrist_image_left")
+        )
 
     def reset(self) -> dict[str, np.ndarray]:
         self.resets += 1
@@ -96,8 +98,8 @@ def _observation(frame_value: int = 0) -> dict[str, np.ndarray]:
     return {
         "follower/joint_position": JOINT.copy(),
         "follower/gripper_position": np.zeros(1),
-        "scene_zed": np.full((8, 8, 3), frame_value, dtype=np.uint8),
-        "wrist_zed": np.zeros((8, 8, 3), dtype=np.uint8),
+        "observation/exterior_image_1_left": np.full((8, 8, 3), frame_value, dtype=np.uint8),
+        "observation/wrist_image_left": np.zeros((8, 8, 3), dtype=np.uint8),
     }
 
 
@@ -329,7 +331,7 @@ def test_a_trial_records_one_jsonl_line_one_npz_and_the_run_provenance(tmp_path,
         assert record["config"] == str(path)
         assert record["config_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
         assert record["q0"] == JOINT.tolist()
-        assert record["scene_hash"] == study.scene_digest(_observation(), "scene_zed")
+        assert record["scene_hash"] == study.scene_digest(_observation(), "observation/exterior_image_1_left")
         assert record["timestamp"]
         assert record["duration_s"] > 0
     assert [record["success"] for record in records] == [True, False, True, False]
@@ -512,7 +514,7 @@ def test_a_trial_resets_once_and_its_digest_is_the_scene_the_first_action_saw(tm
     assert station.resets == len(records) == 2  # exactly one reset per trial
     for record, observation in zip(records, station.observed, strict=True):
         assert record["q0"] == observation["follower/joint_position"].tolist()
-        assert record["scene_hash"] == study.scene_digest(observation, "scene_zed")
+        assert record["scene_hash"] == study.scene_digest(observation, "observation/exterior_image_1_left")
         arrays = _npz(run_dir, record["arm"], record["pair"])
         # Tick 0's action was computed from the reset observation; tick 1's from the station's step.
         np.testing.assert_array_equal(arrays["q"][0], observation["follower/joint_position"])
@@ -541,17 +543,17 @@ def test_a_task_arm_hands_its_checkpoint_to_the_bundle_and_the_steering_policy(t
 def test_the_scene_digest_is_stable_for_equal_observations_and_differs_otherwise():
     """sha256 of the rounded pose and a 32x32 frame: equal resets pair, a moved joint or a changed
     frame does not."""
-    digest = study.scene_digest(_observation(), "scene_zed")
+    digest = study.scene_digest(_observation(), "observation/exterior_image_1_left")
     assert len(digest) == 64
-    assert digest == study.scene_digest(_observation(), "scene_zed")
-    assert digest != study.scene_digest(_observation(frame_value=7), "scene_zed")
+    assert digest == study.scene_digest(_observation(), "observation/exterior_image_1_left")
+    assert digest != study.scene_digest(_observation(frame_value=7), "observation/exterior_image_1_left")
     moved = _observation()
     moved["follower/joint_position"] = JOINT + np.array([1e-2, 0, 0, 0, 0, 0, 0])
-    assert digest != study.scene_digest(moved, "scene_zed")
+    assert digest != study.scene_digest(moved, "observation/exterior_image_1_left")
     # The pose is rounded: a change below 1e-4 rad is not a different scene.
     unchanged = _observation()
     unchanged["follower/joint_position"] = JOINT + np.array([1e-6, 0, 0, 0, 0, 0, 0])
-    assert digest == study.scene_digest(unchanged, "scene_zed")
+    assert digest == study.scene_digest(unchanged, "observation/exterior_image_1_left")
 
 
 def test_the_authority_of_a_hand_built_row_sequence():

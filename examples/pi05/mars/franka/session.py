@@ -212,7 +212,12 @@ class _Session:
         print(f"session: prompt now {text!r}", flush=True)
 
     def _reset(self) -> None:
-        """Home the arm at the prompt; a fault or Ctrl-C costs one line, not the session."""
+        """Home the arm at the prompt; a fault or Ctrl-C costs one line, not the session.
+
+        An interrupted ``reset`` leaves its observation unread exactly as an interrupted trial does,
+        so the station is reopened here too, or the next trial's first request would read the stale
+        message and the session would dead-end.
+        """
         try:
             observation = self.station.reset()
             arm = self.station.arm
@@ -221,6 +226,7 @@ class _Session:
             print(f"session: reset: q[{pose}] grip {grip:.2f}", flush=True)
         except KeyboardInterrupt:
             print("session: reset: interrupted", flush=True)
+            self._reopen_station()
         except Exception as error:
             print(f"session: reset: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
@@ -266,19 +272,21 @@ class _Session:
             _report(typed.typed(), steps.count, stopped=False)
 
     def _reopen_station(self) -> None:
-        """Close and reopen the station after an interrupted trial.
+        """Close and reopen the station after an interrupted station call.
 
-        A Ctrl-C that lands inside ``step`` leaves one unread observation on the connection, and
-        threepio checks every ``request_seq``: without a drain, one unread observation makes every
-        later request fail. Reopening is cheaper than a desynced session.
+        A Ctrl-C that lands inside ``step`` or ``reset`` leaves one unread observation on the
+        connection, and threepio checks every ``request_seq``: without a drain, one unread observation
+        makes every later request fail. Reopening is cheaper than a desynced session. A second Ctrl-C
+        (or a failed reconnect) is swallowed: the session must return to the prompt, not unwind.
         """
-        with suppress(Exception):
+        with suppress(Exception, KeyboardInterrupt):
             self.station.close()
-        self.station = cli.open_station(self.config, self.options.dry_run)
-        print("session: station reopened after the interrupted trial", flush=True)
+        with suppress(Exception, KeyboardInterrupt):
+            self.station = cli.open_station(self.config, self.options.dry_run)
+            print("session: station reopened after the interrupted station call", flush=True)
 
     def close_station(self) -> None:
-        """Close the station in force (the reopened one, after an interrupted trial)."""
+        """Close the station in force (the reopened one, after an interrupted station call)."""
         with suppress(Exception):
             self.station.close()
 

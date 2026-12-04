@@ -165,8 +165,8 @@ def _observations(
         {
             "follower/joint_position": np.asarray(pose, dtype=np.float64).copy(),
             "follower/gripper_position": np.zeros(1),
-            "scene_zed": np.full((8, 8, 3), 10 * index, dtype=np.uint8),
-            "wrist_zed": np.full((8, 8, 3), 20 * index, dtype=np.uint8),
+            "observation/exterior_image_1_left": np.full((8, 8, 3), 10 * index, dtype=np.uint8),
+            "observation/wrist_image_left": np.full((8, 8, 3), 20 * index, dtype=np.uint8),
         }
         for index, pose in enumerate(poses)
     ]
@@ -431,7 +431,9 @@ def test_the_raw_batch_carries_the_scene_camera_when_the_bundle_has_a_scene():
     pictures = batch[SCENE_IMAGES]
     assert pictures.shape == (3, 8, 8) and pictures.dtype == np.uint8
     # the configured exterior feed, letterboxed to the scene's render size
-    np.testing.assert_array_equal(pictures, scene_images(observations[0], "scene_zed", 8))
+    np.testing.assert_array_equal(
+        pictures, scene_images(observations[0], "observation/exterior_image_1_left", 8)
+    )
 
 
 def test_the_scene_pictures_do_not_change_the_actions():
@@ -993,7 +995,11 @@ def test_the_steered_row_is_the_boundarys_raw_batch_and_held_command():
     expected = observation_batch(
         observations[0],
         arm="follower",
-        cameras={"exterior": "scene_zed", "wrist": "wrist_zed", "third": None},
+        cameras={
+            "exterior": "observation/exterior_image_1_left",
+            "wrist": "observation/wrist_image_left",
+            "third": None,
+        },
         task="pick the cube",
     )
     np.testing.assert_array_equal(
