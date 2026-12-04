@@ -32,9 +32,16 @@ the prompt is a blank line; the first Ctrl-C during a ``reset`` lets the reset f
 pose, and a second one takes the reopen path. EOF or ``quit``/``q`` exits 0 and closes the station and
 the source once.
 
+An arm line may carry its own ``--steps N`` (``frs --steps 60 --corrupted``): it caps that trial only.
+Without one the session's ``--steps`` applies, and with neither the trial runs until Ctrl-C.
+
 A ``prompt <text>`` line changes the task text for the next trial, so the operator can retarget the
 VLA without paying the load again; the running trial is untouched (it reads the text when it starts),
 and the header and a bare ``prompt`` report the text in force.
+
+A station error (threepio's client errors: the station down, a busy session, a rejected action) prints
+one line, reopens the station and returns to the prompt instead of ending the session. The arm holds
+its last target; the next trial resets it.
 
 A line that is neither a fixed command nor one of this config's ``[modes.<name>]`` tables, and an arm
 that fails to compose (a missing mode table, a missing checkpoint), print one line and leave the
@@ -45,6 +52,7 @@ from __future__ import annotations
 
 import signal
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -52,6 +60,7 @@ from pathlib import Path
 from typing import Any
 
 import cli
+import station
 from config import SESSION_COMMANDS, STEERED_COMMANDS, Config
 
 with suppress(ImportError):  # gives input() its line editing and history
@@ -66,8 +75,9 @@ HELP_COMMANDS = ("teleop", "autonomous", *STEERED_COMMANDS, "reset", "prompt <te
 """The words ``help`` lists; ``prompt`` takes the rest of its line as the task text."""
 
 HELP = (
-    f"commands: {', '.join(HELP_COMMANDS)}; any arm takes --corrupted (the config's [readout], else "
-    f"the clean one); prompt <text> changes the task text for the next trial"
+    f"commands: {', '.join(HELP_COMMANDS)}; an arm takes --steps N (that trial's cap) and "
+    f"--corrupted (the config's [readout], else the clean one); prompt <text> changes the task text "
+    f"for the next trial"
 )
 """The one line ``help`` prints; the header only says that help exists."""
 
@@ -113,7 +123,10 @@ def _header(prompt: str, corrupted: bool) -> str:
     condition = (
         "the config's [readout] on every line" if corrupted else "clean unless a line adds --corrupted"
     )
-    return f"session: prompt {prompt!r}; readout: {condition}; type help for the commands, quit to exit"
+    return (
+        f"session: prompt {prompt!r}; readout: {condition}; each line takes --steps N; "
+        f"type help for the commands, quit to exit"
+    )
 
 
 @dataclass(frozen=True)
@@ -166,29 +179,63 @@ class _BadArmLineError(Exception):
 
 @dataclass(frozen=True)
 class _TypedArm:
-    """One typed arm: its command word and the readout condition it asked for (or inherited)."""
+    """One typed arm: its command, the readout condition it asked for and its own step cap."""
 
     command: str
     corrupted: bool = False
+    steps: int | None = None  # this trial's --steps N; None = the session's --steps (or no cap)
 
     def typed(self) -> str:
-        """The line as typed: the arm cache key and the report's prefix."""
+        """The line as typed (normalized): the report's prefix. The step cap is part of the report."""
+        steps = f" --steps {self.steps}" if self.steps is not None else ""
+        corrupted = " --corrupted" if self.corrupted else ""
+        return f"{self.command}{steps}{corrupted}"
+
+    def cache_key(self) -> str:
+        """The arm's composition key: the command and its readout. A step cap composes nothing."""
         return f"{self.command} --corrupted" if self.corrupted else self.command
 
 
 def _parse_arm(command: str, rest: str, session_corrupted: bool) -> _TypedArm:
-    """The typed arm and its readout condition: a line's ``--corrupted`` or-ed with the session's.
+    """The typed arm: its ``--corrupted`` (or-ed with the session's) and its own ``--steps N``.
 
     Every arm runs the clean readout unless the line or the session asks for the file's ``[readout]``,
     so the flag is accepted on any arm and is never silently dropped. It is or-ed rather than replaced:
     a line in a corrupted session inherits the condition, because a per-line "force clean" would be a
-    second switch for one bit. Any other flag is refused, one line, before anything composes.
+    second switch for one bit. ``--steps N`` caps this trial only; without it the session's ``--steps``
+    applies, and with neither a trial runs until Ctrl-C. Any other flag, or a missing/non-positive
+    step count, is refused in one line before anything composes.
     """
     tokens = rest.split()
-    unknown = [token for token in tokens if token != "--corrupted"]
-    if unknown:
-        raise _BadArmLineError(f"{command}: unknown flag {unknown[0]!r} ({command} takes --corrupted)")
-    return _TypedArm(command, corrupted=session_corrupted or "--corrupted" in tokens)
+    corrupted = session_corrupted
+    steps = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--corrupted":
+            corrupted = True
+        elif token == "--steps":
+            if index + 1 >= len(tokens):
+                raise _BadArmLineError(f"{command}: --steps needs a positive integer")
+            steps = _step_cap(command, tokens[index + 1])
+            index += 1
+        else:
+            raise _BadArmLineError(
+                f"{command}: unknown flag {token!r} ({command} takes --steps N and --corrupted)"
+            )
+        index += 1
+    return _TypedArm(command, corrupted=corrupted, steps=steps)
+
+
+def _step_cap(command: str, value: str) -> int:
+    """A line's ``--steps`` value as a positive integer, or the one-line refusal."""
+    try:
+        steps = int(value)
+    except ValueError:
+        raise _BadArmLineError(f"{command}: --steps needs a positive integer, got {value!r}") from None
+    if steps < 1:
+        raise _BadArmLineError(f"{command}: --steps needs a positive integer, got {value!r}")
+    return steps
 
 
 @dataclass
@@ -272,6 +319,10 @@ class _Session:
             print("session: reset: interrupted", flush=True)
             self._reopen_station()
         except Exception as error:
+            if station.is_client_error(error):
+                print(f"session: reset: {error}", file=sys.stderr, flush=True)
+                self._reopen_station()
+                return
             print(f"session: reset: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
     def _trial(self, command: str, rest: str) -> None:
@@ -280,9 +331,11 @@ class _Session:
         A line that names a bad flag, or a command that fails to compose (a missing mode table, a
         missing checkpoint, a checkpoint config draccus cannot decode), is one stderr line and the
         prompt again: the session may already hold a loaded model, so a bad line must not end it. A
-        fault from ``loop.run`` still surfaces. The first Ctrl-C sets the loop's ``stop`` predicate and
-        the trial ends normally after the in-flight tick; only the second Ctrl-C raises, and that one
-        reopens the station.
+        fault from ``loop.run`` still surfaces, and a client error from it (a rejected action closes
+        artoo's session) is one line, a reopen and the prompt again. A line's own ``--steps`` caps this
+        trial; otherwise the session's cap applies. The first Ctrl-C sets the loop's ``stop`` predicate
+        and the trial ends normally after the in-flight tick; only the second Ctrl-C raises, and that
+        one reopens the station.
         """
         try:
             self._known(command)
@@ -296,6 +349,7 @@ class _Session:
             return
         steps = _Steps()
         flag = _StopSignal()
+        max_steps = typed.steps if typed.steps is not None else self.options.steps
         loop = cli.Loop(
             config=arm.loop_config,
             station=self.station,
@@ -309,7 +363,7 @@ class _Session:
             with _stop_signals(flag):
                 loop.run(
                     prompt=self.prompt,
-                    max_steps=self.options.steps,
+                    max_steps=max_steps,
                     trace=self.options.trace or self.options.dry_run,
                     on_tick=steps,
                     stop=flag,
@@ -317,23 +371,45 @@ class _Session:
         except KeyboardInterrupt:
             _report(typed.typed(), steps.count, stopped=True)
             self._reopen_station()
+        except Exception as error:
+            if not station.is_client_error(error):
+                raise
+            print(f"session: {typed.typed()}: {error}", file=sys.stderr, flush=True)
+            self._reopen_station()
         else:
             _report(typed.typed(), steps.count, stopped=flag.requested)
 
+    REOPEN_ATTEMPTS = 3
+    """How many times a reopen is tried: artoo may not have released the old session yet (SessionBusy)."""
+
+    REOPEN_DELAY_S = 0.5
+    """Seconds between reopen attempts; short, so a failed reconnect costs the prompt, not a wait."""
+
     def _reopen_station(self) -> None:
-        """Close and reopen the station after an interrupted station call.
+        """Close and reopen the station, retrying briefly, after a desynced or failed station call.
 
         A *second* Ctrl-C raises out of ``step`` or ``reset`` and can leave one unread observation on
         the connection; threepio checks every ``request_seq``, so without a drain one unread
-        observation makes every later request fail. (The first Ctrl-C is graceful and never gets here.)
-        Reopening is cheaper than a desynced session. Another Ctrl-C or a failed reconnect is
+        observation makes every later request fail. A client error (a rejected action closes artoo's
+        session) lands here too. The old session may still be held for a moment, so the open is tried
+        a few times; after the last failure one line says so and the session stays at the prompt --
+        the next command's own client error retries the same path. Another Ctrl-C during the reopen is
         swallowed: the session must return to the prompt, not unwind.
         """
         with suppress(Exception, KeyboardInterrupt):
             self.station.close()
-        with suppress(Exception, KeyboardInterrupt):
-            self.station = cli.open_station(self.config, self.options.dry_run)
+        last: BaseException | None = None
+        for attempt in range(1, self.REOPEN_ATTEMPTS + 1):
+            try:
+                self.station = cli.open_station(self.config, self.options.dry_run)
+            except (Exception, KeyboardInterrupt) as error:
+                last = error
+                if attempt < self.REOPEN_ATTEMPTS:
+                    time.sleep(self.REOPEN_DELAY_S)
+                continue
             print("session: station reopened after the interrupted station call", flush=True)
+            return
+        print(f"session: station could not be reopened: {last}", file=sys.stderr, flush=True)
 
     def close_station(self) -> None:
         """Close the station in force (the reopened one, after an interrupted station call)."""
@@ -342,7 +418,7 @@ class _Session:
 
     def _arm(self, typed: _TypedArm) -> cli.Arm:
         """The typed arm, composed on first use and cached: later trials reuse bundle and steering."""
-        key = typed.typed()
+        key = typed.cache_key()
         if key not in self.arms:
             bundle = None if typed.command == "teleop" else self._bundle(typed.command)
             self.arms[key] = cli.compose_arm(
@@ -353,7 +429,7 @@ class _Session:
                 corrupted=typed.corrupted,
                 bundle=bundle,
             )
-            print(f"session: {key}: ready", flush=True)
+            print(f"session: {typed.typed()}: ready", flush=True)
         return self.arms[key]
 
     def _known(self, command: str) -> None:

@@ -12,6 +12,7 @@ import os
 import signal
 import subprocess
 import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,12 +33,14 @@ JOINT = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, 0.75])
 DEFLECTION = np.array([0.5, -0.5, 0.4, 0.0, 0.0, 0.0])
 
 COMMAND_LIST = (
-    "commands: teleop, autonomous, fc, frs, mars-f, mars-u, mars-t, mars, reset, prompt <text>, help, quit"
+    "commands: teleop, autonomous, fc, frs, mars-f, mars-u, mars-t, mars, reset, prompt <text>, "
+    "help, quit; an arm takes --steps N (that trial's cap) and --corrupted (the config's [readout], "
+    "else the clean one); prompt <text> changes the task text for the next trial"
 )
 
 HEADER = (
     "session: prompt 'pick the cube'; readout: clean unless a line adds --corrupted; "
-    "type help for the commands, quit to exit"
+    "each line takes --steps N; type help for the commands, quit to exit"
 )
 """The header a test's ``--prompt pick the cube`` produces; it names the text and the readout default."""
 
@@ -67,6 +70,8 @@ class _Station:
         self.interrupt_reset = False
         self.graceful_step_at: int | None = None
         self.graceful_reset = False
+        self.raise_in_step: BaseException | None = None
+        self.raise_in_reset: BaseException | None = None
 
     def reset(self) -> dict[str, np.ndarray]:
         self.resets += 1
@@ -76,6 +81,9 @@ class _Station:
         if self.graceful_reset:
             self.graceful_reset = False
             signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+        if self.raise_in_reset is not None:
+            error, self.raise_in_reset = self.raise_in_reset, None
+            raise error
         return _observation()
 
     def step(self, action: np.ndarray) -> dict[str, np.ndarray]:
@@ -86,6 +94,9 @@ class _Station:
         if self.interrupt_after is not None and len(self.actions) == self.interrupt_after:
             self.interrupt_after = None
             raise KeyboardInterrupt
+        if self.raise_in_step is not None:
+            error, self.raise_in_step = self.raise_in_step, None
+            raise error
         return _observation()
 
     def close(self) -> None:
@@ -101,6 +112,26 @@ class _Source(FakeSource):
 
     def close(self) -> None:
         self.closes += 1
+
+
+def _stub_threepio(monkeypatch):
+    """A stub client whose exception classes ``station.is_client_error`` recognizes."""
+    threepio = types.ModuleType("threepio")
+
+    class ThreepioError(Exception):
+        pass
+
+    class ProtocolError(ThreepioError):
+        pass
+
+    class SessionBusy(ThreepioError):  # noqa: N818 -- threepio's own name
+        pass
+
+    threepio.ThreepioError = ThreepioError
+    threepio.ProtocolError = ProtocolError
+    threepio.SessionBusy = SessionBusy
+    monkeypatch.setitem(sys.modules, "threepio", threepio)
+    return threepio
 
 
 def _steering() -> SimpleNamespace:
@@ -349,7 +380,7 @@ def test_a_teleop_flag_other_than_corrupted_prints_one_line_and_runs_no_trial(
     assert _session(path, "--steps", "1") == 0
 
     assert capsys.readouterr().err.splitlines() == [
-        "session: teleop: unknown flag '--bogus' (teleop takes --corrupted)"
+        "session: teleop: unknown flag '--bogus' (teleop takes --steps N and --corrupted)"
     ]
     assert rig.composed == [] and len(rig.station.actions) == 0
 
@@ -481,6 +512,107 @@ def test_ctrl_c_during_reset_lets_it_finish_and_keeps_the_station(tmp_path, rig,
     assert rig.stations == [rig.station]
     assert rig.station.closes == 1
     assert len(rig.station.actions) == 1  # the teleop after the graceful reset ran
+
+
+def test_a_line_steps_override_caps_that_trial_only(tmp_path, rig, monkeypatch, capsys):
+    """``frs --steps 3`` caps one trial; the next line falls back to the session's ``--steps 5``."""
+    path = _config(tmp_path)
+    _operator(monkeypatch, "frs --steps 3", "frs", "quit")
+
+    assert _session(path, "--steps", "5") == 0
+
+    out = capsys.readouterr().out
+    assert "session: frs --steps 3: ran 3 steps" in out
+    assert "session: frs: ran 5 steps" in out
+    assert len(rig.station.actions) == 3 + 5
+
+
+def test_a_line_steps_override_composes_with_corrupted(tmp_path, rig, monkeypatch, capsys):
+    """The two per-line flags are independent: ``frs --steps 2 --corrupted`` is one trial, capped."""
+    path = _config(tmp_path, "\n[readout]\ncorruption = {rotation_z_deg = 20}\n")
+    _operator(monkeypatch, "frs --steps 2 --corrupted", "quit")
+
+    assert _session(path, "--steps", "9") == 0
+
+    out = capsys.readouterr().out
+    assert "session: frs --steps 2 --corrupted: ran 2 steps" in out
+    assert rig.composed == [("frs", True)]
+    assert len(rig.station.actions) == 2
+
+
+@pytest.mark.parametrize("line", ["frs --steps 0", "frs --steps -1", "frs --steps", "frs --steps two"])
+def test_a_bad_line_steps_is_one_line_and_runs_no_trial(line, tmp_path, rig, monkeypatch, capsys):
+    path = _config(tmp_path)
+    _operator(monkeypatch, line, "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    error = capsys.readouterr().err
+    assert len(error.strip().splitlines()) == 1
+    assert "--steps needs a positive integer" in error
+    assert rig.composed == [] and rig.station.actions == []
+
+
+def test_a_mid_trial_client_error_reopens_and_the_next_trial_runs(tmp_path, rig, monkeypatch, capsys):
+    """A rejected action (ProtocolError) closes artoo's session; the session prints one line, reopens
+    and stays alive instead of ending the process."""
+    threepio = _stub_threepio(monkeypatch)
+    error = threepio.ProtocolError("invalid_action: action target is outside the DROID joint limits")
+    rig.station.raise_in_step = error
+    path = _config(tmp_path)
+    _operator(monkeypatch, "frs", "frs", "quit")
+
+    assert _session(path, "--steps", "4") == 0
+
+    captured = capsys.readouterr()
+    assert f"session: frs: {error}" in captured.err
+    assert "session: station reopened after the interrupted station call" in captured.out
+    assert "session: frs: ran 4 steps" in captured.out
+    assert len(rig.stations) == 2
+    assert len(rig.stations[1].actions) == 4
+
+
+def test_a_reset_client_error_reopens_and_the_session_stays(tmp_path, rig, monkeypatch, capsys):
+    threepio = _stub_threepio(monkeypatch)
+    error = threepio.ProtocolError("invalid_action: action target is outside the DROID joint limits")
+    rig.station.raise_in_reset = error
+    path = _config(tmp_path)
+    _operator(monkeypatch, "reset", "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    captured = capsys.readouterr()
+    assert f"session: reset: {error}" in captured.err
+    assert "session: station reopened after the interrupted station call" in captured.out
+    assert len(rig.stations) == 2
+    assert len(rig.stations[1].actions) == 1
+
+
+def test_the_reopen_retries_a_session_busy_and_then_succeeds(tmp_path, rig, monkeypatch, capsys):
+    """artoo may not have released the old session yet: the reopen retries rather than giving up."""
+    threepio = _stub_threepio(monkeypatch)
+    monkeypatch.setattr(session.time, "sleep", lambda seconds: None)
+    rig.station.raise_in_step = threepio.ProtocolError("protocol: the session closed")
+    attempts: list[int] = []
+    original = cli.open_station
+
+    def flaky(config, dry_run=False):
+        attempts.append(1)
+        if len(attempts) == 2:  # the first reopen attempt; the initial open in run() succeeded
+            raise threepio.SessionBusy("another client owns the station")
+        return original(config, dry_run)
+
+    monkeypatch.setattr(cli, "open_station", flaky)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "frs", "frs", "quit")
+
+    assert _session(path, "--steps", "2") == 0
+
+    captured = capsys.readouterr()
+    assert len(attempts) == 3  # the initial open, one busy reopen, then the retry succeeded
+    assert "session: station reopened after the interrupted station call" in captured.out
+    assert "session: frs: ran 2 steps" in captured.out
+    assert len(rig.stations) == 2
 
 
 def test_ctrl_c_reopens_the_station_and_the_next_command_runs(tmp_path, rig, monkeypatch, capsys):

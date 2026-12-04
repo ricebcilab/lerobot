@@ -347,8 +347,9 @@ reloading the model -- the trial that is running keeps the text it started with 
 prints the text in force. Ctrl-C stops the trial at the next tick, keeps the station connected and
 returns to the prompt without reloading the model; the line it prints says how many steps the trial
 ran, and a second Ctrl-C aborts the station call and reopens the station. Ctrl-C at the prompt does
-nothing. Leave `--steps` off to run each trial until Ctrl-C. The base policy is loaded before the
-prompt -- `load_bundle: loading <checkpoint> on <device> (the phase times follow)`, then `session: base
+nothing. `--steps N` caps every trial, and a line may carry its own `--steps N` for that trial only
+(`frs --steps 60 --corrupted`); with neither, a trial runs until Ctrl-C. The base policy is loaded
+before the prompt -- `load_bundle: loading <checkpoint> on <device> (the phase times follow)`, then `session: base
 policy ready` -- so the first policy command is instant; a teleop-only session pays that one load. An
 arm that names a task checkpoint (`mars-t`, `mars`, a `[modes.*]` table with `adapter_task`) still loads
 its own bundle on first use, and `session: <arm>: ready` says when an arm is composed. The arms are

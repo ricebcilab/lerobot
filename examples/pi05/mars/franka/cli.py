@@ -66,9 +66,10 @@ It resolves the config's ``[readout]`` as the interface calibration, not as a ru
 refuses ``--corrupted`` too. ``session`` is the long-lived variant of a session command: it opens the
 station and the source once, loads one base bundle per distinct task checkpoint, and runs one trial
 per typed arm command (``teleop``, ``autonomous``, the steered commands, or a ``[modes.<name>]``
-table), so a killed trial costs a prompt rather than a reload. ``--steps`` caps each of its trials,
-``--corrupted`` is its default for every line (a line may carry it too, and a line's flag is or-ed
-with the session's), and Ctrl-C inside a trial stops that trial; Ctrl-C among the commands, and EOF,
+table), so a killed trial costs a prompt rather than a reload. ``--steps`` caps each of its trials
+unless a line carries its own ``--steps N``; ``--corrupted`` is its default for every line (a line may
+carry it too, and a line's flag is or-ed with the session's), and Ctrl-C inside a trial stops that
+trial; Ctrl-C among the commands, and EOF,
 leave it. Its import is lazy like the study's, and it records nothing (``--record``/``--record-states``
 are refused). Ctrl-C is caught here, and only here, after the station and the source are closed; 130 is
 returned. A user-facing failure (config, composition, a missing device/asset, missing threepio) prints

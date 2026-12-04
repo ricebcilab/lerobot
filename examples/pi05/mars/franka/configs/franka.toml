@@ -71,8 +71,14 @@ pinned_steps = 15 # pin every executed step (the FRS default): all 15 steps of t
 # checkpoints that are gitignored until their trainers have run: a run names the missing file.
 [modes.fc]
 mode = "flow_control"
-tau = 8 # Kao et al.'s DROID numbers (flow-steering's constants)
-lam = 1
+# The 2026-12-04 manual session moved FC up from tau = 8, lam = 1 (Kao et al.'s DROID
+# numbers, FC's paper baseline): the operator felt the steering but too small. tau = 15 is
+# the whole chunk (the policy's n_action_steps; FlowControlSteering's docstring calls
+# tau = whole-chunk with lam = 1 the arm the recorded human study ran) and lam = 2 re-writes
+# the initial condition after the first Euler step (the lab's earlier n_guided_steps
+# variant). Revert to tau = 8, lam = 1 for the paper's FC baseline.
+tau = 15
+lam = 2
 # A numeric ic_gain multiplies the command in the noise prior's sigma, but this command is already in
 # action units: 15.0 wrote ~15 sigma and the post-processed action saturated at the station's
 # [-1, 1] clip (the 2026-11-30 fc trace shows |action|/|command| ~ 6 with 100% of steps above 1).

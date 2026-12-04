@@ -669,7 +669,7 @@ def test_the_shipped_config_pins_the_session_reset_pose_and_turns_the_tare_on():
     text = "\n".join(lines)
     assert failures == 0
     assert "q0: [+0.010 -0.629 -0.002 -2.511 -0.010 +1.906 +0.007] (from [command] q0)" in text
-    assert "fc=flow_control(tau 8, lam 1, ic_gain action)" in text
+    assert "fc=flow_control(tau 15, lam 2, ic_gain action)" in text
 
 
 # ---------------------------------------------------------------- the command calibration

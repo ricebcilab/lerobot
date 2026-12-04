@@ -316,14 +316,15 @@ uv run --extra pi mars-franka session --config configs/franka.toml \
 session: prompt 'pick up the tomato'; readout: clean unless a line adds --corrupted; type help ...
 session> teleop                 # one trial; Ctrl-C stops it at the next tick (connection kept)
 session> frs
-session> frs --corrupted        # one corrupted line in a clean session
+session> frs --steps 60 --corrupted   # one corrupted line in a clean session, capped at 60
 session> prompt "put the block in the bowl"
 session> reset                  # home the arm and print its pose
 session> help
 session> quit
 ```
 
-- `--steps` is a **session** flag (every trial); a line does not take `--steps`.
+- `--steps N` is a **session** flag (every trial); a line may carry its own `--steps N` for that
+  trial only (`frs --steps 60 --corrupted`).
 - The bundle is loaded once and reused; `mars-*` lines load their checkpoints on first use.
 - Ctrl-C inside a trial stops it at the next tick and keeps the connection; a second Ctrl-C aborts
   the call and reopens the station (an interrupted `step` or `reset` leaves the client desynced).

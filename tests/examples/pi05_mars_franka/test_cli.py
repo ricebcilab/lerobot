@@ -449,6 +449,7 @@ def test_the_shipped_config_is_the_study_config():
     # The six method arms the config ships: Phase B's user module and Phase C's task module name
     # gitignored checkpoints, so the shipped tables are the ones their trainers write to.
     assert set(config.modes) == {"fc", "frs", "mars-f", "mars-u", "mars-t", "mars"}
+    assert (config.modes["fc"].tau, config.modes["fc"].lam) == (15, 2)  # the 2026-12-04 bigger FC
     assert config.modes["fc"].ic_gain == "action" and config.modes["mars-f"].adapter_matrix == "corruption"
     assert config.modes["mars-u"].mode == "frs"
     assert config.modes["mars-u"].adapter_user == config.user.checkpoint
