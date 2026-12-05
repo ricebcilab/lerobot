@@ -87,8 +87,9 @@ SpaceMouse 6 axes  (translation: command.translation_gain m/s at full deflection
   idle, so the interface's noise is present at rest too; that is the experiment's premise, not a bug.
 - **`q0`** is `command.q0` (7 joint angles) when set, else the station's `reset()` pose, captured once at
   connect. `probe` prints it, and the session record names it.
-- The **gripper** is one continuous dim, 0 open and 1 closed: `served_action` clips it to [0, 1] and
-  does not binarize it, so a policy's value passes through. It is the operator's in teleop (a button
+- The **gripper** is one continuous dim, 0 open and 1 closed: by default `served_action` clips it to
+  [0, 1] and does not binarize it, so a policy's value passes through; `[station] gripper = "binary"`
+  opts into the M3/n-droids binarization at 0.5. It is the operator's in teleop (a button
   that commands the two ends) and **the policy's** in every shared mode (it is dim 7 of an 8-wide
   action; the command covers dims 0-6 only and the steering core delegates 7+).
 
@@ -425,7 +426,8 @@ layers"). The `[readout]` values are the corrupted condition's, not a default: t
 
 The action keys are `{arm}/joint_velocity` (7,) and `{arm}/gripper_position` (1,). `served_action` clips
 the 8-vector -- joint velocities to [-1, 1], the gripper to [0, 1] -- and that is the only change to
-the action; the gripper is a continuous position (0 open, 1 closed), not a binarized one. The keys
+the action; the gripper is a continuous position (0 open, 1 closed), not a binarized one, unless
+`[station] gripper = "binary"` (the M3/n-droids comparison) binarizes dim 7 at 0.5. The keys
 are DROID's: `artoo/droid.py` is the station's reference, it writes `q_d = q + 0.2·v`, and the probe
 prints the manifest's own `action_keys` on every session, so a station that disagrees is named before
 anything moves. The camera keys (`[cameras]`), the gripper's physical ends and whether `reset()`

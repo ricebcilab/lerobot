@@ -102,8 +102,8 @@ class _RecordingLoop:
 class _FakeThreepioStation:
     """The real station's constructor and ``close``, without threepio."""
 
-    def __init__(self, host: str, port: int, rate: float, arm: str) -> None:
-        self.init = (host, port, rate, arm)
+    def __init__(self, host: str, port: int, rate: float, arm: str, gripper: str = "continuous") -> None:
+        self.init = (host, port, rate, arm, gripper)
         self.arm = arm
         self.closed = False
 
@@ -237,7 +237,9 @@ def _task_arm_config(config_dir: Path, command: str, *, task: Path, user: Path) 
 @pytest.fixture
 def fake_hardware(monkeypatch):
     """The real loop over a fake station and a fake source: no threepio, no mouse, no faked loop."""
-    monkeypatch.setattr(cli, "ThreepioStation", lambda *args: RealFakeStation(_observations(), 15.0))
+    monkeypatch.setattr(
+        cli, "ThreepioStation", lambda *args, **kwargs: RealFakeStation(_observations(), 15.0)
+    )
     monkeypatch.setattr(cli, "SpaceMouseSource", lambda **kwargs: FakeSource())
 
 
@@ -637,6 +639,15 @@ def test_a_bug_in_the_run_keeps_its_traceback_and_still_closes_the_devices(real_
         cli.main(["teleop", "--config", str(SHIPPED), "--steps", "1"])
     loop = real_components.instances[-1]
     assert loop.kwargs["station"].closed and loop.kwargs["source"].closed
+
+
+def test_the_station_gripper_mode_flows_from_the_config_and_the_header(tmp_path, real_components, capsys):
+    """``[station] gripper`` reaches the client and the header names the effective mode."""
+    path = _write(tmp_path, '[station]\ngripper = "binary"\n')
+    assert cli.main(["teleop", "--config", str(path), "--steps", "1"]) == 0
+    loop = real_components.instances[-1]
+    assert loop.kwargs["station"].init[-1] == "binary"
+    assert "at 15 Hz (gripper binary)" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- the policy commands
@@ -1284,7 +1295,7 @@ def test_the_config_flag_chooses_another_file(real_components, tmp_path, capsys)
     path = _write(tmp_path, '[station]\nhost = "127.0.0.1"\nport = 4242\nrate = 10.0\n')
     assert cli.main(["teleop", "--config", str(path), "--steps", "1"]) == 0
     loop = real_components.instances[-1]
-    assert loop.kwargs["station"].init == ("127.0.0.1", 4242, 10.0, "follower")
+    assert loop.kwargs["station"].init == ("127.0.0.1", 4242, 10.0, "follower", "continuous")
     assert str(path) in capsys.readouterr().out  # the header names the file the session ran
 
 

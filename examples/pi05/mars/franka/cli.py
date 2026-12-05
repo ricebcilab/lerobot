@@ -685,7 +685,13 @@ def open_station(config: Config, dry_run: bool = False) -> Any:
     """
     if dry_run:
         return FakeStation(_dry_observations(config), config.station.rate)
-    return ThreepioStation(config.station.host, config.station.port, config.station.rate, config.station.arm)
+    return ThreepioStation(
+        config.station.host,
+        config.station.port,
+        config.station.rate,
+        config.station.arm,
+        gripper=config.station.gripper,
+    )
 
 
 def _dry_observations(config: Config) -> list[dict[str, NDArray]]:
@@ -805,7 +811,8 @@ def _print_session(args: argparse.Namespace, config: Config) -> None:
     policy = "fake_bundle (no checkpoint)" if args.dry_run else str(config.policy.path)
     print(
         f"mars-franka {args.command}: config {args.config} prompt {prompt} "
-        f"station {config.station.host}:{config.station.port} at {config.station.rate:g} Hz, "
+        f"station {config.station.host}:{config.station.port} at {config.station.rate:g} Hz "
+        f"(gripper {config.station.gripper}), "
         f"policy {policy} on {config.policy.device}, n_action_steps {config.policy.n_action_steps}",
         flush=True,
     )

@@ -253,6 +253,32 @@ def test_served_action_clips_the_gripper_into_zero_one_but_does_not_binarize(gri
 
 
 @pytest.mark.parametrize(
+    ("gripper", "expected"),
+    [(0.5, 0.0), (0.5000001, 1.0), (1.0, 1.0), (0.0, 0.0), (-0.3, 0.0), (1.7, 1.0)],
+)
+def test_served_action_binarizes_the_gripper_at_half_in_binary_mode(gripper, expected):
+    """The M3 runner's DROID postprocessing: strictly above 0.5 closes, 0.5 itself stays open."""
+    served = served_action(np.array([0, 0, 0, 0, 0, 0, 0, gripper], dtype=np.float64), "binary")
+    assert served[ARM_DIMS] == expected
+    np.testing.assert_array_equal(served[:ARM_DIMS], np.zeros(ARM_DIMS))
+
+
+def test_served_action_refuses_an_unknown_gripper_mode():
+    with pytest.raises(ValueError, match="continuous.*binary"):
+        served_action(np.zeros(ARM_DIMS + 1), "soft")
+
+
+def test_the_station_sends_the_gripper_in_its_configured_mode(threepio):
+    continuous = _station()
+    continuous.step(np.array([0, 0, 0, 0, 0, 0, 0, 0.9]))
+    binary = ThreepioStation("10.42.0.1", 9090, 15.0, ARM, gripper="binary")
+    binary.step(np.array([0, 0, 0, 0, 0, 0, 0, 0.9]))
+    continuous_robot, binary_robot = _FakeRobot.instances[-2:]
+    assert continuous_robot.actions[-1][-1] == 0.9  # continuous: the position passes through
+    assert binary_robot.actions[-1][-1] == 1.0  # binary: the DROID postprocessing
+
+
+@pytest.mark.parametrize(
     "action", [np.zeros(ARM_DIMS), np.zeros(ARM_DIMS + 2), np.zeros((1, ARM_DIMS + 1))], ids=["7", "9", "2d"]
 )
 def test_served_action_rejects_a_wrong_width(action):

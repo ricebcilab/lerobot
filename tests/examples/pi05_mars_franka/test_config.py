@@ -94,6 +94,17 @@ def _load(tmp_path, text: str) -> Config:
     return load_config(path)
 
 
+def test_the_station_gripper_mode_defaults_to_continuous_and_accepts_binary(tmp_path):
+    assert _load(tmp_path, "").station.gripper == "continuous"
+    assert _load(tmp_path, '[station]\ngripper = "binary"\n').station.gripper == "binary"
+
+
+@pytest.mark.parametrize("value", ['"soft"', "1", "true"])
+def test_an_unknown_station_gripper_mode_is_refused(value, tmp_path):
+    with pytest.raises(ValueError, match="continuous.*binary"):
+        _load(tmp_path, f"[station]\ngripper = {value}\n")
+
+
 def test_the_shipped_schema_parses_to_the_documented_tree(tmp_path):
     cfg = _load(tmp_path, SHIPPED)
     assert cfg.station.host == "10.42.0.1" and cfg.station.port == 9090

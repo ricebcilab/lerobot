@@ -99,6 +99,7 @@ class StationConfig:
     port: int = 9090
     arm: str = "follower"
     rate: float = 15.0
+    gripper: str = "continuous"  # "continuous": clip [0, 1]; "binary": 1.0 if g > 0.5 else 0.0
 
 
 @dataclass(frozen=True)
@@ -404,6 +405,16 @@ def _study_order(value: Any, where: str) -> str:
     return value
 
 
+GRIPPER_MODES = ("continuous", "binary")
+"""How the station's gripper receives the policy's dim: clipped [0, 1], or binarized at 0.5."""
+
+
+def _gripper_mode(value: Any, where: str) -> str:
+    if value not in GRIPPER_MODES:
+        raise ValueError(f"{where}: expected 'continuous' or 'binary', got {value!r}")
+    return value
+
+
 def _port(value: Any, where: str) -> int:
     port = _integer(value, where)
     if port > 65535:
@@ -523,7 +534,10 @@ def _build(cls, table: Any, conversions: Mapping[str, Any], where: str):
 
 def _station(table: Any) -> StationConfig:
     return _build(
-        StationConfig, table, {"host": _text, "port": _port, "arm": _text, "rate": _positive}, "[station]"
+        StationConfig,
+        table,
+        {"host": _text, "port": _port, "arm": _text, "rate": _positive, "gripper": _gripper_mode},
+        "[station]",
     )
 
 

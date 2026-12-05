@@ -233,7 +233,8 @@ uv run --extra pi mars-franka teleop --config /tmp/mars-franka-bringup.toml
 
 The arm should follow the stick gently and stop when you let go. The gripper is a continuous dim on
 the wire, 0 open and 1 closed, and the button commands the two ends; the station clips whatever the
-policy sends to [0, 1]. The header's `source:` line names the hidraw node the source picked and its
+policy sends to [0, 1]. Set `[station] gripper = "binary"` to binarize the policy's value at 0.5
+for the M3 comparison; the default is continuous. The header's `source:` line names the hidraw node the source picked and its
 tare; leave the stick at rest at start-up (the device reports only when the stick changes), and the
 first push selects the node, so the header may say `no translation report yet, the first to report is
 used` until then.
@@ -806,7 +807,7 @@ A variant file overrides individual keys, so a study condition is a file the rep
 
 | section | knobs that matter, and where the number comes from |
 | --- | --- |
-| `[station]` | `host`/`port` (`10.42.0.1:9090`), `arm` (must be the single arm the probe prints), `rate = 15.0` |
+| `[station]` | `host`/`port` (`10.42.0.1:9090`), `arm` (must be the single arm the probe prints), `rate = 15.0`, `gripper = "continuous"` (`"binary"` binarizes the policy's gripper at 0.5, the M3/n-droids DROID postprocessing, for the apples-to-apples comparison) |
 | `[cameras]` | `exterior`/`wrist`/`third`: the station's camera keys (`observation/exterior_image_1_left`, `observation/wrist_image_left`). Absent `third` omits the image key, and the model fills it with a zero mask |
 | `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 15`, `ensemble_decay = 0.1`, `dtype = "bfloat16"`, `fast_load = true` |
 | `[command]` | `translation_gain = 0.6`, `rotation_gain = 1.0`, `twist_length = 0.2`, `deadband = 0.0`, `gain = "auto"`, `q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]` |
@@ -1052,7 +1053,7 @@ two stacks is not comparable.
 | rotation full scale (`[spacemouse] rotation_full_scale`) | **350** measured (a stop-to-stop twist reached 350 on rx, ry and rz) |
 | `source` / `sign` / `gain` | 2026-11-30 mapping: `[1, 0, 2, 4, 3, 5]` / `[+1, +1, -1, +1, +1, -1]` / `[1, 1, 1, 1, 1, 1.5]`; the signs are strictly +1/-1 and the rz axis's 1.5 is a feel choice (the per-channel gain), so a jog still confirms a direction |
 | rest-state six-vector | **assumed zero this session**: the device reports only when the stick changes, so a stick already at rest is silent and the source reads that as a zero offset after the bounded wait (the run header says `rest assumed zero: the node has not reported`); an earlier session saw x = +0.154, which is why `tare = true` |
-| gripper ends: the `gripper_position` value that closes the jaws | **not yet verified** on artoo; the station clips the continuous value to [0, 1] (0 open, 1 closed) -- confirm at the first teleop |
+| gripper ends: the `gripper_position` value that closes the jaws | **not yet verified** on artoo; the station clips the continuous value to [0, 1] (0 open, 1 closed) by default (`[station] gripper = "binary"` binarizes at 0.5) -- confirm at the first teleop |
 | reset pose `q0` | `[+0.010, -0.629, -0.002, -2.511, -0.010, +1.906, +0.007]` rad (old station, reproducible to ~0.001 rad across the two probes; pinned in `[command] q0` -- re-check artoo's `reset_on_start` pose and re-pin if it differs) |
 | `||F7||2`, auto gain, noise sigma | 1.3846; auto gain 0.7222 (= 1/||F7||2); noise 0.35 sigma -> action units `[+0.158, +0.275, +0.157, +0.301, +0.226, +0.229, +0.262]` for the 7 command dims (the 8th, +0.175, is the gripper dim the operator does not command) |
 | command calibration at `q0` (2026-11-30) | noise floor **0.623** (0.35 x action std); full-push served / SNR: `+x 0.599 / 0.96`, `+y 0.430 / 0.69`, `+z 0.510 / 0.82`, `+rx 0.238 / 0.38`, `+ry 0.303 / 0.49`, `+rz 0.229 / 0.37`; the best is below 1.5, so the probe prints `[WARN]` |

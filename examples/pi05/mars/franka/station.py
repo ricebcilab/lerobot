@@ -106,7 +106,7 @@ class Station(Protocol):
 class ThreepioStation:
     """The real station through threepio. threepio is imported here, not at module level."""
 
-    def __init__(self, host: str, port: int, rate: float, arm: str) -> None:
+    def __init__(self, host: str, port: int, rate: float, arm: str, gripper: str = "continuous") -> None:
         try:
             from threepio import Robot
         except ImportError as error:  # the example's one optional hardware dependency
@@ -117,6 +117,7 @@ class ThreepioStation:
 
         self._robot = Robot(host=host, port=port, rate=rate, timeout=NEODROID_TIMEOUT_S)
         self._arm = arm
+        self._gripper = gripper
         self._manifest = StationManifest(
             arms=(arm,),
             cameras=tuple(self._robot.manifest.cameras),
@@ -145,7 +146,7 @@ class ThreepioStation:
 
     def step(self, action8: NDArray | None = None) -> dict[str, NDArray]:
         """Send one action, or ``None`` for a read-only hold (the probe sends no action)."""
-        action = None if action8 is None else served_action(action8)
+        action = None if action8 is None else served_action(action8, self._gripper)
         observation = self._normalize(self._robot.step(action))
         self._drain()
         return observation
@@ -241,16 +242,22 @@ def is_client_error(error: BaseException) -> bool:
 # ---------------------------------------------------------------- the action and the two dictionaries
 
 
-def served_action(action8: NDArray) -> NDArray:
-    """The (8,) vector the station receives: v clipped to [-1, 1], gripper clipped to [0, 1].
+def served_action(action8: NDArray, gripper: str = "continuous") -> NDArray:
+    """The (8,) vector the station receives: v clipped to [-1, 1], and the gripper in ``gripper`` mode.
 
-    The gripper is continuous, unlike every old-stack trial: n-droids binarized the policy's gripper
-    dim at 0.5 because a Robotiq takes a position, but neodroid's DROID action carries the position
-    itself, so a half-closed command is sent as it is.
+    ``"continuous"`` (the default) clips the gripper to [0, 1]: neodroid's DROID action carries the
+    position itself, so a half-closed command is sent as it is. ``"binary"`` binarizes at 0.5
+    (``1.0 if g > 0.5 else 0.0``), the DROID postprocessing the M3 runner and the old n-droids stack
+    both use -- the apples-to-apples comparison switch.
     """
+    if gripper not in ("continuous", "binary"):
+        raise ValueError(f"gripper must be 'continuous' or 'binary', got {gripper!r}")
     action = np.array(_action_vector(action8), dtype=np.float64, copy=True)
     action[:ARM_DIMS] = np.clip(action[:ARM_DIMS], -1.0, 1.0)
-    action[ARM_DIMS] = np.clip(action[ARM_DIMS], 0.0, 1.0)
+    if gripper == "binary":
+        action[ARM_DIMS] = 1.0 if action[ARM_DIMS] > 0.5 else 0.0
+    else:
+        action[ARM_DIMS] = np.clip(action[ARM_DIMS], 0.0, 1.0)
     return action
 
 
