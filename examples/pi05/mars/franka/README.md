@@ -256,9 +256,9 @@ uv run --extra pi mars-franka autonomous --prompt "put the red block in the bowl
 ```
 
 The policy alone, no operator, and nothing to serve a command against: the readout is not involved.
-It should move toward the object continuously; the ensemble (below) recomputes each chunk as soon as
-the previous one is taken, so the probe's `chunk time` is compute that overlaps the motion, not a
-pause. An arm that barely moves, or moves somewhere unrelated, has a prompt, a camera or a
+It should move toward the object continuously; the receding executor (below) computes the next chunk
+while the current 8-action chunk executes, so the probe's `chunk time` is compute that overlaps the
+motion, not a pause. An arm that barely moves, or moves somewhere unrelated, has a prompt, a camera or a
 state-vector problem, not a steering one: check the camera frames and the probe's brightness numbers
 before changing anything.
 
@@ -358,21 +358,26 @@ arm (every trial, cached or new). The arms are composed lazily, so a bad line --
 config that does not decode -- prints one line and leaves the session up, with the model it already
 has.
 
-**The chunk ensemble.** Every control tick the station gets exactly one action, and every chunk that
-still covers the tick contributes to it. A chunk of 15 actions computed from the tick-`t0` observation
-predicts tick `t0 + k`; its prediction for the current tick is weighted `exp(-ensemble_decay * age)` by
-its age (`age = t - t0`) and normalised with the other chunks', so the executed action is
-`sum(w a) / sum(w)`. A chunk compute is 2-5 ticks, so several chunks cover a tick and the ensemble
-blends them instead of switching at a boundary. A new chunk is computed continuously: as soon as one
-is taken, the next compute starts from the current tick's observation. Nothing is discarded and there
-is no chunk-boundary pause; a compute that overruns cannot leave a gap (if every chunk expired, the
-loop re-sends the last action and warns once). The first chunk is computed synchronously at tick 0, so
-each episode begins with that one compute. The one config sets `n_action_steps = 15`,
-`[steering] pinned_steps = 15` and `[policy] ensemble_decay = 0.1`; there is no `prefetch` flag and no
-second config. A chunk's
-observation is one tick old when the loop can act, so index 0 of every chunk after the first is never
-executed; the ensemble uses each chunk's time-aligned index. If a step is late anyway, artoo applies it
-at arrival and sends the observation at once, so the loop catches up in a burst instead of drifting.
+**The receding horizon (default).** Every control tick the station gets exactly one action. A chunk of
+15 actions is computed from the tick-`t0` observation, and the loop executes it from index 0,
+sequentially, for `n_action_steps = 8` ticks: the M3/DROID receding horizon -- run the first 8 of the
+checkpoint's 15-step plan, then re-infer. The next compute starts `d_est = ceil(compute / period) + 1`
+ticks before those 8 are exhausted (the previous chunk's measured compute, refreshed per chunk), and
+its chunk replaces this one at exhaustion, again at index 0. If it is not ready the tick waits for it
+(a pause) and the episode warns once. The first chunk is computed synchronously at tick 0. Everything
+the plan predicts after index 7 is discarded on purpose: the observation is at least one tick old, so
+the later steps are the ones the next compute re-plans anyway. `configs/franka.toml` ships
+`execution = "receding"`, `n_action_steps = 8` and `[steering] pinned_steps = 8`.
+
+**The ensemble (opt-in variant).** `configs/franka-ensemble.toml` sets `execution = "ensemble"`,
+`n_action_steps = 15` and `pinned_steps = 15`; everything else is the shipped config. Every tick then
+executes the weighted mean `sum(w a) / sum(w)`, `w = exp(-ensemble_decay * age)`, of every chunk that
+still covers it (a 2-5 tick compute means several do), instead of one chunk's own step. A plan's later
+steps are only reached through an older chunk's weight -- a fresh chunk's index 0 is never executed,
+because its observation is at least a tick old by the time it is ready -- so the ensemble smears
+exactly the plan tail the receding default discards. The A/B is one config flag. If a step is late
+anyway, artoo applies it at arrival and sends the observation at once, so the loop catches up in a
+burst instead of drifting.
 
 ## Phase B: train and validate the user module
 
@@ -679,12 +684,14 @@ Each `trials.jsonl` line has `run` (the run directory's name), `arm`, `pair`, `p
 `config`, `config_sha256` and `timestamp`. A number the mode cannot measure is JSON `null`: a teleop
 trial has no policy plan, so its authority is null; an autonomous trial has no command, so its
 `mean_r` and authority are null, and its `engaged_fraction` is 0. In the npz, `plan` and `served` are
-the newest chunk that covers the tick, while `executed` is the temporal ensemble the station received;
-a value the mode does not have is NaN in its array -- the shapes stay `(T, 8)/(T, 7)`, so a re-analysis
+the executing chunk's own plan/command (the newest covering chunk in the ensemble variant), while
+`executed` is the chunk's own step (or the ensemble mean in the variant); a value the mode does not
+have is NaN in its array -- the shapes stay `(T, 8)/(T, 7)`, so a re-analysis
 can tell "not measured" from a measured zero.
 
-**Authority** is the study's one continuous metric: with `a` the ensemble the station received, `p` the
-newest covering chunk's policy step and `r` that chunk's served command, all in action units,
+**Authority** is the study's one continuous metric: with `a` the action the station received (the
+executing chunk's own step by default, the ensemble mean in the variant), `p` that chunk's policy step
+for the executed index (the newest covering chunk's in the variant) and `r` its served command, all in action units,
 `clip(<a-p, r-p> / ||r-p||^2, 0, 1)` on dims 0-6, over the steps where the command is above
 `[command] deadband`. It is the fraction of the distance from the policy's plan to the operator's
 command that the executed action actually travelled; 1 means the method delivered the operator's
@@ -809,11 +816,11 @@ A variant file overrides individual keys, so a study condition is a file the rep
 | --- | --- |
 | `[station]` | `host`/`port` (`10.42.0.1:9090`), `arm` (must be the single arm the probe prints), `rate = 15.0`, `gripper = "continuous"` (`"binary"` binarizes the policy's gripper at 0.5, the M3/n-droids DROID postprocessing, for the apples-to-apples comparison) |
 | `[cameras]` | `exterior`/`wrist`/`third`: the station's camera keys (`observation/exterior_image_1_left`, `observation/wrist_image_left`). Absent `third` omits the image key, and the model fills it with a zero mask |
-| `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 15`, `ensemble_decay = 0.1`, `dtype = "bfloat16"`, `fast_load = true` |
+| `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 8`, `execution = "receding"`, `ensemble_decay = 0.1` (ensemble variant only), `dtype = "bfloat16"`, `fast_load = true` |
 | `[command]` | `translation_gain = 0.6`, `rotation_gain = 1.0`, `twist_length = 0.2`, `deadband = 0.0`, `gain = "auto"`, `q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]` |
 | `[readout]` | the corrupted condition: `corruption = {rotation_z_deg = 20}`, `noise = 0.35`, `seed = 0`. No session applies it unless it says `--corrupted`; the built-in defaults are the neutral off state (corruption off, noise 0.0) |
-| `[steering]` | `n_reversal_steps = 10`, `pinned_steps = 15` |
-| `[modes.fc]` | `mode = "flow_control"`, `tau = 8`, `lam = 1`, `ic_gain = "action"` |
+| `[steering]` | `n_reversal_steps = 10`, `pinned_steps = 8` |
+| `[modes.fc]` | `mode = "flow_control"`, `tau = 15`, `lam = 2`, `ic_gain = "action"` (the 2026-12-04 bigger steering; the paper baseline is `tau = 8`, `lam = 1`) |
 | `[modes.frs]` | `mode = "frs"` |
 | `[modes.mars-f]` | `mode = "frs"`, `adapter_matrix = "corruption"` (or `"corruption_inverse"`, or 7×7 rows) |
 | `[modes.mars-u]` | `mode = "frs"`, `adapter_user`: the user module `train-user` writes; absent until then |
@@ -854,18 +861,23 @@ The provenance of the numbers, because the runbook is also the record:
   the clean readout unless it asks for this with `--corrupted`, and so does a study block.
 - `[readout] noise = 0.35` is per joint in action-standard-deviation units (the statistics file
   supplies the std). The study sets it; no paper does, and it applies only under `--corrupted`.
-- `[steering] n_reversal_steps = 10` is the full reversal and `pinned_steps = 15` the executed prefix,
-  the whole chunk, so all 15 predictions of every chunk are steered by the command; 8/10 was the old
-  8-action synchronous path's Tang et al. ratio [R].
-- `[modes.fc] tau = 8` and `lam = 1` are Kao et al.'s DROID numbers [R]. `ic_gain = "action"` writes
+- `[steering] n_reversal_steps = 10` is the full reversal and `pinned_steps = 8` the executed prefix,
+  the whole receding chunk, so all 8 executed predictions of every chunk are steered by the command
+  (the ensemble variant sets it to 15, its whole chunk); 8/10 was the old 8-action synchronous path's
+  Tang et al. ratio [R].
+- `[modes.fc] tau = 15` and `lam = 2` are the 2026-12-04 manual-session values (whole-checkpoint-chunk
+  tau, the initial condition re-written after the first Euler step); Kao et al.'s paper baseline is
+  `tau = 8`, `lam = 1`, and the TOML comment says so [R]. `ic_gain = "action"` writes
   `(command - mean) / std`, the arm the recorded human study ran. A numeric `ic_gain` multiplies the
   command in the noise prior's sigma, but this command is already in action units, so a numeric gain of
   `15` wrote ~15 sigma and the post-processed action saturated at the station's `[-1, 1]` clip: the 2026-11-30
   `fc` log shows `|action|/|command|` ~ 6 with 100% of steps above 1 (max 5.29).
-- `[policy] n_action_steps = 15` is the checkpoint's own chunk and `ensemble_decay = 0.1` the weight
-  `exp(-0.1 * age)` for each chunk that still covers the tick; with a 2-5 tick compute about three
-  chunks contribute to each action. Nothing in the papers sets the decay; it is the shipped study
-  choice.
+- `[policy] execution = "receding"` and `n_action_steps = 8` are the M3/DROID receding horizon: run
+  the first 8 actions of the checkpoint's 15-step plan, then re-infer. The opt-in ensemble variant
+  (`configs/franka-ensemble.toml`) sets `execution = "ensemble"`, `n_action_steps = 15` and
+  `ensemble_decay = 0.1` (the weight `exp(-0.1 * age)` for each chunk that still covers the tick; with
+  a 2-5 tick compute about three chunks contribute). Nothing in the papers sets the decay; it is a
+  study choice.
 - `[spacemouse] full_scale` and `rotation_full_scale` are **measured 350** on this station (2026-11-25):
   a stop-to-stop push and a stop-to-stop twist each reached ~350 raw counts on all three axes. A device
   that reports rotation as its own id 2 works too, with the same scales.
@@ -1057,7 +1069,7 @@ two stacks is not comparable.
 | reset pose `q0` | `[+0.010, -0.629, -0.002, -2.511, -0.010, +1.906, +0.007]` rad (old station, reproducible to ~0.001 rad across the two probes; pinned in `[command] q0` -- re-check artoo's `reset_on_start` pose and re-pin if it differs) |
 | `||F7||2`, auto gain, noise sigma | 1.3846; auto gain 0.7222 (= 1/||F7||2); noise 0.35 sigma -> action units `[+0.158, +0.275, +0.157, +0.301, +0.226, +0.229, +0.262]` for the 7 command dims (the 8th, +0.175, is the gripper dim the operator does not command) |
 | command calibration at `q0` (2026-11-30) | noise floor **0.623** (0.35 x action std); full-push served / SNR: `+x 0.599 / 0.96`, `+y 0.430 / 0.69`, `+z 0.510 / 0.82`, `+rx 0.238 / 0.38`, `+ry 0.303 / 0.49`, `+rz 0.229 / 0.37`; the best is below 1.5, so the probe prints `[WARN]` |
-| chunk time (ms) at `n_action_steps`: autonomous / `fc` / `frs` | old 8-action synchronous path: prepare 21; autonomous **670** (the first, cold chunk; the later warm chunks are inferred ~250-300) / `fc` 299 / `frs` 368; the 8-action window is 533 ms, so the warm chunks fit and only the session's first chunk overruns. artoo's ensemble recomputes continuously with `n_action_steps = 15`, so the compute overlaps the motion -- re-measure the first chunk and the steady state |
+| chunk time (ms) at `n_action_steps`: autonomous / `fc` / `frs` | old 8-action synchronous path: prepare 21; autonomous **670** (the first, cold chunk; the later warm chunks are inferred ~250-300) / `fc` 299 / `frs` 368; the 8-action window is 533 ms, so the warm chunks fit and only the session's first chunk overruns. the receding default computes the next chunk while the 8-action chunk executes (`n_action_steps = 8`), so the warm compute overlaps the motion -- re-measure the first chunk and the steady state |
 | checkpoint / statistics | `lerobot/pi05_droid`, chunk 15, 10 denoising steps, 8-d action; cold `load_bundle` 57 s (the load prints `load_bundle: <total> s (config, model, weights, processors, stats)`, and π0.5 prints `pi05 load: <total> s (build, read, copy)` first); statistics installed from the 8 meaningful dims of openpi's 32-wide file; both image keys present |
 | third camera convention | `right_wrist_0_rgb` omitted -> the model fills it with a -1 image and a zero mask (verified on the real pipeline: only `base_0_rgb` and `left_wrist_0_rgb` in the prepared batch) |
 | user module: states file, scene, collecting runs | pending -- Phase B (unlocked by `--record-states` on the pilot runs) |

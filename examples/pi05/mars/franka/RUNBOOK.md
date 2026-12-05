@@ -227,10 +227,10 @@ uv run --extra pi mars-franka autonomous --config configs/franka.toml \
   --prompt "pick up the tomato" --steps 50 --trace
 ```
 
-50 ticks ≈ 3.3 s. Expect one action per tick, `n_action_steps 15` in the header, no boundary pause
-(the ensemble computes continuously), and the arm moving smoothly. Watch for the one warning
-`loop: no chunk covers tick ...` — it would mean a compute overran a whole 15-action chunk and must
-be reported, not ignored.
+50 ticks ≈ 3.3 s. Expect one action per tick, `n_action_steps 8` in the header, the next chunk computed
+during the current 8-action chunk (no boundary pause), and the arm moving smoothly. Watch for the one
+warning `loop: the next chunk was not ready at tick ...` — it means a compute overran its estimate and a
+tick waited; report it, do not ignore it.
 
 Ctrl-C at any point; the station is closed on the way out.
 
@@ -362,15 +362,22 @@ error).
 - **DROID-exact plant**: the old station's K7 = 30 and per-joint trims (elbow 0.7, wrist 0.6) are
   gone. Expect the wrist deadband back and a stronger elbow/wrist response; re-measure with `jog`
   before trusting numbers.
-- **Temporal ensemble**: one action per tick from every chunk that still covers it
-  (`w = exp(-0.1·age)`, `L = 15`), recomputed continuously. The readout is drawn once per chunk and
-  averaged, so the per-step noise is ≈0.39σ (2-tick compute, `autonomous`), ≈0.49σ (`fc`), ≈0.58σ
-  (`frs`); state the effective dose with any rate. `readout.seed` no longer fixes the draw
-  sequence.
-- **FRS's reversal** starts at each chunk's own tick, so the ensemble blends reversal phases. If
-  FRS looks diluted, raise `[policy] ensemble_decay` (0.3 makes the newest chunk dominate).
-- **Study `authority`** measures the ensemble against the newest chunk's `(plan, served)` pair; it
-  is a secondary number and not strictly comparable across arms with different compute times.
+- **Receding horizon (default)**: each chunk executes its first 8 actions from index 0, and the next
+  compute starts `ceil(compute / period) + 1` ticks before exhaustion. The plan's tail (indices 8–14)
+  is discarded by design, because the next compute re-plans it from a fresher observation. The earlier
+  failure -- the arm stalling at ≈(0.55, 0, 0.25) m with the gripper never closing -- came from the
+  ensemble only ever executing a plan's middle indices; this is the M3/DROID execution.
+- **Temporal ensemble (opt-in)**: `--config configs/franka-ensemble.toml` executes the weighted mean
+  of every chunk that still covers the tick (`w = exp(-0.1·age)`, `L = 15`); a plan's later steps are
+  only reached through an older chunk's weight. It averages the per-chunk readout draw, so the
+  per-step noise is ≈0.39σ (2-tick compute, `autonomous`), ≈0.49σ (`fc`), ≈0.58σ (`frs`); state the
+  effective dose with any rate. `readout.seed` no longer fixes the draw sequence.
+- **FRS's reversal** starts at each chunk's own tick; in the ensemble variant the blends of reversal
+  phases can dilute it (raise `[policy] ensemble_decay`, 0.3 makes the newest chunk dominate). The
+  receding default has no such blend.
+- **Study `authority`** measures the executed action against the executing chunk's `(plan, served)`
+  pair (the newest covering chunk's in the ensemble variant); it is a secondary number and not
+  strictly comparable across arms with different compute times.
 - **No recording**: no dataset, no `--record`, no `diagnose`. Success/failure is the data, entered
   at the prompt; `run.json` + `trials.jsonl` + `npz` are the record.
 
@@ -386,6 +393,6 @@ error).
 - [ ] `probe`: 4/4 PASS; `spec` achieved ≈15 Hz, late actions 0.
 - [ ] `jog --joint 6` and `jog --joint 0`: record the ratios and the wrist deadband in the log.
 - [ ] `teleop` 2 min: continuous motion both ways, wrist, gripper.
-- [ ] `autonomous --steps 50`: smooth, no `no chunk covers` warning.
+- [ ] `autonomous --steps 50`: smooth, no `next chunk was not ready` warning.
 - [ ] `[study]` arms/trials/max_steps set; corrupted block run, then clean block.
 - [ ] `analyse --run <corrupted> --run <clean>`; save the run directories and the CSVs.

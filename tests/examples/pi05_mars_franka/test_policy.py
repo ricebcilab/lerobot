@@ -588,6 +588,20 @@ def _fake_loading(monkeypatch, tmp_path, *, with_stats: bool = True):
     )
 
 
+def test_load_bundle_puts_the_receding_chunk_on_the_checkpoint_queue(tmp_path, monkeypatch):
+    """The policy's action queue is ``config.n_action_steps`` long, so the loop's 8-action receding
+    chunk needs a fresh inference at every chunk start; ``_policy_config`` must carry the 8 over."""
+    ctx = _fake_loading(monkeypatch, tmp_path)
+    ctx.cfg = dataclasses.replace(
+        ctx.cfg,
+        policy=dataclasses.replace(ctx.cfg.policy, n_action_steps=8, execution="receding"),
+    )
+
+    load_bundle(ctx.cfg, device="cpu")
+
+    assert ctx.fake_config.n_action_steps == 8
+
+
 def test_load_bundle_puts_the_run_config_on_the_checkpoint_and_installs_stats(tmp_path, monkeypatch):
     ctx = _fake_loading(monkeypatch, tmp_path)
     bundle = load_bundle(ctx.cfg, device="cpu")

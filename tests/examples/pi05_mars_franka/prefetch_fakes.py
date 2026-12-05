@@ -2,8 +2,10 @@
 
 No checkpoint, no torch and no c3po: the station blocks one control period per step (it is the clock),
 the bundle spends a scripted number of periods on each chunk's compute (on the queue-empty ``act``,
-where pi0.5's inference lands), and every action is a known number per chunk and chunk step, so the
-temporal ensemble's arithmetic can be recomputed from the chunk start ticks the recorder saw.
+where pi0.5's inference lands), and every action is a known number per chunk and chunk step. The
+fakes' config defaults to the ensemble these fakes were written for; the receding executor uses the
+same fakes with ``execution = "receding"``, where the action numbers show each chunk restarting at
+index 0.
 """
 
 from __future__ import annotations
@@ -39,12 +41,19 @@ def observations() -> list[dict]:
     ]
 
 
-def make_config(*, n_action_steps: int = STEPS, ensemble_decay: float = 0.1) -> Config:
-    """The shipped config with only the two chunking knobs changed."""
+def make_config(
+    *, n_action_steps: int = STEPS, ensemble_decay: float = 0.1, execution: str = "ensemble"
+) -> Config:
+    """A config with only the chunking knobs changed; the executor defaults to the ensemble the fakes model."""
     config = Config()
     return replace(
         config,
-        policy=replace(config.policy, n_action_steps=n_action_steps, ensemble_decay=ensemble_decay),
+        policy=replace(
+            config.policy,
+            n_action_steps=n_action_steps,
+            ensemble_decay=ensemble_decay,
+            execution=execution,
+        ),
     )
 
 
@@ -205,6 +214,7 @@ def run_loop(
     ticks: int,
     n_action_steps: int = STEPS,
     ensemble_decay: float = 0.1,
+    execution: str = "ensemble",
     values: Sequence[float] | None = None,
     index_step: float = 1.0,
     states: Rows | None = None,
@@ -219,7 +229,7 @@ def run_loop(
         index_step=index_step,
     )
     loop = Loop(
-        config=make_config(n_action_steps=n_action_steps, ensemble_decay=ensemble_decay),
+        config=make_config(n_action_steps=n_action_steps, ensemble_decay=ensemble_decay, execution=execution),
         station=station,
         mode="steered",
         source=FakeSource(deflection=DEFLECTION),

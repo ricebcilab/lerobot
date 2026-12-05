@@ -187,11 +187,13 @@ def _observations(
     ]
 
 
-def _config(*, n_action_steps: int = 4, readout: ReadoutConfig | None = None, command=None) -> Config:
+def _config(
+    *, n_action_steps: int = 4, readout: ReadoutConfig | None = None, command=None, execution="ensemble"
+) -> Config:
     config = Config()
     return replace(
         config,
-        policy=replace(config.policy, n_action_steps=n_action_steps),
+        policy=replace(config.policy, n_action_steps=n_action_steps, execution=execution),
         readout=config.readout if readout is None else readout,
         command=config.command if command is None else command,
     )

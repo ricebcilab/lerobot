@@ -19,13 +19,13 @@ wrist = "observation/wrist_image_left"
 path = "lerobot/pi05_droid"
 stats = "assets/droid/norm_stats.json" # openpi's statistics; gitignored, see assets/README.md
 device = "cuda"
-n_action_steps = 15 # the checkpoint's own chunk: one action per control step, one compute per chunk
+n_action_steps = 8 # the M3/DROID receding horizon: execute 8 of the checkpoint's 15, then re-infer
+execution = "receding" # execute each installed chunk from index 0, 8 actions, and re-infer before exhaustion
 dtype = "bfloat16"
-# Real-time chunking's exponential temporal ensemble: a chunk's weight is exp(-decay * age) in control
-# ticks, and a tick executes the weighted mean of every chunk that still covers it. 0 is the plain mean.
-# 0.1 gives the newest chunk full weight and an age-k one e^(-0.1k); three overlapping chunks average the
-# per-step readout noise to ~0.6x its per-chunk value (raise [readout] noise by the inverse factor to keep
-# the per-step level).
+# Only the opt-in ensemble variant (configs/franka-ensemble.toml, execution = "ensemble") reads this:
+# a chunk's weight is exp(-decay * age) in control ticks and a tick executes the weighted mean of every
+# chunk that still covers it. 0 is the plain mean; 0.1 gives the newest chunk full weight and an age-k
+# one e^(-0.1k). The receding default does not blend, so this value is inert here.
 ensemble_decay = 0.1
 # pi0.5's fast load: build the 3 B parameters on the meta device (shapes only) and read the checkpoint
 # straight to the GPU, then assign its tensors, instead of random-initializing and copying them. It
@@ -65,7 +65,7 @@ seed = 0
 
 [steering]
 n_reversal_steps = 10 # the full reversal (Tang et al.)
-pinned_steps = 15 # pin every executed step (the FRS default): all 15 steps of the chunk
+pinned_steps = 8 # pin every executed step: all 8 steps of the receding chunk
 
 # The methods this config ships as tables. `mars-u`, `mars-t` and the composed `mars` name Phase B/C
 # checkpoints that are gitignored until their trainers have run: a run names the missing file.
@@ -73,7 +73,7 @@ pinned_steps = 15 # pin every executed step (the FRS default): all 15 steps of t
 mode = "flow_control"
 # The 2026-12-04 manual session moved FC up from tau = 8, lam = 1 (Kao et al.'s DROID
 # numbers, FC's paper baseline): the operator felt the steering but too small. tau = 15 is
-# the whole chunk (the policy's n_action_steps; FlowControlSteering's docstring calls
+# the whole checkpoint chunk (chunk_size 15; FlowControlSteering's docstring calls
 # tau = whole-chunk with lam = 1 the arm the recorded human study ran) and lam = 2 re-writes
 # the initial condition after the first Euler step (the lab's earlier n_guided_steps
 # variant). Revert to tau = 8, lam = 1 for the paper's FC baseline.

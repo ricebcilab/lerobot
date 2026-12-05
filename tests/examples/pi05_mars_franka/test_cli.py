@@ -440,8 +440,9 @@ def test_the_shipped_config_is_the_study_config():
     assert (config.policy.path, config.policy.device, config.policy.n_action_steps) == (
         "lerobot/pi05_droid",
         "cuda",
-        15,
+        8,
     )
+    assert config.policy.execution == "receding"  # the M3/DROID receding horizon is the default
     assert config.policy.ensemble_decay == 0.1  # real-time chunking's temporal-ensemble decay
     assert config.policy.fast_load is True  # the study ships pi0.5's meta/direct load
     assert config.command.translation_gain == 0.6 and config.command.gain == "auto"
@@ -460,7 +461,7 @@ def test_the_shipped_config_is_the_study_config():
     assert config.modes["mars"].mode == "frs"
     assert config.modes["mars"].adapter_user == config.user.checkpoint
     assert config.modes["mars"].adapter_task == config.task.checkpoint
-    assert (config.steering.n_reversal_steps, config.steering.pinned_steps) == (10, 15)
+    assert (config.steering.n_reversal_steps, config.steering.pinned_steps) == (10, 8)
     assert config.spacemouse.source == (1, 0, 2, 4, 3, 5)
     assert config.spacemouse.sign == (1.0, 1.0, -1.0, 1.0, 1.0, -1.0)
     assert config.spacemouse.gain == (1.0, 1.0, 1.0, 1.0, 1.0, 1.5)
@@ -1377,7 +1378,7 @@ def _states_config(tmp_path: Path, *, n_action_steps: int | None = None) -> Path
     text = SHIPPED.read_text(encoding="utf-8")
     text = text.replace('dir = "assets/states"', f'dir = "{tmp_path}/states"')
     if n_action_steps is not None:
-        text = text.replace("n_action_steps = 15", f"n_action_steps = {n_action_steps}")
+        text = text.replace("n_action_steps = 8", f"n_action_steps = {n_action_steps}")
     return _write(tmp_path, text)
 
 

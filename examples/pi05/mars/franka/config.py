@@ -118,14 +118,18 @@ class PolicyConfig:
     device: str = "cuda"
     n_action_steps: int = 15
     dtype: str = "bfloat16"
+    # The policy executor: "receding" executes each installed chunk from index 0 for n_action_steps
+    # ticks and re-infers one compute before exhaustion; "ensemble" averages every chunk still covering
+    # the tick (the opt-in A/B variant).
+    execution: str = "receding"
     # pi0.5 only: build on the meta device and read the checkpoint straight to the GPU, instead of
     # random-initializing 3 B parameters and copying the checkpoint over them. Any failure falls back
     # to the standard load with one warning line; `false` keeps it for the A/B (the default: other
     # callers and the shared policy class keep the standard load).
     fast_load: bool = False
-    # Real-time chunking's exponential temporal ensemble: a chunk's weight is exp(-decay * age), age
+    # The ensemble variant's exponential temporal ensemble: a chunk's weight is exp(-decay * age), age
     # in control ticks. 0 is the uniform mean of every chunk that still covers the tick; larger values
-    # trust the newest chunk more. The loop's per-tick action is this mean, so the value also sets how
+    # trust the newest chunk more. The loop's per-tick action is this mean in that mode, so the value also sets how
     # fast the readout's per-chunk noise is averaged down.
     ensemble_decay: float = 0.1
 
@@ -405,6 +409,16 @@ def _study_order(value: Any, where: str) -> str:
     return value
 
 
+EXECUTION_MODES = ("receding", "ensemble")
+"""How the loop executes a computed chunk: sequentially from index 0, or as a temporal ensemble."""
+
+
+def _execution_mode(value: Any, where: str) -> str:
+    if value not in EXECUTION_MODES:
+        raise ValueError(f"{where}: expected 'receding' or 'ensemble', got {value!r}")
+    return value
+
+
 GRIPPER_MODES = ("continuous", "binary")
 """How the station's gripper receives the policy's dim: clipped [0, 1], or binarized at 0.5."""
 
@@ -557,6 +571,7 @@ def _policy(table: Any) -> PolicyConfig:
             "dtype": _text,
             "fast_load": _flag,
             "ensemble_decay": _non_negative,
+            "execution": _execution_mode,
         },
         "[policy]",
     )

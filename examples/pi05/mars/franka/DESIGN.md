@@ -14,8 +14,8 @@ example, which drove its own clock and was never brought up.
 - No user-module training (Phase B), no task module, no scene tokens (Phase C).
 - No recording: neodroid has no recording API yet (M4). A session writes no dataset; the Phase D
   records and `--record-states` are the only outputs.
-- No `torch.compile` and no synchronous chunk boundary: the temporal ensemble (below) keeps one action
-  per station tick, and the probe still measures the chunk cost.
+- No `torch.compile`: the receding-horizon executor (below) computes the next chunk while the current
+  one executes, so the station gets one action per tick and the probe still measures the chunk cost.
 - No trial protocol, success entry, or analysis.
 - No sim, no fake policy, no fake robot outside tests and `--dry-run`.
 
@@ -28,20 +28,27 @@ and never resends an action. If a client is late, the station applies the action
 and sends the observation at once, and the next ticks run early until the client is back on the grid:
 the client catches up in a burst rather than losing the frames.
 
-**The loop executes a temporal ensemble of chunks.** Every control tick the station gets exactly one
-action. A chunk of `L = 15` actions computed from the tick-`t0` observation predicts tick `t0 + k`;
-every chunk that still covers the current tick contributes its prediction for that tick, weighted
-`w = exp(-ensemble_decay * age)` (`age = t - t0`) and normalised, so the executed action is
-`sum(w a) / sum(w)`. There is no chunk boundary to wait for: as soon as a chunk is taken, the next
-compute starts from the current tick's observation, so the station gets an action every 66.7 ms and a
-compute that overruns cannot leave a gap (if every chunk expired, the loop re-sends the last action
-and warns once). The first chunk is computed synchronously at tick 0, so each episode begins with that
-one compute. A chunk's observation is one tick old when the loop can act, so index 0 of every chunk
-after the first is never executed; the ensemble reads each chunk's time-aligned index.
+**The loop executes a receding horizon (default).** Every control tick the station gets exactly one
+action. A chunk of `L = 15` actions is computed from the tick-`t0` observation; the loop executes it
+from index 0, sequentially, for `n_action_steps = 8` ticks -- the M3/DROID receding horizon: run the
+first 8 of the checkpoint's 15-step plan, then re-infer. The next compute starts
+`d_est = ceil(seconds / period) + 1` ticks before exhaustion (the previous chunk's measured compute,
+refreshed per chunk), and its chunk replaces the current one at exhaustion, at index 0 again. A compute
+that is not ready is joined, so that tick pauses; the episode warns once. The first chunk is computed
+synchronously at tick 0, so each episode begins with that one compute. The plan's tail (indices 8-14)
+is discarded on purpose: the observation is at least a tick old, so the tail is what the next compute
+re-plans anyway.
 
-The readout is drawn once per chunk, so the ensemble averages the draws: the per-step effective noise
-sigma is about `sqrt(sum w^2) / sum w` of the configured one -- roughly 0.6x with three chunks at
-`ensemble_decay = 0.1`.
+**The ensemble is the opt-in variant.** `configs/franka-ensemble.toml` sets `execution = "ensemble"`,
+`n_action_steps = 15` and `pinned_steps = 15`. Every chunk that still covers the current tick
+contributes its time-aligned prediction for it, weighted `w = exp(-ensemble_decay * age)`
+(`age = t - t0`) and normalised, so the executed action is `sum(w a) / sum(w)`. There is no boundary
+to wait for; a chunk is installed as soon as it is ready and the next compute starts at once. The
+ensemble never executes a fresh chunk's index 0 (its observation is a tick old by then), so a plan's
+later steps are only reached through an older chunk's weight -- it smears the very tail the receding
+default discards. The readout is drawn once per chunk, so the ensemble averages the draws: the
+per-step effective noise sigma is about `sqrt(sum w^2) / sum w` of the configured one -- roughly 0.6x
+with three chunks at `ensemble_decay = 0.1`.
 
 ## Units and the signal chain
 
@@ -66,8 +73,8 @@ SpaceMouse 6 axes  (translation: command.translation_gain m/s at full deflection
        teleop      action8 = [served7, gripper]                   (no policy)
        autonomous  action8 = policy.select_action(batch)          (no command)
        fc/frs/mars* command = served7 into SteeringPolicy.select_action(batch)
-  -> executed8 = sum(w_k a_k) / sum(w_k), w_k = exp(-ensemble_decay * age_k)
-       every chunk that still covers this tick contributes its time-aligned prediction
+  -> executed8 = a[index]              (receding: the installed chunk's own next step)
+     executed8 = sum(w_k a_k) / sum(w_k), w_k = exp(-ensemble_decay * age_k)  (ensemble variant)
   -> station: {arm}/joint_velocity = clip(executed8[:7], -1, 1),
               {arm}/gripper_position = clip(executed8[7], 0, 1)
 ```
@@ -133,7 +140,7 @@ examples/pi05/mars/franka/
                      the 8-vector to the station
   policy.py          pi0.5 loading, normalization-statistics install, SteeringPolicy per mode, teleop action
   source.py          the operator's device: the DeflectionSource port, the SpaceMouse and a fake
-  loop.py            the one control loop, the chunk ensemble, the per-tick trace line
+  loop.py            the one control loop, the receding/ensemble executors, the per-tick trace line
   interface.py       pure: the semantic interface's SHA-256 (SpaceMouse mapping, [command], [readout])
   cli.py             `mars-franka <command>`: argument parsing, config load, composition root
   session.py         one station, one source, one load per task checkpoint, one Loop per line
@@ -277,10 +284,11 @@ class Loop:
             states: statefiles.Recorder | None = None, on_tick: TickHook | None = None,
             initial_obs: Mapping | None = None) -> None
 ```
-- `Loop` keeps the chunks that still cover the current tick and executes their weighted mean
-  (`sum(w a) / sum(w)`, `w = exp(-ensemble_decay * age)`); each chunk records its observation tick, so
-  its time-aligned index for the tick is `t - chunk.tick`. As soon as a chunk is taken, the next compute
-  starts from the current tick's observation, so no boundary waits for the policy.
+- `Loop` executes the installed chunk from index 0 for `n_action_steps` ticks, scheduling the next
+  compute `d_est` ticks before exhaustion and joining it at exhaustion if it is late (a pause, warned
+  once). With `execution = "ensemble"` it instead keeps every chunk that covers the tick and executes
+  their weighted mean; each chunk records its observation tick, so its time-aligned index is
+  `t - chunk.tick`.
 - The command is read **once per chunk**, at the observation that chunk is computed from, and **every
   tick** in teleop; the steering core reads the batch's command only when its queue is empty, so a
   per-tick read would change nothing. The whole served command — IK at the chunk's pose, the
@@ -292,9 +300,10 @@ class Loop:
   episode, applies `gain = 1/||F7||2` (`auto`) and `sigma = readout.noise * action_std[:7]`, and redraws a
   per-trial `random` family (F7, gain and the `mars-f` adapter matrix) at every episode. It prints the resolved
   corruption, `q0`, `F7` and gain once, when it first resolves them.
-- No sleeps, no counters of station ticks. `trace` prints one line per tick: tick, mode, the newest
-  covering chunk's command, the ensemble action, the joint positions before it, and the operator's
-  gripper bit (a dash in the shared modes, where the gripper is the policy's).
+- No sleeps, no counters of station ticks. `trace` prints one line per tick: tick, mode, the executing
+chunk's command (the newest covering one in the ensemble variant), its own step (or the ensemble mean),
+the joint positions before it, and the operator's gripper bit (a dash in the shared modes, where the
+gripper is the policy's).
 
 ### `cli.py`
 
@@ -390,7 +399,8 @@ These were checked against `lerobot/pi05_droid`'s `config.json`, the cached pre/
 [cameras]   exterior = "observation/exterior_image_1_left" ; wrist = "observation/wrist_image_left"
             # third: absent = omit the third image key
 [policy]    path = "lerobot/pi05_droid" ; stats = "assets/droid/norm_stats.json" ; device = "cuda"
-            n_action_steps = 15 ; ensemble_decay = 0.1 ; dtype = "bfloat16"
+            n_action_steps = 8 ; execution = "receding" ; ensemble_decay = 0.1  # decay: ensemble only
+            dtype = "bfloat16"
 [command]   translation_gain = 0.6 ; rotation_gain = 1.0 ; twist_length = 0.2
             deadband = 0.0 ; gain = "auto"
             q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]   # the probe's reset pose
@@ -399,8 +409,8 @@ These were checked against `lerobot/pi05_droid`'s `config.json`, the cached pre/
             # --corrupted` asks for a whole block). Every condition is clean by default: the built-in
             # defaults are that neutral off state (corruption off, noise 0.0, seed 0), and a variant
             # file overrides the corrupted values or writes "none" to clear one.
-[steering]  n_reversal_steps = 10 ; pinned_steps = 15
-[modes.fc]      mode = "flow_control" ; tau = 8 ; lam = 1 ; ic_gain = "action"
+[steering]  n_reversal_steps = 10 ; pinned_steps = 8   # 15 in the ensemble variant
+[modes.fc]      mode = "flow_control" ; tau = 15 ; lam = 2 ; ic_gain = "action"  # paper: 8 / 1
 [modes.frs]     mode = "frs"
 [modes.mars-f]  mode = "frs" ; adapter_matrix = "corruption"     # or "corruption_inverse" or 7x7 rows
 [modes.mars-u]  mode = "frs" ; adapter_user = "assets/user/<condition>/user.pt"
@@ -413,11 +423,13 @@ These were checked against `lerobot/pi05_droid`'s `config.json`, the cached pre/
              # sign is strictly +1/-1; gain is the per-channel sensitivity, applied after the sign
              # tare subtracts the rest six-vector, or reads a silent-at-rest node as a zero offset
 ```
-Unknown keys are rejected. Values are the method's own defaults unless the file sets them: FC's `tau=8`
-and `lam=1` are Kao et al.'s DROID numbers (flow-steering's constants), and `ic_gain = "action"` writes
-`(command - mean) / std` (a numeric gain is in the noise prior's sigma, not action units); FRS's
-`n_reversal_steps=10` is the full reversal and `pinned_steps=15` the executed prefix, the whole chunk
-(Tang et al.'s 8/10 ratio was the old 8-action synchronous path's). The `[command]` gains are the
+Unknown keys are rejected. Values are the method's own defaults unless the file sets them: FC's
+`tau=15` and `lam=2` are the 2026-12-04 manual-session values (whole-checkpoint-chunk tau, the initial
+condition re-written after the first Euler step), with Kao et al.'s `tau=8`, `lam=1` as the paper
+baseline, and `ic_gain = "action"` writes `(command - mean) / std` (a numeric gain is in the noise
+prior's sigma, not action units); FRS's `n_reversal_steps=10` is the full reversal and `pinned_steps=8`
+the executed prefix, the whole receding chunk (15 in the ensemble variant; Tang et al.'s 8/10 ratio was
+the old 8-action synchronous path's). The `[command]` gains are the
 2026-11-30 calibration: the experiment's interface, not comfort settings (see "The interface is three
 layers"). The `[readout]` values are the corrupted condition's, not a default: they apply only under
 `--corrupted`.
@@ -471,7 +483,7 @@ and leaves the gripper (dim 7) and the padding to the policy.
 | A3 config + bridge | `examples/.../config.py`, `bridge.py`, `tests/.../test_config.py`, `test_bridge.py` | config parses the schema from a TOML written in the test, rejects unknown keys, and has neutral defaults; Jacobian agrees with a finite difference of `flange_pose` and with a pinned DROID-reset pose; `lift_inverse(F) @ F == I` for the three families; the three matrix specs equal `readout.matrix_spec`'s; IK round-trips a small twist; readout clips and seeds |
 | A4 station | `examples/.../station.py`, `tests/.../test_station.py` | fake station round-trip; `observation_batch` keys/shapes/dtypes and the 32-wide state padding; `served_action` clips the 8-vector continuously; threepio never imported at module level |
 | A5 policy | `examples/.../policy.py`, `tests/.../test_policy.py` | `install_stats` on the real `norm_stats.json` installs 32-wide `q01`/`q99` for `action` and `observation.state` on the right steps and returns the 8-wide action mean/std; a real `NormalizerProcessorStep`/`UnnormalizerProcessorStep` round-trip an 8-wide action through them; the full end-to-end pipeline test is skipped when the gated PaliGemma tokenizer is not cached (it runs on chopper) |
-| A6 integration | `examples/.../loop.py`, `cli.py`, `probe.py`, `configs/franka.toml`, `README.md`, `src/lerobot/scripts/mars_franka.py`, `pyproject.toml` | loop drives a fake station and a fake sampler with exactly one `step` per action and no sleeps; the ensemble weights the covering chunks by `exp(-decay * age)` and normalises them; every command and every mode reaches the right composition; `--dry-run` runs offline |
+| A6 integration | `examples/.../loop.py`, `cli.py`, `probe.py`, `configs/franka.toml`, `README.md`, `src/lerobot/scripts/mars_franka.py`, `pyproject.toml` | loop drives a fake station and a fake sampler with exactly one `step` per action and no sleeps; the receding executor runs each chunk from index 0 and schedules the next compute before exhaustion, and the ensemble variant weights the covering chunks by `exp(-decay * age)`; every command and every mode reaches the right composition; `--dry-run` runs offline |
 
 ## Verification gates
 
@@ -488,8 +500,9 @@ and leaves the gripper (dim 7) and the padding to the policy.
 
 ## Decisions record
 
-1. artoo owns the clock: one action per `step`, a fixed 15 Hz grid, no sleeps, and the loop executes the
-   temporal ensemble of the chunks that cover the tick so no boundary waits for a compute.
+1. artoo owns the clock: one action per `step`, a fixed 15 Hz grid, no sleeps, and the loop executes a
+   receding horizon (8 of the checkpoint's 15 actions from index 0, re-inferred before exhaustion) so a
+   boundary does not wait for a compute; the temporal ensemble is the opt-in variant.
 2. The command is 7 joint velocities in action units (IK of a 6-D twist); the gripper is the policy's in
    shared modes and the button's in teleop.
 3. Corruption is applied in command space and lifted once through `J(q0)` to a fixed invertible 7x7, so
@@ -700,13 +713,14 @@ may not restore the scene.
 
 **Per-tick record (the loop's hook).** `Loop.run(..., on_tick=callback)` calls
 `callback(tick, action8, plan8 | None, served7 | None, q7)` once per control step, before `station.step`. `action8`
-is the ensemble the station receives; `plan8` and `served7` come from the **newest** chunk that covers the tick
-(`Bundle.plan8` and that chunk's command), unnormalized for `plan8`, or None under teleop and autonomous as
-before. Nothing else in the loop changes. The study writes those rows to
+is the action the station receives -- the installed chunk's own step by default, the ensemble mean in the
+variant; `plan8` and `served7` come from that chunk's step and command (the **newest** covering chunk in the
+ensemble variant), unnormalized for `plan8`, or None under teleop and autonomous as before. Nothing else in the loop changes. The study writes those rows to
 `<out>/<run>/trials/<arm>-<pair>.npz` (`executed` (T,8), `plan` (T,8), `served` (T,7), `q` (T,7)).
 
-**Authority.** Per step, with `a` the ensemble the station received, `p` the newest covering chunk's
-policy step and `r` that chunk's served command, all in action units:
+**Authority.** Per step, with `a` the action the station received (the executing chunk's own step by
+default, the ensemble mean in the variant), `p` that chunk's policy step for the executed index (the
+newest covering chunk's in the variant) and `r` its served command, all in action units:
 `authority = clip(<a - p, r - p> / ||r - p||^2, 0, 1)` on the steps where the command is above the deadband
 (0 where it is idle). With the shipped `deadband = 0.0` nothing is idle: the noise makes the command nonzero
 at rest, so the engaged fraction is near 1 and the metric includes that contribution. Phase A's command is

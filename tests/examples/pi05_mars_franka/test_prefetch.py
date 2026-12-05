@@ -105,13 +105,22 @@ def test_ensemble_decay_is_a_finite_non_negative_number_defaulting_to_a_tenth(tm
             load_config(path)
 
 
-def test_the_shipped_config_is_one_file_with_the_checkpoints_chunk():
-    """There is no async variant any more: the shipped config is the study's, with the checkpoint's
-    15-action chunk and the ensemble it feeds."""
+def test_the_shipped_config_is_the_m3_receding_horizon_and_the_variant_is_the_ensemble():
+    """The default executes 8 of the checkpoint's 15 actions from index 0; the opt-in variant is the
+    same study config with the 15-action temporal ensemble it replaces."""
     example = Path(__file__).resolve().parents[3] / "examples" / "pi05" / "mars" / "franka"
     shipped = load_config(example / "configs" / "franka.toml")
+    ensemble = load_config(example / "configs" / "franka-ensemble.toml")
 
-    assert (shipped.policy.n_action_steps, shipped.steering.pinned_steps) == (15, 15)
+    assert (shipped.policy.execution, shipped.policy.n_action_steps) == ("receding", 8)
+    assert shipped.steering.pinned_steps == 8
     assert shipped.policy.ensemble_decay == 0.1
-    assert all(mode.pinned_steps == 15 for mode in shipped.modes.values())  # inherited [steering]
+    assert all(mode.pinned_steps == 8 for mode in shipped.modes.values())  # inherited [steering]
+    assert (ensemble.policy.execution, ensemble.policy.n_action_steps) == ("ensemble", 15)
+    assert ensemble.steering.pinned_steps == 15
+    assert all(mode.pinned_steps == 15 for mode in ensemble.modes.values())
+    # everything but the executor keys is the shipped config
+    assert (ensemble.station, ensemble.cameras) == (shipped.station, shipped.cameras)
+    assert (ensemble.command, ensemble.readout) == (shipped.command, shipped.readout)
+    assert (ensemble.study, sorted(ensemble.modes)) == (shipped.study, sorted(shipped.modes))
     assert not (example / "configs" / "franka-async.toml").exists()

@@ -20,27 +20,27 @@ transfer) is the expensive half of a chunk, and the policies read a batch only w
 queue is empty. Teleop has no bundle and never builds a batch. The operator's device port lives in
 ``source.py`` (``DeflectionSource`` and its two adapters); this module only consumes it.
 
-The shared modes are *real-time chunked*. A ``prefetch.Prefetcher`` worker computes a chunk while the
-control thread keeps sending, and every tick executes the exponential temporal ensemble of every chunk
-that still covers it: ``w(k) = exp(-ensemble_decay * k)`` with ``k = tick - chunk.tick`` the age,
-``a_t = sum(w a) / sum(w)`` over chunks with ``0 <= k < L``, and a chunk is dropped at ``k = L``.
-``ensemble_decay = 0`` is the uniform mean. There is no schedule and no estimate of the compute time:
-the first chunk is computed synchronously at tick 0 (there is nothing else to execute); from tick 1
-exactly one worker is kept busy, and when a ready chunk is taken the next compute starts at once from
-the *current* tick's observation and command. A chunk is therefore installed at the tick it becomes
-ready, with whatever age the compute gave it, and a slow compute only leaves fewer chunks covering the
-tick -- the station gets one action every tick with no pause and no catch-up burst. If no chunk covers
-the tick at all (a compute overran a whole chunk) the loop re-sends the last executed action and warns
-once per episode.
+The policy executor is the config's ``[policy] execution``. ``"receding"`` (the default) executes the
+installed chunk from index 0, sequentially, for ``n_action_steps`` actions -- the M3/DROID receding
+horizon: run the first 8 of the checkpoint's 15-step plan, then re-infer. The next compute starts
+``d_est = ceil(seconds / period) + 1`` cycles before the chunk is exhausted (the previous chunk's
+measured compute time, refreshed per chunk), and the new chunk is installed at exhaustion at index 0
+again; if it is not ready the take joins and the tick pauses (one warning per episode). No blending:
+every tick is one chunk's own prediction for that tick. ``"ensemble"`` is the opt-in variant: a chunk
+is installed as soon as it is ready and every tick executes the exponential temporal ensemble
+``w(k) = exp(-ensemble_decay * k)`` with ``k = tick - chunk.tick`` the age, ``a_t = sum(w a) / sum(w)``
+over chunks with ``0 <= k < L``; a chunk is dropped at ``k = L`` and ``ensemble_decay = 0`` is the
+uniform mean. The ensemble never restarts a fresh plan at index 0 -- a plan's later steps are only
+reached through an older chunk's weight -- which is why receding is the default.
 
-The tick's ``plan`` and ``served`` are the *newest covering* chunk's (``plans[k]``, ``command7``), so
-the study's authority still measures the executed action against a real plan/command pair; the executed
-action itself is the ensemble, not one chunk's action. A non-first chunk's index-0 action is never
-executed: by the time the chunk is ready its observation is at least one tick old. That is the one-tick
-latency of any chunked policy, not a bug; the ensemble is what makes the stale predictions usable
-instead of discarded. The readout is drawn once per chunk, so the ensemble averages several noise
-draws: the per-step effective sigma is ``sigma * sqrt(sum w^2) / sum w`` (~0.6x for three chunks at
-``ensemble_decay = 0.1``).
+In the receding mode the tick's ``plan`` and ``served`` are the executing chunk's own ``plans[index]``
+and ``command7``, so the study's authority measures the executed action against the plan it came from;
+the executed action is the chunk's own step, never a blend. In the ensemble mode they are the *newest
+covering* chunk's (``plans[k]``, ``command7``) and the executed action is the mean, not one chunk's
+action; a non-first chunk's index-0 action is never executed there, because by the time it is ready
+its observation is at least one tick old. The readout is drawn once per chunk, so the ensemble
+averages several noise draws: the per-step effective sigma is ``sigma * sqrt(sum w^2) / sum w``
+(~0.6x for three chunks at ``ensemble_decay = 0.1``).
 
 A chunk's start is also where a ``statefiles.Recorder`` gets its rows when one is passed to
 ``run``: once per compute in every mode, teleop included -- at tick 0 or at a
@@ -143,7 +143,15 @@ class Loop:
 
         self._arm = station.arm
         self._n_action_steps = int(config.policy.n_action_steps)
+        self._execution = str(config.policy.execution)
+        if self._execution not in ("receding", "ensemble"):
+            raise ValueError(
+                f"[policy] execution: expected 'receding' or 'ensemble', got {self._execution!r}"
+            )
         self._ensemble_decay = float(config.policy.ensemble_decay)
+        # one station cycle: the receding schedule's d_est is measured in these
+        rate = getattr(getattr(station, "manifest", None), "control_rate", config.station.rate)
+        self._period = 1.0 / float(rate)
         self._length = float(config.command.twist_length)
         self._cameras = _cameras(config.cameras)
         self._noise_rng = np.random.default_rng(int(config.readout.seed))
@@ -156,7 +164,11 @@ class Loop:
         self._readout: Readout | None = None  # the episode's readout in force
         self._held_served: NDArray | None = None  # teleop's command in force (one per tick)
         self._held_deflection: NDArray | None = None  # the deflection that command came from
-        self._chunks: list[Chunk] = []  # the covering chunks, oldest first: the ensemble's terms
+        self._chunks: list[Chunk] = []  # ensemble: the covering chunks, oldest first
+        self._chunk: Chunk | None = None  # receding: the installed chunk being executed
+        self._chunk_index = 0  # receding: the next action of the installed chunk
+        self._next_prefetch_tick: int | None = None  # receding: when the next compute starts
+        self._warned_overrun = False  # receding: a take has already joined a late compute this episode
         self._last_action: NDArray | None = None  # the coverage fallback's held action
         self._last_plan: NDArray | None = None  # ... and the plan it was reported with
         self._last_served: NDArray | None = None  # ... and the command it was reported with
@@ -185,10 +197,10 @@ class Loop:
         appended at every chunk's start (``_record``), in every mode. The loop never saves it -- the
         CLI does -- so an interrupted run writes no partial file.
         ``on_tick`` is the study's per-tick hook, called once per control step before ``station.step``
-        as ``on_tick(tick, action8, plan8, served7, q7)``: the action being sent (the ensemble in the
-        shared modes), the newest covering chunk's own step for it (``Chunk.plans``; None under
-        teleop), its served command (None under autonomous) and the observation's joint positions the
-        action was computed from. The caller closes the station.
+        as ``on_tick(tick, action8, plan8, served7, q7)``: the action being sent (the executing chunk's
+        own step in receding mode, the ensemble mean in the ensemble variant), that chunk's own plan
+        step for it (``Chunk.plans``; None under teleop), its served command (None under autonomous)
+        and the observation's joint positions the action was computed from. The caller closes the station.
 
         ``initial_obs`` starts the episode from the caller's observation instead of calling
         ``station.reset()``: the study resets once, digests that observation for its pairing key and
@@ -232,6 +244,10 @@ class Loop:
         self._held_served = None
         self._held_deflection = None
         self._chunks = []
+        self._chunk = None
+        self._chunk_index = 0
+        self._next_prefetch_tick = None
+        self._warned_overrun = False
         self._last_action = None
         self._last_plan = None
         self._last_served = None
@@ -256,8 +272,8 @@ class Loop:
         """One control step: the command, the action; the station's next observation is the caller's.
 
         With a bundle the step is ``_prefetch_tick``'s -- the shared modes always carry one, so the
-        policy path is always real-time chunked. Teleop has no bundle: the operator's whole chain runs
-        every tick and its action is the served command plus the gripper.
+        policy path is always chunked, by the config's executor. Teleop has no bundle: the operator's
+        whole chain runs every tick and its action is the served command plus the gripper.
 
         A recorder, when the caller passed one, is called once per chunk at the chunk's start with the
         *pre-action* state it was computed from: the raw batch before the pre-processor, the start
@@ -286,16 +302,9 @@ class Loop:
     # ------------------------------------------------------------ the chunked path
 
     def _prefetch_tick(self, obs: dict[str, NDArray], *, prompt: str, tick: int, trace: bool) -> NDArray:
-        """One control step in the shared modes: the ensemble's action and the worker's next start.
-
-        Tick 0 computes the episode's first chunk synchronously (there is nothing else to execute).
-        From tick 1 on the loop takes a chunk the worker has finished -- it polls ``pending and not
-        running`` and never blocks on a compute -- and immediately starts the next one from *this*
-        tick's observation and command; a take is the only place a worker's chunk is installed. The action is
-        the ``_ensemble`` of every chunk whose age still covers the tick; the plan and the served
-        command reported for it are the newest covering chunk's. A tick nothing covers repeats the
-        last executed action (``_hold``).
-        """
+        """One control step in the shared modes: the configured executor's action for this tick."""
+        if self._execution == "receding":
+            return self._receding_tick(obs, prompt=prompt, tick=tick, trace=trace)
         if tick == 0:
             self._install(self._compute_chunk(obs, prompt=prompt, tick=tick))
         elif self._prefetcher.pending and not self._prefetcher.running:
@@ -314,6 +323,74 @@ class Loop:
         if self._on_tick is not None:
             self._on_tick(tick, action, plan, served, bridge.nominal_pose(obs, self._arm))
         return action
+
+    # ------------------------------------------------------------ the receding path
+
+    def _receding_tick(self, obs: dict[str, NDArray], *, prompt: str, tick: int, trace: bool) -> NDArray:
+        """One control step in the receding-horizon mode: the installed chunk's own next step.
+
+        Tick 0 computes the episode's first chunk synchronously. A chunk is executed sequentially from
+        index 0 for its ``n_action_steps`` actions; the next compute starts ``d_est`` cycles before it
+        is exhausted and is installed at the exhaustion tick, at index 0 again. The take joins, so a
+        compute that is not ready pauses this tick; no blending and no held action.
+        """
+        if tick == 0:
+            self._install_receding(self._compute_chunk(obs, prompt=prompt, tick=tick), tick)
+        else:
+            if self._next_prefetch_tick == tick:
+                self._start_prefetch(obs, prompt=prompt, tick=tick)
+                self._next_prefetch_tick = None
+            if self._chunk is None or self._chunk_index >= len(self._chunk.actions):
+                self._install_receding(self._take_or_compute(obs, prompt=prompt, tick=tick), tick)
+        chunk = self._chunk
+        index = self._chunk_index
+        self._chunk_index = index + 1
+        action = chunk.actions[index]
+        plan = chunk.plans[index]
+        served = chunk.command7
+        if trace:
+            self._trace(tick, served, action, obs)
+        if self._on_tick is not None:
+            self._on_tick(tick, action, plan, served, bridge.nominal_pose(obs, self._arm))
+        return action
+
+    def _take_or_compute(self, obs: dict[str, NDArray], *, prompt: str, tick: int) -> Chunk:
+        """The chunk that replaces an exhausted one: the worker's, joining it if it is still running.
+
+        The schedule starts the compute ``d_est`` cycles before exhaustion, so a take normally finds a
+        ready chunk; a compute that ran longer than its previous estimate is joined here (the tick
+        pauses) and the episode says so once. Without a pending worker (a one-tick chunk, where the
+        schedule cannot start before exhaustion) the chunk is computed on the control thread.
+        """
+        if not self._prefetcher.pending:
+            return self._compute_chunk(obs, prompt=prompt, tick=tick)
+        if self._prefetcher.running:
+            self._warn_overrun(tick)
+        return self._prefetcher.take()
+
+    def _install_receding(self, chunk: Chunk, install_tick: int) -> None:
+        """Make ``chunk`` the one executing from ``install_tick`` at index 0 and schedule the next one.
+
+        ``d_est`` is the old schedule's estimate: this chunk's compute in whole cycles, rounded up,
+        plus one of slack. The next compute starts ``d_est`` cycles before exhaustion -- but never
+        before the chunk's own second tick -- so it is ready when this one runs out.
+        """
+        self._chunk = chunk
+        self._chunk_index = 0
+        steps = len(chunk.actions)
+        start = install_tick + steps - (_cycles(chunk.seconds, self._period) + 1)
+        self._next_prefetch_tick = min(max(start, install_tick + 1), install_tick + steps - 1)
+
+    def _warn_overrun(self, tick: int) -> None:
+        """Say once per episode that exhaustion waited for the compute (a pause, not a hold)."""
+        if self._warned_overrun:
+            return
+        self._warned_overrun = True
+        print(
+            f"loop: the next chunk was not ready at tick {tick}: the tick waits for the compute "
+            "(a pause; raise n_action_steps or shorten the compute)",
+            flush=True,
+        )
 
     def _ensemble(self, tick: int) -> tuple[NDArray | None, NDArray | None, NDArray | None]:
         """The tick's action and its newest covering chunk's plan and command; None if none covers.
@@ -358,11 +435,12 @@ class Loop:
         return self._last_action.copy(), self._last_plan, self._last_served
 
     def _compute_chunk(self, obs: dict[str, NDArray], *, prompt: str, tick: int) -> Chunk:
-        """One chunk on the control thread: the episode's first.
+        """One chunk on the control thread: the episode's first, or the receding fallback.
 
         The command is read and the recorder row appended here, at the observation the chunk is
         computed from, then ``prepare`` once and ``act`` ``L`` times. The returned ``seconds`` measure
-        that compute alone (diagnostic only: nothing schedules from them any more).
+        that compute alone: the receding executor schedules the next compute from them
+        (``d_est = ceil(seconds / period) + 1``).
         """
         raw_batch = self._raw_batch(obs, prompt)
         deflection, command7 = self._chunk_command(obs)
@@ -385,9 +463,9 @@ class Loop:
     def _start_prefetch(self, obs: dict[str, NDArray], *, prompt: str, tick: int) -> None:
         """Capture this tick's observation and command and hand them to the worker.
 
-        Called at tick 1 and at every take, so the compute always starts from the observation the loop
-        is acting on now: this is where the recorder row and the command read belong. The chunk that
-        results is installed when the worker finishes, at whatever age the compute gave it.
+        Receding calls this ``d_est`` cycles before the installed chunk is exhausted; ensemble calls it
+        at every take and at tick 1. Either way the compute starts from the observation the loop is
+        acting on at that tick, and this is where the recorder row and the command read belong.
         """
         raw_batch = self._raw_batch(obs, prompt)
         deflection, command7 = self._chunk_command(obs)
@@ -547,8 +625,9 @@ class Loop:
     def _trace(self, tick: int, served: NDArray | None, action: NDArray, obs: dict[str, NDArray]) -> None:
         """One flushed line: tick, mode, the served command, the action, the state before it, gripper.
 
-        The gripper column is the operator's button only in teleop; in the shared modes the gripper is
-        the policy's, so the column is ``-`` rather than a button state nobody acts on.
+        The action is the chunk's own step in receding mode or the ensemble mean in the ensemble
+        variant. The gripper column is the operator's button only in teleop; in the shared modes the
+        gripper is the policy's, so the column is ``-`` rather than a button state nobody acts on.
         """
         command = "policy" if served is None else " ".join(f"{value:+.3f}" for value in served)
         executed = " ".join(f"{value:+.3f}" for value in action)
@@ -608,6 +687,11 @@ def _validate(
 def _cameras(cameras: Any) -> dict[str, str | None]:
     """The station's camera roles from the config's ``[cameras]`` section (third may be absent)."""
     return {"exterior": cameras.exterior, "wrist": cameras.wrist, "third": cameras.third}
+
+
+def _cycles(seconds: float, period: float) -> int:
+    """A compute's wall time in whole station cycles, rounded up: how many ticks it consumes."""
+    return int(math.ceil(seconds / period))
 
 
 def _twist(deflection: NDArray, command: Any) -> NDArray:

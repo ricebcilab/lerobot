@@ -1,14 +1,13 @@
-"""The chunk prefetcher: one worker thread computing the next chunk while the loop executes an ensemble.
+"""The chunk prefetcher: one worker thread computing the next chunk while the loop executes the current one.
 
 The shared modes never compute on the control thread: ``Prefetcher`` moves a chunk's
-``Bundle.prepare``/``Bundle.act`` to one daemon worker, and the loop keeps sending one action per
-tick -- the exponential temporal ensemble of every chunk that still covers it. The loop hands over the
-raw batch, the command and the observation's tick; the worker returns the finished chunk; the loop
-takes it as soon as it sees ``pending and not running`` and starts the next compute from the tick it
-is acting on now. There is no schedule and no estimate of the compute time: a chunk's age at install
-is whatever the compute took. The bundle belongs to the worker from ``start`` to ``take`` (or
-``close``); the main thread only reads the returned lists, so no call into the policy ever overlaps
-another.
+``Bundle.prepare``/``Bundle.act`` to one daemon worker while the loop keeps sending one action per
+tick. The receding executor starts it ``d_est`` cycles before the installed chunk is exhausted and
+takes the result at exhaustion; the ensemble variant takes it as soon as it is ready. Either way the
+loop hands over the raw batch, the command and the observation's tick, and the worker returns the
+finished chunk with its measured cost. The bundle belongs to the worker from ``start`` to ``take``
+(or ``close``); the main thread only reads the returned lists, so no call into the policy ever
+overlaps another.
 
 ``Chunk.tick`` is the observation tick the chunk was computed from, so the loop can read the chunk's
 prediction for tick ``t`` at index ``t - Chunk.tick`` and weight it by that age. ``Chunk.seconds`` is
