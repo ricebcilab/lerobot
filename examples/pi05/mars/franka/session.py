@@ -22,11 +22,15 @@ instant; a teleop-only session pays that one load. A failed preload is one stder
 prompt still up: the lazy path retries on the first policy command, and ``teleop`` still runs. An arm
 whose table names a task checkpoint loads its own bundle on first use.
 
-A trial is exactly one :class:`loop.Loop` run, which resets the station at the start; ``--steps`` caps
-it, and without it the run lasts until the operator stops it. A ``reset`` line homes the arm at the
-prompt and prints the pose it returned. The first Ctrl-C inside a trial asks the loop to stop at the
-next tick: the station call in flight finishes and reads its observation, so the trial ends normally,
-prints its step count and the connection stays up. A second Ctrl-C aborts the call, which can leave an
+A trial composes its arm, resets the station once under the graceful Ctrl-C handler, prints
+``session: <line>: ready`` (every trial, cached or new) once the arm is homed, and runs one
+:class:`loop.Loop` from that reset observation, so the loop does not reset a second time; ``--steps``
+caps it, and without it the run lasts until the operator stops it. A first Ctrl-C during that reset
+finishes it and skips the trial with one line; a client error during it takes the reopen path and
+prints no ready. A ``reset`` line homes the arm at the prompt and prints the pose it returned. The
+first Ctrl-C inside a trial asks the loop to stop at the next tick: the station call in flight
+finishes and reads its observation, so the trial ends normally, prints its step count and the
+connection stays up. A second Ctrl-C aborts the call, which can leave an
 unread observation on the threepio connection, so that path closes and reopens the station. Ctrl-C at
 the prompt is a blank line; the first Ctrl-C during a ``reset`` lets the reset finish and prints the
 pose, and a second one takes the reopen path. EOF or ``quit``/``q`` exits 0 and closes the station and
@@ -326,16 +330,18 @@ class _Session:
             print(f"session: reset: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
     def _trial(self, command: str, rest: str) -> None:
-        """One typed line as one trial: compose it (once), run one loop over it, report its steps.
+        """One typed line as one trial: compose, reset, say ready, run one loop, report its steps.
 
         A line that names a bad flag, or a command that fails to compose (a missing mode table, a
         missing checkpoint, a checkpoint config draccus cannot decode), is one stderr line and the
-        prompt again: the session may already hold a loaded model, so a bad line must not end it. A
-        fault from ``loop.run`` still surfaces, and a client error from it (a rejected action closes
-        artoo's session) is one line, a reopen and the prompt again. A line's own ``--steps`` caps this
-        trial; otherwise the session's cap applies. The first Ctrl-C sets the loop's ``stop`` predicate
-        and the trial ends normally after the in-flight tick; only the second Ctrl-C raises, and that
-        one reopens the station.
+        prompt again: the session may already hold a loaded model, so a bad line must not end it. The
+        trial then resets the station once (``_trial_reset``), prints ``session: <line>: ready`` -- so
+        ready means the arm is homed, not merely composed -- and hands that observation to
+        ``loop.run(initial_obs=...)``. A fault from ``loop.run`` still surfaces, and a client error
+        from it (a rejected action closes artoo's session) is one line, a reopen and the prompt again.
+        A line's own ``--steps`` caps this trial; otherwise the session's cap applies. The first
+        Ctrl-C sets the loop's ``stop`` predicate and the trial ends normally after the in-flight tick;
+        only the second Ctrl-C raises, and that one reopens the station.
         """
         try:
             self._known(command)
@@ -347,6 +353,10 @@ class _Session:
         except Exception as error:
             print(f"session: {command}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
             return
+        observation = self._trial_reset(typed)
+        if observation is None:
+            return
+        print(f"session: {typed.typed()}: ready", flush=True)
         steps = _Steps()
         flag = _StopSignal()
         max_steps = typed.steps if typed.steps is not None else self.options.steps
@@ -366,6 +376,7 @@ class _Session:
                     max_steps=max_steps,
                     trace=self.options.trace or self.options.dry_run,
                     on_tick=steps,
+                    initial_obs=observation,
                     stop=flag,
                 )
         except KeyboardInterrupt:
@@ -378,6 +389,33 @@ class _Session:
             self._reopen_station()
         else:
             _report(typed.typed(), steps.count, stopped=flag.requested)
+
+    def _trial_reset(self, typed: _TypedArm) -> dict[str, Any] | None:
+        """The trial's one reset, under a graceful Ctrl-C; ``None`` when the trial must be skipped.
+
+        The reset finishes under the first Ctrl-C (the handler only sets the flag), so its observation
+        is read and the connection stays aligned; the trial is then skipped with one line. A second
+        Ctrl-C raises out of the call and can desync it, so that path reopens. A client error takes the
+        existing one-line reopen path and prints no ready; a non-client exception propagates.
+        """
+        flag = _StopSignal()
+        try:
+            with _stop_signals(flag):
+                observation = self.station.reset()
+        except KeyboardInterrupt:
+            print(f"session: {typed.typed()}: reset interrupted; trial skipped", flush=True)
+            self._reopen_station()
+            return None
+        except Exception as error:
+            if not station.is_client_error(error):
+                raise
+            print(f"session: {typed.typed()}: {error}", file=sys.stderr, flush=True)
+            self._reopen_station()
+            return None
+        if flag.requested:
+            print(f"session: {typed.typed()}: reset interrupted; trial skipped", flush=True)
+            return None
+        return observation
 
     REOPEN_ATTEMPTS = 3
     """How many times a reopen is tried: artoo may not have released the old session yet (SessionBusy)."""
@@ -417,7 +455,10 @@ class _Session:
             self.station.close()
 
     def _arm(self, typed: _TypedArm) -> cli.Arm:
-        """The typed arm, composed on first use and cached: later trials reuse bundle and steering."""
+        """The typed arm, composed on first use and cached: later trials reuse bundle and steering.
+
+        This prints nothing: ``ready`` is the trial's line, printed after its reset has homed the arm.
+        """
         key = typed.cache_key()
         if key not in self.arms:
             bundle = None if typed.command == "teleop" else self._bundle(typed.command)
@@ -429,7 +470,6 @@ class _Session:
                 corrupted=typed.corrupted,
                 bundle=bundle,
             )
-            print(f"session: {typed.typed()}: ready", flush=True)
         return self.arms[key]
 
     def _known(self, command: str) -> None:

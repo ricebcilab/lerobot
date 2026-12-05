@@ -325,7 +325,8 @@ station and the source once and loads the no-checkpoint base bundle before the p
 (`load_bundle: loading ...`, then `session: base policy ready`), so a teleop-only session pays that one
 load and the first policy command is instant; an arm whose table names a task checkpoint still loads
 its own bundle on first use. It composes each typed arm through `cli.compose_arm` lazily and caches it,
-runs one `Loop` per line, and prints `session: <arm>: ready` when an arm is first composed. A steered
+runs one `Loop` per line, and prints `session: <arm>: ready` after that trial's reset has homed the
+arm (every trial, cached or new). A steered
 arm's bundle is the shared bundle's `detached()`: one loaded policy per task checkpoint, with each
 arm's own steering policy and plan. Every line runs the clean readout unless it says `--corrupted` or
 `session --corrupted` is its default; a line's flag is or-ed with the session's, so `frs` and

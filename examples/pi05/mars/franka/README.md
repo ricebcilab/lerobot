@@ -352,8 +352,8 @@ nothing. `--steps N` caps every trial, and a line may carry its own `--steps N` 
 before the prompt -- `load_bundle: loading <checkpoint> on <device> (the phase times follow)`, then `session: base
 policy ready` -- so the first policy command is instant; a teleop-only session pays that one load. An
 arm that names a task checkpoint (`mars-t`, `mars`, a `[modes.*]` table with `adapter_task`) still loads
-its own bundle on first use, and `session: <arm>: ready` says when an arm is composed. The arms are
-composed lazily, so a bad line -- an unknown command, a bad flag, a missing checkpoint, a checkpoint
+its own bundle on first use; `session: <arm>: ready` is printed once the trial's reset has homed the
+arm (every trial, cached or new). The arms are composed lazily, so a bad line -- an unknown command, a bad flag, a missing checkpoint, a checkpoint
 config that does not decode -- prints one line and leaves the session up, with the model it already
 has.
 

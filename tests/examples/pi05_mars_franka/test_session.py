@@ -744,14 +744,68 @@ def test_help_lists_reset_without_resetting_anything(tmp_path, rig, monkeypatch,
 # ---------------------------------------------------------------- one line, still alive
 
 
-def test_the_first_use_of_an_arm_prints_ready_and_later_trials_do_not(tmp_path, rig, monkeypatch, capsys):
-    """A load costs a minute: the arm says it is ready once composed, and a cached arm is silent."""
+def test_ready_prints_for_every_trial_even_a_cached_arm(tmp_path, rig, monkeypatch, capsys):
+    """A load costs a minute, but ready means the arm is homed: every trial prints it, the cached one
+    too, and the bundle is still loaded once."""
     path = _config(tmp_path)
     _operator(monkeypatch, "frs", "frs", "quit")
 
     assert _session(path, "--steps", "1") == 0
 
-    assert capsys.readouterr().out.count("session: frs: ready") == 1
+    assert capsys.readouterr().out.count("session: frs: ready") == 2
+    assert len(rig.loaded) == 1
+
+
+def test_the_trial_reset_happens_before_its_ready_line(tmp_path, rig, monkeypatch, capsys):
+    """ready is printed after the trial's one reset, which is why the loop is handed that observation:
+    the operator must not read ready while the arm is still homing."""
+    original = rig.station.reset
+
+    def marked_reset() -> dict[str, np.ndarray]:
+        print("ARM HOMING", flush=True)
+        return original()
+
+    monkeypatch.setattr(rig.station, "reset", marked_reset)
+    path = _config(tmp_path)
+    _operator(monkeypatch, "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    out = capsys.readouterr().out
+    assert out.index("ARM HOMING") < out.index("session: teleop: ready")
+    assert rig.station.resets == 1  # one reset, used by the loop as its first observation
+
+
+def test_a_first_ctrl_c_during_the_trial_reset_skips_the_trial(tmp_path, rig, monkeypatch, capsys):
+    """The reset finishes so the connection stays aligned, then the trial is skipped, not run with a
+    stale stop flag; the next trial still starts normally."""
+    rig.station.graceful_reset = True
+    path = _config(tmp_path)
+    _operator(monkeypatch, "teleop", "teleop", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    out = capsys.readouterr().out
+    assert "session: teleop: reset interrupted; trial skipped" in out
+    assert out.count("session: teleop: ready") == 1  # only the second trial
+    assert len(rig.station.actions) == 1
+    assert rig.station.resets == 2
+
+
+def test_a_client_error_during_the_trial_reset_reopens_without_ready(tmp_path, rig, monkeypatch, capsys):
+    threepio = _stub_threepio(monkeypatch)
+    error = threepio.ProtocolError("invalid_action: action target is outside the DROID joint limits")
+    rig.station.raise_in_reset = error
+    path = _config(tmp_path)
+    _operator(monkeypatch, "frs", "quit")
+
+    assert _session(path, "--steps", "1") == 0
+
+    captured = capsys.readouterr()
+    assert f"session: frs: {error}" in captured.err
+    assert "session: frs: ready" not in captured.out
+    assert "session: station reopened after the interrupted station call" in captured.out
+    assert len(rig.stations) == 2
 
 
 def test_a_command_that_fails_to_compose_prints_one_line_and_the_session_stays_up(
