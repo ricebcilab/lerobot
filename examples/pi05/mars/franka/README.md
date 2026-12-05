@@ -816,7 +816,7 @@ A variant file overrides individual keys, so a study condition is a file the rep
 | --- | --- |
 | `[station]` | `host`/`port` (`10.42.0.1:9090`), `arm` (must be the single arm the probe prints), `rate = 15.0`, `gripper = "continuous"` (`"binary"` binarizes the policy's gripper at 0.5, the M3/n-droids DROID postprocessing, for the apples-to-apples comparison) |
 | `[cameras]` | `exterior`/`wrist`/`third`: the station's camera keys (`observation/exterior_image_1_left`, `observation/wrist_image_left`). Absent `third` omits the image key, and the model fills it with a zero mask |
-| `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 8`, `execution = "receding"`, `ensemble_decay = 0.1` (ensemble variant only), `dtype = "bfloat16"`, `fast_load = true` |
+| `[policy]` | `path = "lerobot/pi05_droid"`, `stats = "assets/droid/norm_stats.json"`, `device = "cuda"`, `n_action_steps = 8`, `execution = "receding"`, `state_tokens = "all"` (`"meaningful"` is the openpi-parity prompt for a converted checkpoint: it tokenizes the 8 meaningful state dims, not the 32-wide padded tensor), `ensemble_decay = 0.1` (ensemble variant only), `dtype = "bfloat16"`, `fast_load = true` |
 | `[command]` | `translation_gain = 0.6`, `rotation_gain = 1.0`, `twist_length = 0.2`, `deadband = 0.0`, `gain = "auto"`, `q0 = [0.010, -0.629, -0.002, -2.511, -0.010, 1.906, 0.007]` |
 | `[readout]` | the corrupted condition: `corruption = {rotation_z_deg = 20}`, `noise = 0.35`, `seed = 0`. No session applies it unless it says `--corrupted`; the built-in defaults are the neutral off state (corruption off, noise 0.0) |
 | `[steering]` | `n_reversal_steps = 10`, `pinned_steps = 8` |

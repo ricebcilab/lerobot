@@ -122,6 +122,10 @@ class PolicyConfig:
     # ticks and re-infers one compute before exhaustion; "ensemble" averages every chunk still covering
     # the tick (the opt-in A/B variant).
     execution: str = "receding"
+    # The prompt's state values: "all" stringifies the normalized 32-wide state (8 meaningful dims and
+    # 24 pad zeros, today's behaviour); "meaningful" tokenizes only the meaningful width, the order
+    # openpi's pi05 transform uses (tokenize the raw state, pad the tensor afterwards).
+    state_tokens: str = "all"
     # pi0.5 only: build on the meta device and read the checkpoint straight to the GPU, instead of
     # random-initializing 3 B parameters and copying the checkpoint over them. Any failure falls back
     # to the standard load with one warning line; `false` keeps it for the A/B (the default: other
@@ -409,6 +413,16 @@ def _study_order(value: Any, where: str) -> str:
     return value
 
 
+STATE_TOKEN_MODES = ("all", "meaningful")
+"""Which state values the pi0.5 prompt carries: every padded dim, or only the meaningful ones."""
+
+
+def _state_tokens_mode(value: Any, where: str) -> str:
+    if value not in STATE_TOKEN_MODES:
+        raise ValueError(f"{where}: expected 'all' or 'meaningful', got {value!r}")
+    return value
+
+
 EXECUTION_MODES = ("receding", "ensemble")
 """How the loop executes a computed chunk: sequentially from index 0, or as a temporal ensemble."""
 
@@ -572,6 +586,7 @@ def _policy(table: Any) -> PolicyConfig:
             "fast_load": _flag,
             "ensemble_decay": _non_negative,
             "execution": _execution_mode,
+            "state_tokens": _state_tokens_mode,
         },
         "[policy]",
     )

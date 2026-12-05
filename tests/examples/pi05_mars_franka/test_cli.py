@@ -443,6 +443,7 @@ def test_the_shipped_config_is_the_study_config():
         8,
     )
     assert config.policy.execution == "receding"  # the M3/DROID receding horizon is the default
+    assert config.policy.state_tokens == "all"  # the prompt still carries the whole padded state
     assert config.policy.ensemble_decay == 0.1  # real-time chunking's temporal-ensemble decay
     assert config.policy.fast_load is True  # the study ships pi0.5's meta/direct load
     assert config.command.translation_gain == 0.6 and config.command.gain == "auto"
@@ -642,13 +643,13 @@ def test_a_bug_in_the_run_keeps_its_traceback_and_still_closes_the_devices(real_
     assert loop.kwargs["station"].closed and loop.kwargs["source"].closed
 
 
-def test_the_station_gripper_mode_flows_from_the_config_and_the_header(tmp_path, real_components, capsys):
-    """``[station] gripper`` reaches the client and the header names the effective mode."""
-    path = _write(tmp_path, '[station]\ngripper = "binary"\n')
+def test_the_station_and_policy_modes_flow_from_the_config_and_the_header(tmp_path, real_components, capsys):
+    """``[station] gripper`` reaches the client and ``[policy] state_tokens`` the header, beside it."""
+    path = _write(tmp_path, '[station]\ngripper = "binary"\n[policy]\nstate_tokens = "meaningful"\n')
     assert cli.main(["teleop", "--config", str(path), "--steps", "1"]) == 0
     loop = real_components.instances[-1]
     assert loop.kwargs["station"].init[-1] == "binary"
-    assert "at 15 Hz (gripper binary)" in capsys.readouterr().out
+    assert "at 15 Hz (gripper binary, state tokens meaningful)" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- the policy commands

@@ -319,6 +319,79 @@ def _load_processors(policy_cfg: Any, path: str) -> tuple[Any, Any]:
     )
 
 
+def _meaningful_tokenizer_class(dims: int) -> Any:
+    """The stock pi0.5 state tokenizer with ``state[..., :dims]`` in place of the whole state.
+
+    openpi's pi05 transform tokenizes the *raw* DROID state (7 joints + gripper) before
+    ``PadStatesAndActions`` pads the tensor to 32; this example's normalized state is already 32 wide,
+    so the stock step stringifies the 24 pad zeros too. The subclass changes only the tensor the prompt
+    is built from -- the normalizer, the policy's 32-wide state feature and every other step are
+    untouched. The lerobot import is here, not at module level: ``--dry-run`` must stay torch-free.
+    """
+    from lerobot.policies.pi05.processor_pi05 import Pi05PrepareStateTokenizerProcessorStep
+    from lerobot.types import TransitionKey
+    from lerobot.utils.constants import OBS_STATE
+
+    class _MeaningfulStateTokenizer(Pi05PrepareStateTokenizerProcessorStep):
+        """The stock tokenizer over the first ``dims`` state values."""
+
+        def __call__(self, transition: Any) -> Any:
+            transition = transition.copy()
+            observation = dict(transition.get(TransitionKey.OBSERVATION, {}))
+            state = observation.get(OBS_STATE)
+            if state is not None:
+                observation[OBS_STATE] = state[..., :dims]
+                transition[TransitionKey.OBSERVATION] = observation
+            return super().__call__(transition)
+
+    return _MeaningfulStateTokenizer
+
+
+def _use_meaningful_state(preprocessor: Any, dims: int = STATION_DIMS) -> None:
+    """Replace the pre-processor's pi0.5 state-tokenizer step with the meaningful-state one.
+
+    The step is found by type, because the pre-processor's list is the checkpoint's and its position is
+    not this module's to know. ``dims`` must be smaller than the state tensor the step expects: at the
+    same width the replacement would be a no-op, so it is refused instead of silently doing nothing.
+    """
+    from lerobot.policies.pi05.processor_pi05 import Pi05PrepareStateTokenizerProcessorStep
+
+    for index, step in enumerate(preprocessor.steps):
+        if not isinstance(step, Pi05PrepareStateTokenizerProcessorStep):
+            continue
+        width = int(step.max_state_dim)
+        if dims >= width:
+            raise ValueError(
+                f"[policy] state_tokens = 'meaningful' would not change the prompt: the meaningful "
+                f"width ({dims}) is not smaller than the state tensor ({width})"
+            )
+        preprocessor.steps[index] = _meaningful_tokenizer_class(dims)(
+            max_state_dim=step.max_state_dim, task_key=step.task_key
+        )
+        return
+    raise ValueError("the checkpoint's pre-processor has no pi0.5 state-tokenizer step to change")
+
+
+def _install_state_tokens(cfg: Config, preprocessor: Any, mean: NDArray | None) -> None:
+    """Apply ``[policy] state_tokens`` to the loaded pre-processor.
+
+    ``"all"`` (the default) leaves the checkpoint's step in place. ``"meaningful"`` needs openpi's
+    statistics: they define the meaningful width (the quantiles' non-degenerate dims, 8 for DROID), so
+    without them there is nothing to slice by and the run is refused before it moves.
+    """
+    mode = str(getattr(cfg.policy, "state_tokens", "all"))
+    if mode == "all":
+        return
+    if mode != "meaningful":
+        raise ValueError(f"[policy] state_tokens: expected 'all' or 'meaningful', got {mode!r}")
+    if mean is None:
+        raise ValueError(
+            "[policy] state_tokens = 'meaningful' needs openpi's statistics file: the meaningful state "
+            "width comes from its quantiles (set [policy] stats)"
+        )
+    _use_meaningful_state(preprocessor)
+
+
 def _install_stats(
     cfg: Config, preprocessor: Any, postprocessor: Any
 ) -> tuple[NDArray | None, NDArray | None]:
@@ -389,6 +462,7 @@ def load_bundle(cfg: Config, device: str | None = None, task: Path | None = None
 
     phase_started = time.perf_counter()
     mean, std = _install_stats(cfg, preprocessor, postprocessor)
+    _install_state_tokens(cfg, preprocessor, mean)
     phases["stats"] = time.perf_counter() - phase_started
 
     print(format_load_line(time.perf_counter() - started, phases))

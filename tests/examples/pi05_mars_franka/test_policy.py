@@ -588,6 +588,83 @@ def _fake_loading(monkeypatch, tmp_path, *, with_stats: bool = True):
     )
 
 
+def _tokenizer_transition():
+    """One pi0.5 tokenizer input: a normalized 32-wide state and one prompt."""
+    from lerobot.types import TransitionKey
+    from lerobot.utils.constants import OBS_STATE
+
+    state = torch.linspace(-1.0, 1.0, CHECKPOINT_WIDTH).reshape(1, CHECKPOINT_WIDTH)
+    return {
+        TransitionKey.OBSERVATION: {OBS_STATE: state},
+        TransitionKey.COMPLEMENTARY_DATA: {"task": ["pick up the block"]},
+    }
+
+
+def _prompt_state_values(prompt: str) -> list[int]:
+    """The integers between ``State: `` and ``;`` in a pi0.5 prompt."""
+    return [int(value) for value in prompt.split("State: ", 1)[1].split(";", 1)[0].split()]
+
+
+def test_the_state_tokens_knob_changes_only_the_prompt():
+    """``"all"`` stringifies the 32-wide normalized state (8 real dims + 24 zeros); ``"meaningful"``
+    slices the tensor the prompt is built from to the 8 meaningful dims, sharing the first 8 values.
+    The state tensor handed to the model stays 32 wide in both."""
+    from copy import deepcopy
+
+    from lerobot.policies.pi05.processor_pi05 import Pi05PrepareStateTokenizerProcessorStep
+    from lerobot.types import TransitionKey
+
+    transition = _tokenizer_transition()
+    stock = Pi05PrepareStateTokenizerProcessorStep(max_state_dim=CHECKPOINT_WIDTH)
+    all_prompt = stock(deepcopy(transition))[TransitionKey.COMPLEMENTARY_DATA]["task"][0]
+
+    preprocessor = SimpleNamespace(steps=[stock])
+    policy_module._use_meaningful_state(preprocessor, dims=STATION_DIMS)
+    meaningful_step = preprocessor.steps[0]
+    meaningful_prompt = meaningful_step(deepcopy(transition))[TransitionKey.COMPLEMENTARY_DATA]["task"][0]
+
+    all_values = _prompt_state_values(all_prompt)
+    meaningful_values = _prompt_state_values(meaningful_prompt)
+    assert len(all_values) == CHECKPOINT_WIDTH
+    assert len(meaningful_values) == STATION_DIMS
+    assert meaningful_values == all_values[:STATION_DIMS]
+    # the caller's tensor (and so the model's state feature) is untouched
+    from lerobot.utils.constants import OBS_STATE
+
+    assert transition[TransitionKey.OBSERVATION][OBS_STATE].shape == (1, CHECKPOINT_WIDTH)
+
+
+def test_state_tokens_all_leaves_the_checkpoint_step_in_place():
+    from lerobot.policies.pi05.processor_pi05 import Pi05PrepareStateTokenizerProcessorStep
+
+    stock = Pi05PrepareStateTokenizerProcessorStep(max_state_dim=CHECKPOINT_WIDTH)
+    preprocessor = SimpleNamespace(steps=[stock])
+    cfg = SimpleNamespace(policy=SimpleNamespace(state_tokens="all"))
+    policy_module._install_state_tokens(cfg, preprocessor, np.zeros(STATION_DIMS))
+    assert preprocessor.steps[0] is stock
+
+
+def test_meaningful_state_tokens_refuse_a_width_that_would_not_shrink():
+    from lerobot.policies.pi05.processor_pi05 import Pi05PrepareStateTokenizerProcessorStep
+
+    stock = Pi05PrepareStateTokenizerProcessorStep(max_state_dim=CHECKPOINT_WIDTH)
+    preprocessor = SimpleNamespace(steps=[stock])
+    with pytest.raises(ValueError, match="not smaller than the state tensor"):
+        policy_module._use_meaningful_state(preprocessor, dims=CHECKPOINT_WIDTH)
+
+
+def test_meaningful_state_tokens_need_the_statistics_file(tmp_path, monkeypatch):
+    """The meaningful width is the statistics' (8), so without the file there is nothing to slice by."""
+    ctx = _fake_loading(monkeypatch, tmp_path, with_stats=False)
+    ctx.cfg = dataclasses.replace(
+        ctx.cfg,
+        policy=dataclasses.replace(ctx.cfg.policy, state_tokens="meaningful"),
+    )
+
+    with pytest.raises(ValueError, match="state_tokens.*meaningful.*statistics"):
+        load_bundle(ctx.cfg, device="cpu")
+
+
 def test_load_bundle_puts_the_receding_chunk_on_the_checkpoint_queue(tmp_path, monkeypatch):
     """The policy's action queue is ``config.n_action_steps`` long, so the loop's 8-action receding
     chunk needs a fresh inference at every chunk start; ``_policy_config`` must carry the 8 over."""

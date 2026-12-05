@@ -94,6 +94,17 @@ def _load(tmp_path, text: str) -> Config:
     return load_config(path)
 
 
+def test_the_state_tokens_mode_defaults_to_all_and_parses_meaningful(tmp_path):
+    assert _load(tmp_path, "").policy.state_tokens == "all"
+    assert _load(tmp_path, '[policy]\nstate_tokens = "meaningful"\n').policy.state_tokens == "meaningful"
+
+
+@pytest.mark.parametrize("value", ['"some"', "1", "true"])
+def test_an_unknown_state_tokens_mode_is_refused(value, tmp_path):
+    with pytest.raises(ValueError, match="all.*meaningful"):
+        _load(tmp_path, f"[policy]\nstate_tokens = {value}\n")
+
+
 def test_the_execution_mode_defaults_to_receding_and_parses_both(tmp_path):
     assert _load(tmp_path, "").policy.execution == "receding"
     assert _load(tmp_path, '[policy]\nexecution = "ensemble"\n').policy.execution == "ensemble"

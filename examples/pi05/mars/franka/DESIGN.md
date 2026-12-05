@@ -383,7 +383,10 @@ These were checked against `lerobot/pi05_droid`'s `config.json`, the cached pre/
   instead; the probe prints which convention a session ran.
 - **State**: `observation.state` is declared `(32,)` and is **not** padded by the model, while the prompt's
   state tokens are the discretized values of every dim of it. So the station sends the 32-wide vector
-  (8 real dims, zeros beyond), and the state statistics must be installed 32 wide.
+  (8 real dims, zeros beyond), and the state statistics must be installed 32 wide. `[policy]
+  state_tokens = "meaningful"` is the openpi-parity option for a converted checkpoint: it tokenizes only
+  the 8 meaningful dims (openpi tokenizes the raw state before `PadStatesAndActions` pads the tensor),
+  leaving the state tensor and the normalizer 32 wide.
 - **Statistics**: `assets/droid/norm_stats.json` has **both** `state` and `actions`, each 32 wide with
   `q01`/`q99`/`mean`/`std`, meaningful in dims 0-7 and zero beyond. The checkpoint's `normalization_mapping`
   is `QUANTILES` for STATE and ACTION, and `NormalizerProcessorStep`/`UnnormalizerProcessorStep` read the

@@ -812,7 +812,7 @@ def _print_session(args: argparse.Namespace, config: Config) -> None:
     print(
         f"mars-franka {args.command}: config {args.config} prompt {prompt} "
         f"station {config.station.host}:{config.station.port} at {config.station.rate:g} Hz "
-        f"(gripper {config.station.gripper}), "
+        f"(gripper {config.station.gripper}, state tokens {config.policy.state_tokens}), "
         f"policy {policy} on {config.policy.device}, n_action_steps {config.policy.n_action_steps}",
         flush=True,
     )
