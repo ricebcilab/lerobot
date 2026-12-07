@@ -1,0 +1,13 @@
+# The rotation user (study_object_rotation.yaml) in the obstacle study (study_obstacles.yaml), at translation noise 0.2.
+extends: study_goal_rotation.yaml
+experiment:
+  output_dir: examples/pi05/mars/results/libero_sim/obstacles
+scene:
+  task_ids: [1, 8]
+prompt: "put the bowl somewhere, avoiding any obstacles"
+policy:
+  revision: 7152f13e34c6c115d808aea0e5d08aca74eac14b
+control:
+  n_reversal_steps: 4
+  pinned_steps: 10
+  translation_noise: 0.2

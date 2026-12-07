@@ -69,6 +69,10 @@ class ControlSettings:
 @dataclass
 class SessionSettings:
     policy_path: str = "lerobot/pi05_libero_finetuned"
+    policy_revision: str | None = None  # a Hub checkpoint's commit; None = its latest
+    # a fine-tuned action expert (finetune_expert.py's file) executes in place of the checkpoint's; the
+    # synthetic operator keeps the checkpoint's own
+    action_expert: str | None = None
     n_action_steps: int = 10
     compile: bool = False
     suite: str = "libero_spatial"
@@ -110,7 +114,13 @@ _RESOLVED = (
 # `lambda` is the YAML key of the `lam` field (a Python keyword); `n_guided_steps` is its old name.
 _CONTROL_SCHEMA = {k: k for k in ControlSettings.__dataclass_fields__ if k not in _RESOLVED and k != "lam"}
 _CONTROL_SCHEMA.update({"lambda": "lam", "n_guided_steps": "lam"})
-_POLICY_SCHEMA = {"path": "policy_path", "n_action_steps": "n_action_steps", "compile": "compile"}
+_POLICY_SCHEMA = {
+    "path": "policy_path",
+    "revision": "policy_revision",
+    "action_expert": "action_expert",
+    "n_action_steps": "n_action_steps",
+    "compile": "compile",
+}
 _OPERATOR_SCHEMA = {k: k for k in PolicyOperatorSettings.__dataclass_fields__}
 
 INTERACTIVE_SCHEMA = {
@@ -377,6 +387,9 @@ def _session_from_flat(flat: dict, where: str) -> SessionSettings:
     )
     if not isinstance(session.n_action_steps, int) or session.n_action_steps < 1:
         _fail(where, "policy.n_action_steps must be a positive integer")
+    for key, value in (("revision", session.policy_revision), ("action_expert", session.action_expert)):
+        if value is not None and not isinstance(value, str):
+            _fail(where, f"policy.{key} must be a string or null, got {value!r}")
     if session.operator not in OPERATORS:
         _fail(where, f"operator must be one of {', '.join(OPERATORS)}, got {session.operator!r}")
     if session.operator != "policy" and session.policy_operator != PolicyOperatorSettings():

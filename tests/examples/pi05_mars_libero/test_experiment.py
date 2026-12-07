@@ -174,7 +174,7 @@ def test_rollout_keeps_preview_state_and_separates_operator_policy_randomness(
             torch.rand(operator_draws)
             session.operator.refresh(np.full((1, 7), 0.25 + step / 100), step=step)
 
-        session._refresh_operator = refresh_operator
+        session.refresh_operator = refresh_operator
         session.mode_label = lambda: "test"
         session.metrics = lambda: {}
         session.autocast_ctx = session_module.nullcontext()
@@ -285,14 +285,14 @@ def test_the_target_user_reads_the_scene_and_pushes_at_the_tasks_object(monkeypa
     }
     session.task_points = lambda: points
     session.operator_mean, session.operator_std = np.full(7, 0.1), np.full(7, 0.2)
-    session._refresh_operator(observation=None, step=0)
+    session.refresh_operator(observation=None, step=0)
     np.testing.assert_allclose(session.operator.translation, [0.6, 0.0, -0.8])  # unit length, at the object
     np.testing.assert_allclose(session.operator.object_start, points["object"])
     assert session.operator_chunk.shape == (2, 7)
     np.testing.assert_allclose(session.operator_chunk[0, :3], (np.array([0.6, 0.0, -0.8]) - 0.1) / 0.2)
     # the object lifted and with the gripper: now toward the hover point above the destination
     points.update(eef=np.array([0.0, 0.0, 0.8]), object=np.array([0.0, 0.0, 0.75]))
-    session._refresh_operator(observation=None, step=2)
+    session.refresh_operator(observation=None, step=2)
     np.testing.assert_allclose(
         session.operator.object_start, [0.3, 0.0, 0.6]
     )  # kept from the first refresh of the rollout

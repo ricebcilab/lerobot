@@ -333,6 +333,14 @@ class LearnedTaskModule(nn.Module):
     the cursor's position enters these tokens, so ``relative`` geometry is refused. ``wrist_span`` is a config
     key of ``vlm_views`` only.
 
+    ``pi05_cameras`` reads the executing pi0.5's own tokens of its two camera views,
+    ``obs["scene"]["pi05_cameras"]`` (B, ``scene_tokens``, ``scene_dim``; the overhead view's, then the wrist
+    view's, 512 in all), from the prefix pass its action expert attends to (``PI05Policy.camera_field``, which
+    ``SteeringPolicy`` calls once per chunk for the module and the sampler both). ``camera_stage`` says which:
+    ``"pre"`` the projected vision tokens as the language model receives them, ``"post"`` its last hidden state
+    at the same positions, after it has read the images and the instruction together (``pi05_cameras`` only, and
+    a config key only when ``"post"``). A learned position per token, as the other image sources.
+
     With ``scene_rank`` (any ``vlm_*`` source; not ``discs`` or ``cnn``, which have no 2048-wide tokens) the
     module carries a fixed linear reduction (``scene_mean`` (scene_dim,), ``scene_basis`` (scene_dim,
     scene_rank), zeros until ``set_reduction``; persistent, so they travel in the checkpoint) and
@@ -361,6 +369,7 @@ class LearnedTaskModule(nn.Module):
         token_geometry: str = "absolute",
         wrist_span: float | None = None,
         scene_rank: int | None = None,
+        camera_stage: str = "pre",
     ):
         super().__init__()
         if token_geometry not in TOKEN_GEOMETRIES:
@@ -370,7 +379,8 @@ class LearnedTaskModule(nn.Module):
                 f"relative token_geometry needs token_source vlm_image or cnn, got {token_source!r}"
             )
         self._check_scene(token_source, image_size, wrist_span, scene_rank, width=None)
-        if token_source.startswith("vlm") and (scene_dim is None or scene_tokens is None):
+        image_tokens = token_source.startswith("vlm") or token_source == "pi05_cameras"  # nosec B105
+        if image_tokens and (scene_dim is None or scene_tokens is None):
             raise ValueError(f"token_source {token_source!r} needs scene_dim and scene_tokens")
         if scene_rank is not None and not 1 <= scene_rank < scene_dim:
             raise ValueError(f"scene_rank must be in 1..{scene_dim - 1}, got {scene_rank}")
@@ -388,6 +398,14 @@ class LearnedTaskModule(nn.Module):
             "scale": scale,
             "n_dims": n_dims,
         }
+        if camera_stage not in ("pre", "post") or (camera_stage == "post" and token_source != "pi05_cameras"):  # nosec B105
+            raise ValueError(
+                f"camera_stage must be pre or post, and post needs token_source pi05_cameras; got "
+                f"{camera_stage!r} with {token_source!r}"
+            )
+        self.camera_stage = camera_stage
+        if camera_stage == "post":
+            self.config["camera_stage"] = camera_stage
         if token_source != "discs":  # nosec B105
             self.config |= {
                 "token_source": token_source,
@@ -429,7 +447,7 @@ class LearnedTaskModule(nn.Module):
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
         # after everything above, so a discs module's weights do not depend on the image sources
-        if token_source.startswith("vlm"):
+        if image_tokens:
             self.scene_in = nn.Linear(scene_rank or scene_dim, d)
         elif token_source == "cnn":  # nosec B105
             chans = [3, 32, 64, 128, d]
@@ -500,6 +518,8 @@ class LearnedTaskModule(nn.Module):
         cls._check_scene(source, size, wrist_span, scene_rank)
         if source == "discs":  # nosec B105
             return {"token_source": "discs"}
+        if source == "pi05_cameras":
+            return {"token_source": source, "scene_dim": VLM_SCENE_DIM, "scene_tokens": VLM_VIEWS_TOKENS}
         if size <= 0:
             raise ValueError(f"size must be positive, got {size}")
         if source == "cnn":  # nosec B105
@@ -623,6 +643,24 @@ class LearnedTaskModule(nn.Module):
         out = self.out(q)
         a = torch.eye(n, device=x_t.device) + out[..., : n * n].view(b, h, n, n)
         return a, out[..., n * n :]
+
+    def pi05_field_loss(self, velocity, cameras, actions, noise, times, valid, lambda_id):
+        """The flow-matching loss of a ``pi05_cameras`` module on demonstrated chunks, in pi0.5's time convention
+        (t = 0 the action, t = 1 noise): with ``x_t`` between ``actions`` and ``noise`` at ``times`` and ``v`` the
+        frozen policy's ``velocity(x_t, t)``, the squared error of ``A v + b`` against ``noise - actions`` on the
+        module's dims (the first ``n_dims``: LIBERO's translation), plus ``lambda_id`` times the squared distance
+        of ``(A, b)`` from the identity map, averaged over the ``valid`` steps (B, H). ``velocity`` and
+        ``cameras`` are ``PI05Policy.camera_field``'s pair for the observation."""
+        x = torch.lerp(actions, noise, times[:, None, None])
+        n = self.n_dims
+        with torch.no_grad():
+            v = velocity(x, times)[..., :n].float()
+        matrix, bias = self(x, times, v, obs={"scene": {"pi05_cameras": cameras}})
+        corrected = (matrix @ v.unsqueeze(-1)).squeeze(-1) + bias
+        error = (corrected - (noise - actions)[..., :n]).square().mean(-1)
+        identity = (matrix - torch.eye(n, device=x.device)).square().mean((-1, -2)) + bias.square().mean(-1)
+        selected = (error + lambda_id * identity)[valid]
+        return selected.mean() if selected.numel() else selected.sum()
 
     def bind(self, obs: dict) -> _BoundTaskModule:
         """This module with ``obs`` fixed: a ``(x_t, t, v) -> (A, b)`` callable carrying ``n_dims``."""
@@ -2127,6 +2165,11 @@ class SteeringPolicy(PreTrainedPolicy):
         mode ``"none"`` too; None when there is none) and the adapter's field bound to this observation."""
         obs = self.observation(batch)
         view = self._adapter_view(obs)
+        if getattr(self.adapter.task, "token_source", None) == "pi05_cameras":
+            # one prefix pass serves both: the cameras' tokens for the module, the velocity for the sampler
+            velocity, cameras = self.base_policy.camera_field(obs, stage=self.adapter.task.camera_stage)
+            obs = {**obs, "pi05.prepared_velocity": velocity}
+            view["scene"] = {"pi05_cameras": cameras}
         return obs, self._command(batch.get(COMMAND), view), self._field(view)
 
     def _own_chunk(self, obs: dict, field: AdaptedField | None, noise=None) -> Tensor:

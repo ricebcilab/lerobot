@@ -99,7 +99,11 @@ def _check_shipped_condition(name):
     assert isinstance(s, ExperimentSettings)
     assert s.name == Path(name).stem
     assert s.session.control.mode in MODES
-    assert s.session.suite in ("libero_goal", "libero_object") and s.seed == 0 and s.prompt == "do something"
+    assert s.session.suite in ("libero_goal", "libero_object") and s.seed == 0
+    # the user study's policy is told nothing; the obstacle study's that there are obstacles, and no destination
+    obstacles = name.startswith("study_obstacles")
+    assert s.prompt == ("put the bowl somewhere, avoiding any obstacles" if obstacles else "do something")
+    assert (s.session.policy_revision is not None) == obstacles and s.session.action_expert is None
     # every shipped condition turns the command down enough that its corruption cannot clip
     control = s.session.control
     assert control.resolved_translation_gain is not None

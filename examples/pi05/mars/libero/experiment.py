@@ -314,6 +314,8 @@ def _provenance(
         "policy_operator": asdict(settings.session.policy_operator),
         "operator_dims": list(control.operator_dims),
         "policy_path": settings.session.policy_path,
+        "policy_revision": settings.session.policy_revision,
+        "action_expert": settings.session.action_expert,
         "n_action_steps": settings.session.n_action_steps,
         "compile": settings.session.compile,
         "mode": control.mode,
@@ -345,7 +347,15 @@ def _provenance(
     return resolved
 
 
-_FIXED_PER_PROCESS = ("policy_path", "n_action_steps", "compile", "port", "operator")
+_FIXED_PER_PROCESS = (
+    "policy_path",
+    "policy_revision",
+    "action_expert",
+    "n_action_steps",
+    "compile",
+    "port",
+    "operator",
+)
 
 
 def _describe_block(settings: ExperimentSettings) -> str:

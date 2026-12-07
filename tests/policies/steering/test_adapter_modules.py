@@ -314,3 +314,66 @@ def test_the_matrix_setter_stores_a_copy_not_the_callers_array():
     modules.matrix = per_trial
     per_trial[:] = 0.0
     assert modules.matrix[0, 0, 0] == 9.0
+
+
+def _camera_module(camera_stage="pre"):
+    return LearnedTaskModule(
+        horizon=H,
+        n_dims=3,
+        d=16,
+        heads=2,
+        layers=1,
+        token_source="pi05_cameras",
+        scene_tokens=8,
+        scene_dim=12,
+        camera_stage=camera_stage,
+    )
+
+
+def test_the_pi05_field_loss_fits_noise_minus_action_on_the_valid_steps_of_the_modules_dims():
+    actions, noise = torch.randn(2, H, 32), torch.randn(2, H, 32)
+    times = torch.tensor([0.0, 1.0])
+    valid = torch.tensor([[True, True, False, False], [True, True, True, True]])
+    v = (noise - actions).requires_grad_()
+
+    def velocity(x, t):  # asked at the action (t = 0) and at the noise (t = 1), pi0.5's convention
+        torch.testing.assert_close(x[0], actions[0])
+        torch.testing.assert_close(x[1], noise[1])
+        torch.testing.assert_close(t, times)
+        return v * 1
+
+    task, cameras = _camera_module(), torch.randn(2, 8, 12)
+    loss = lambda mask=valid: task.pi05_field_loss(velocity, cameras, actions, noise, times, mask, 0.01)  # noqa: E731
+    assert loss().item() == 0  # a fresh module is the identity, and this field is already the target
+    with torch.no_grad():
+        v[~valid] += 10  # a padded step
+        v[..., 3:] -= 20  # a dim past the module's
+    assert loss().item() == 0
+    with torch.no_grad():
+        v[..., 0] += 1
+    assert loss(torch.zeros_like(valid)).item() == 0
+    torch.testing.assert_close(loss(), torch.tensor(1 / 3))
+    loss().backward()
+    assert v.grad is None and task.out.weight.grad.abs().sum() > 0  # the policy's field is not trained
+
+
+@pytest.mark.parametrize("camera_stage", ["pre", "post"])
+def test_a_pi05_cameras_module_round_trips_and_reads_its_cameras(tmp_path, camera_stage):
+    torch.manual_seed(0)
+    task = _camera_module(camera_stage)
+    with torch.no_grad():
+        task.out.weight.normal_(0, 0.05)
+    loaded, kind, _ = AdapterModules.load_module(
+        AdapterModules.save_module(task, tmp_path / "task.pt", "task")
+    )
+    assert kind == "task" and loaded.camera_stage == camera_stage
+    cameras, x, v = torch.randn(1, 8, 12), torch.randn(1, H, 32), torch.randn(1, H, 32)
+    field = AdapterModules(task=loaded, n_dims=None).field({"scene": {"pi05_cameras": cameras}})
+    out = field.adapt(x, 0.4, v, False)
+    saved = AdapterModules(task=task, n_dims=None).field({"scene": {"pi05_cameras": cameras}})
+    torch.testing.assert_close(out, saved.adapt(x, 0.4, v, True))
+    torch.testing.assert_close(out[..., 3:], v[..., 3:])  # the translation alone is the module's
+    other = AdapterModules(task=loaded, n_dims=None).field({"scene": {"pi05_cameras": cameras + 3}})
+    assert not torch.equal(out, other.adapt(x, 0.4, v, False))
+    with pytest.raises(ValueError, match="camera_stage"):
+        LearnedTaskModule(horizon=H, camera_stage="post")  # the discs have no language model behind them

@@ -62,6 +62,7 @@ from .configuration_pi05 import DEFAULT_IMAGE_SIZE, PI05Config
 
 
 class ActionSelectKwargs(TypedDict, total=False):
+    prepared_velocity: Callable[[Tensor, Tensor], Tensor] | None
     inference_delay: int | None
     prev_chunk_left_over: Tensor | None
     execution_horizon: int | None
@@ -816,7 +817,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         """Encode the observation prefix once: ``(hidden, prefix_pad_masks, past_key_values)``, ``hidden`` the
         language model's last hidden state on the prefix ``(B, L, width)`` (the images' tokens, then the
         language tokens), the pad masks and the KV cache the action expert attends to."""
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
+        return self._encode_prefix_embeddings(*self.embed_prefix(images, img_masks, tokens, masks))
+
+    def _encode_prefix_embeddings(self, prefix_embs, prefix_pad_masks, prefix_att_masks):
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
@@ -883,8 +886,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             )  # Use config max_action_dim for internal processing
             noise = self.sample_noise(actions_shape, device)
 
-        _, prefix_pad_masks, past_key_values = self.encode_prefix(images, img_masks, tokens, masks)
-        velocity = self._velocity_fn(prefix_pad_masks, past_key_values, bsize, device)
+        velocity = kwargs.get("prepared_velocity")
+        if velocity is None:
+            _, prefix_pad_masks, past_key_values = self.encode_prefix(images, img_masks, tokens, masks)
+            velocity = self._velocity_fn(prefix_pad_masks, past_key_values, bsize, device)
 
         x_t_hook = kwargs.get("x_t_hook")
         noise_fn = kwargs.get("noise_fn")
@@ -1304,6 +1309,33 @@ class PI05Policy(PreTrainedPolicy):
         return self._action_queue.popleft()
 
     @torch.no_grad()
+    def camera_field(self, batch: dict[str, Tensor], *, stage: str = "pre") -> tuple[Callable, Tensor]:
+        """One prefix pass for a module that reads the scene as this policy does (the steering policy's
+        ``pi05_cameras`` task module): ``(velocity, cameras)``, the flow field ``velocity_field`` gives and the
+        tokens of the overhead and wrist views (B, 512, width), with ``stage="pre"`` as the language model receives
+        them (the projected vision tokens), with ``"post"`` its last hidden state at the same positions, after it
+        has read the images and the instruction together. The batch must hold those two views, in the checkpoint's
+        order. Pass the velocity back as ``batch["pi05.prepared_velocity"]`` and ``predict_action_chunk`` samples
+        from it without encoding the prefix again."""
+        if stage not in ("pre", "post"):
+            raise ValueError(f"camera stage must be pre or post, got {stage!r}")
+        self.eval()
+        cameras = ["observation.images.image", "observation.images.image2"]
+        if [k for k in self.config.image_features if k in batch] != cameras:
+            raise ValueError(
+                f"camera_field needs the batch's views to be {cameras}, in the checkpoint's order"
+            )
+        images, masks = self._preprocess_images(batch)
+        tokens = batch[OBS_LANGUAGE_TOKENS]
+        embeddings = self.model.embed_prefix(images, masks, tokens, batch[OBS_LANGUAGE_ATTENTION_MASK])
+        image_length = embeddings[0].shape[1] - tokens.shape[1]
+        hidden, prefix_mask, cache = self.model._encode_prefix_embeddings(*embeddings)
+        features = embeddings[0] if stage == "pre" else hidden
+        patches = features[:, : 2 * (image_length // len(images))]
+        velocity = self.model._velocity_fn(prefix_mask, cache, len(tokens), tokens.device)
+        return velocity, patches
+
+    @torch.no_grad()
     def velocity_field(self, batch: dict[str, Tensor]):
         """The flow field for a preprocessed batch: ``velocity(x_t, time)`` on padded normalized chunks
         of shape (batch, chunk_size, max_action_dim); see ``PI05Pytorch.velocity_field``."""
@@ -1318,7 +1350,12 @@ class PI05Policy(PreTrainedPolicy):
         self.eval()
 
         # Prepare inputs
-        images, img_masks = self._preprocess_images(batch)
+        prepared = batch.get("pi05.prepared_velocity")  # ``camera_field``'s: the prefix is already encoded
+        if prepared is None:
+            images, img_masks = self._preprocess_images(batch)
+        else:
+            images, img_masks = [], []
+            kwargs["prepared_velocity"] = prepared
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
 
         # Sample actions using the model (pass through RTC kwargs, no separate state needed for PI05)
@@ -1358,13 +1395,18 @@ class PI05Policy(PreTrainedPolicy):
         if self.config.mask_padded_actions:
             is_pad = batch.get("action_is_pad")
             if is_pad is None or is_pad.shape != losses.shape[:2]:
-                raise ValueError("mask_padded_actions requires action_is_pad with shape (batch, action horizon)")
+                raise ValueError(
+                    "mask_padded_actions requires action_is_pad with shape (batch, action horizon)"
+                )
             valid = ~is_pad.to(device=losses.device, dtype=torch.bool).unsqueeze(-1)
             losses = losses.masked_fill(~valid, 0)
             valid_steps = valid.sum(dim=(1, 2))
             loss_dict = {
                 "loss_per_dim": (losses.sum(dim=(0, 1)) / valid_steps.sum().clamp_min(1))
-                .detach().cpu().numpy().tolist(),
+                .detach()
+                .cpu()
+                .numpy()
+                .tolist(),
             }
             if reduction == "none":
                 loss = losses.sum(dim=(1, 2)) / (valid_steps * original_action_dim).clamp_min(1)
