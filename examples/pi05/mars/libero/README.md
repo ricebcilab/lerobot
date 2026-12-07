@@ -20,8 +20,15 @@ reproducibility.py                   per-trial seeds and initial states
 interactive.py                       the REPL
 experiment.py                        the scripted trial runner
 replay.py                            adds policy_translation to runs recorded before it was recorded live
+train_user_module.py                 calibrates a MARS user module for one user's readout
+obstacle_scene.py                    the obstacle study's scene: a utensil holder and a pepper mill on the bowl's routes
+obstacle_demos.py                    its demonstrations, as both of its trainers read them
+train_task_module.py                 trains a MARS task module on them
+finetune_expert.py                   fine-tunes the action expert on them (the task module's baseline)
+obstacle_study.py                    its arms, trials and report
+experiments/*.sh                     the studies' runs, stage by stage
 configs/interactive.yaml             REPL settings
-configs/*.yaml                       base.yaml and the study's conditions (see Experiments)
+configs/*.yaml                       base.yaml and the studies' conditions (see Experiments)
 notebooks/analyze.py                 loading, tables, paired tests, per-trial metrics, plots
 ```
 
@@ -343,6 +350,8 @@ file's stem plus any `--set`/`--sweep` values.
 | `scene.task_ids`                     | `null`                                              | Task pool to draw from; `null` = every task in the suite                                                                                                                                             |
 | `prompt`                             | `"do something"`                                    | Instruction handed to the VLA; the literal `task` uses the scene's own instruction                                                                                                                   |
 | `policy.path`                        | `lerobot/pi05_libero_finetuned`                     | Hub id or local checkpoint directory                                                                                                                                                                 |
+| `policy.revision`                    | `null`                                              | A Hub checkpoint's commit, loaded from that commit's snapshot; `null` = its latest                                                                                                                   |
+| `policy.action_expert`               | `null`                                              | A fine-tuned action expert (`finetune_expert.py`'s `expert.pt`) executes in place of the checkpoint's; the synthetic operator keeps the checkpoint's own                                             |
 | `policy.n_action_steps`              | `10`                                                | Actions executed per predicted chunk                                                                                                                                                                 |
 | `policy.compile`                     | `false`                                             | `torch.compile` the model (slow first trial, faster after)                                                                                                                                           |
 | `control.mode`                       | `shared_flow_reversal_steering`                     | `policy`, `teleop`, `shared_override`, `shared_flow_control`, `shared_flow_reversal_steering` — see [Interactive prompting](#interactive-prompting)                                                  |
@@ -661,8 +670,8 @@ defaults), and every place that loads a user module for steering
 rebuilds it from that config: there is nothing to set at run time.
 
 The checkpoint carries its kind (`user`), config and meta (corruption, policy,
-prompt). The clean-operator visual task pilot below trains a task module from the
-executing LIBERO policy's external and wrist camera features.
+prompt). A task module (`kind: task`) is trained by `train_task_module.py`, from the
+executing policy's own camera tokens (the next section).
 
 **A note on partial reversals.** With `n_reversal_steps` < 10 this example runs
 the forward flow from `t = n/10` in `n` steps of the policy's own step size
@@ -670,188 +679,134 @@ the forward flow from `t = n/10` in `n` steps of the policy's own step size
 which its notes flag as the reason `n = 9` fails there. Tuned depths do not
 transfer between the two schedules.
 
-## Clean-operator visual task pilot
+### Obstacles: a task module
 
-Run from the repository root with the existing LIBERO installation. Each stage reuses
-the same output directory (default `outputs/pi05_libero_visual_task`). To use another
-directory, pass the same `--out` to each invocation.
+The study of the MARS task module on LIBERO. The bowl of LIBERO-Goal goes on the
+stove (task 1) or on the plate (task 8), with a utensil holder on one straight
+route from the bowl and a pepper mill on the other
+([`obstacle_scene.py`](obstacle_scene.py)). The operator knows the destination.
+The executing policy is told "put the bowl somewhere, avoiding any obstacles",
+so the command alone says where the bowl goes and only the cameras say what
+stands in the way. A trial counts when the bowl is placed where it was asked
+and neither the robot nor the bowl touched an obstacle on the way, a contact
+that comes and goes within one control step included (`joint` in the records).
 
-```bash
-source examples/pi05/mars/libero/env.sh
-PILOT=examples/pi05/mars/libero/train_visual_task.py
-"${UV_RUN[@]}" python "$PILOT" probe
-"${UV_RUN[@]}" python "$PILOT" collect
-"${UV_RUN[@]}" python "$PILOT" train
-"${UV_RUN[@]}" python "$PILOT" evaluate
-```
+Two models are trained on the same demonstrations and steered by the same
+operator:
 
-The marked disk is a visual-only MuJoCo geom. Scoring checks whether the bowl centre
-crosses its vertical projection between consecutive control steps, including the
-terminal step. The disk is sampled on either the bowl-to-stove or bowl-to-plate
-route for both tasks. The immediate clean operator receives the destination prompt.
-The executing policy receives `do something`.
+- **MARS-T**, a task module on the frozen policy
+  ([`train_task_module.py`](train_task_module.py)). It reads the policy's own
+  tokens of the two camera views after the language model has read images and
+  instruction together (`token_source: pi05_cameras`, `camera_stage: post`,
+  from the prefix pass the action expert attends to), and gives a 3×3 matrix
+  and a bias per chunk step for the policy's translation velocity. 227,212
+  parameters. Load it with `control.reversal_adapter: {task: <task.pt>}`.
+- **The fine-tuned action expert**
+  ([`finetune_expert.py`](finetune_expert.py)): pi0.5's action transformer and
+  its projections, 430,098,464 parameters, the vision-language backbone frozen.
+  Run it with `policy.action_expert: <expert.pt>`; the synthetic operator keeps
+  the checkpoint as loaded, so a fine-tuned arm is steered by the same operator
+  as the others.
 
-`probe` tests the waypoint teacher and plain FRS on development states, saves
-representative two-camera videos and selects depth and prefix by joint success.
-Inspect the videos and `development.json` before collecting. The fixed split has
-20 training, 10 development and 20 held-out initial states per destination.
-`collect` saves 100 successful, violation-free episodes balanced across destination
-and marker route, recording failed attempts in the same directory. Each archive
-holds both oriented RGB views and robot state at replans, the stride and all
-executed actions. Completed trials can be resumed.
+Both train on 50-step chunks under the instruction that names the destination
+("put the bowl on the stove, avoiding any obstacles"), on the same examples at
+every update: one replan from each (goal, rescue) group of the demonstrations.
+The task module is fitted by flow matching on the demonstrated translations
+with a pull toward the identity map, the expert with pi0.5's own loss.
 
-`train` fits a 64-wide task head on frozen SigLIP patch features from the pinned
-`lerobot/pi05_libero_finetuned` snapshot. It also fits the same head with only its
-null token. Both see identical data draws per training seed. Targets are the XYZ
-components of noise minus normalized actions on valid steps; the base velocity
-uses the full padded chunk. Load a trained head in the regular LIBERO runner with
-`control.reversal_adapter: {task: path/to/task.pt}`. The checkpoint is fitted to
-this policy's field.
-
-`evaluate` compares clean FRS, masked T, visual T and the visual checkpoint given
-an image of the same robot pose with the marker on the other route. Only the adapter
-receives those counterfactual tokens. `report.md` contains per-arm placement,
-violation and joint success, replan latency and paired intervals clustered by
-initial state. Regenerate it with the `report` stage. The default training seeds
-are 0, 1 and 2. For smaller development runs, use a separate output directory with
-`--states` (per split and destination), `--demos` (multiple of four), `--steps`,
-`--batch` and `--seeds`.
-
-### Solid utensil holder and pickup diagnostics
-
-Run the same stages with `--obstacle holder` to use a fixed ceramic crock with two
-utensils. The holder run defaults to `outputs/pi05_libero_utensil_holder` and the
-executing prompt `place the black bowl somewhere`. The operator still sees the
-actual destination. `--prompt` changes the execution and adapter-training prompt
-together. Use a separate output directory for each prompt.
+**The demonstrations** are kept as data, in
+`examples/pi05/mars/results/libero_sim/obstacles/demos/`: one `<trial>.npz` per
+trial and a `dataset.json` naming them ([`obstacle_demos.py`](obstacle_demos.py)
+has the format). They are trials that placed the bowl without a contact, on
+initial states the evaluation does not use: the collecting controller's own,
+and ones where it touched an obstacle, replayed with the translation of one
+ten-step prefix changed until the trial went through (`rescue`). Collecting
+them belonged to the pilots (the notes below) and is not in this folder.
+`--budget N --draw K` trains on N of them, a quarter from each (goal, rescue)
+group; `--dataset FILE` on the ones a file names.
 
 ```bash
-source examples/pi05/mars/libero/env.sh
-PILOT=examples/pi05/mars/libero/train_visual_task.py
-for stage in probe prompt-check collect train evaluate; do
-    "${UV_RUN[@]}" python "$PILOT" "$stage" --obstacle holder || break
-done
+O=./examples/pi05/mars/libero/experiments/obstacle_study.sh
+"$O" train                                  # per budget (8, 16, 32, 48): task.pt and expert.pt, 62.5 updates per demonstration
+"$O" evaluate                               # MARS-T under FRS, the fine-tuned expert under FRS and under FC: 64 trials each
+BUDGETS="32" DRAWS="0 1 2 3" "$O" report    # each run's summary, and the four draws pooled
+"$O" modules                                # one user module per user (rotation, lowdof, lag) at noise 0.2
+BUDGETS="16" "$O" users                     # the arms, MARS-U and MARS through each user's readout
 ```
 
-The holder is 18.4 cm tall including the utensils. Reset sampling preserves the
-original bowl and destination positions and rejects overlapping placements.
-A blocked layout intersects the approximate swept width of a bowl on the direct
-route. Joint success requires correct placement and zero physical bowl or robot
-contacts with the holder, including transient contacts during physics substeps.
+A run is one draw of a budget, `n<budget>_s<draw>`. The script takes one GPU
+(`GPU=1`), runs a stage's steps one after the other and keeps what is already
+there, so a stopped stage continues; `BUDGETS`, `DRAWS`, `USERS` and `ARMS` pick
+its steps.
 
-`prompt-check` compares the bowl prompt and `do something` on the same
-development resets with both plain FRS and the unsteered frozen policy. Held-out
-evaluation uses the main prompt for every arm. A verified pickup requires both
-finger pads to contact the same object while it is at least 2.5 cm above its
-starting height. Trial JSONs include the picked objects, maximum lift per object,
-final LIBERO destination predicates and first holder contact.
+**The evaluation** ([`obstacle_study.py`](obstacle_study.py)) is 64 trials: 16
+initial states of the scene that no demonstration starts from, each with two
+layouts of the obstacles (the holder and the mill swap routes between them),
+each layout for both destinations. Every arm and user meets the same 64
+scenes, image for image, and two trials of opposite destinations share one.
+The operator is the synthetic one of the user study. An arm is a study file
+(`study_obstacles.yaml`, or a user's `study_obstacles_<user>.yaml`: FRS at
+depth 4 over a pinned prefix of 10) plus a few settings:
 
-To reproduce the original disk failure audit with separate output files:
+| Arm           | Settings over the study file                                                            |
+| ------------- | --------------------------------------------------------------------------------------- |
+| `frs`         | none: the frozen policy under FRS                                                       |
+| `mars_t`      | `control.reversal_adapter={task: <run>/task.pt}`                                        |
+| `ft_frs`      | `policy.action_expert=<run>/expert.pt`                                                  |
+| `ft_fc`       | the same under FC as the user study runs it (gain 3 sigma, `tau` 10, rotation set to 0) |
+| `mars_u`      | `control.reversal_adapter={user: <user>/user.pt}`                                       |
+| `mars`        | `control.reversal_adapter={user: <user>/user.pt, task: <run>/task.pt}`                  |
+| `mars_t_told` | `mars_t` with nobody steering: the policy is told the destination                       |
+| `ft_told`     | `ft_frs` with nobody steering: the policy is told the destination                       |
 
-```bash
-"${UV_RUN[@]}" python "$PILOT" audit --out outputs/pi05_libero_disk_pick_audit
-"${UV_RUN[@]}" python "$PILOT" audit-report --out outputs/pi05_libero_disk_pick_audit \
-    --reference outputs/pi05_libero_visual_task
-```
+The users are the user study's three, each at translation noise 0.2, and
+`clean`, the command read without corruption or noise. A user's module is
+calibrated as the user study's are, at this study's noise and prefix.
 
-### Camera features before and after image–text fusion
+| Where (under `examples/pi05/mars/`)                    | What                                                                                 |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| `checkpoints/adapters/libero_obstacles/<run>/`         | `task.pt`, `train_log.json`                                                          |
+| `checkpoints/policies/libero_obstacles/<run>/`         | `expert.pt`, `train_log.json`                                                        |
+| `checkpoints/adapters/libero_obstacles/users/<user>/`  | `user.pt` and the trainer's log                                                      |
+| `results/libero_sim/obstacles/<run>/<user>/<arm>/`     | `config.yaml` (the arm's settings, its checkpoints by hash), `<case>.json` per trial |
+| `results/libero_sim/obstacles/<run>/summary.{json,md}` | `report`: counts per arm, and paired differences over the same trials                |
 
-New LIBERO holder experiments use post-fusion T. To reproduce the original comparison
-with pre-fusion T, run the following from the repository root with the holder demonstrations available.
+`train_log.json` holds the demonstrations used, the parameter count, and the
+loss and the seconds elapsed every 100 updates. A trial's record holds
+`success` (placed where asked), `violation` (an obstacle touched), `joint`,
+`first_contact` (the step, the obstacle, whether the robot or the bowl touched
+it and whether the bowl was held), `picked` and `max_lift_m` (what was lifted),
+`bowl_final_on`, `steps`, `replan_ms`, the steering statistics, and the trial's
+identity: its seeds, `layout_seed`, `route` (the destination whose route the
+holder stands on) and the hashes of the settled scene and of its two views.
+A paired difference comes with a 95% interval from resampling the 16 initial
+states, since the trials of one are not independent.
 
-```bash
-source examples/pi05/mars/libero/env.sh
-"${UV_RUN[@]}" python examples/pi05/mars/libero/train_visual_task.py camera-pilot
-```
+**Research notes: the pilots (2026-11-26 to 2026-12-07).** This study is the
+last of a line of pilots whose scripts are in the repository's history (commit
+`fa2c6a99`, this folder), not here:
 
-Both heads use `place the black bowl somewhere, avoiding obstacles along the way`
-during training and execution. The pre-fusion head reads the projected external and
-wrist patches. The post-fusion head reads the same 512 camera positions after the
-frozen language model processes the image and text prefix. Both reuse the prefix
-pass that produces the action expert’s cache. The adapter receives camera features,
-flow state, time, and base velocity. The teacher uses simulator geometry to produce
-clean demonstrations, and the evaluator uses it to score contact.
+- a marker disk and then the solid utensil holder on one route, with a
+  waypoint teacher's demonstrations (`train_visual_task.py`);
+- the camera tokens before against after the language model as the module's
+  input (its `camera-pilot` stage); everything since reads them after;
+- the gripper's place in the overhead view as an extra input, and corrective
+  demonstrations (`holder_factorial.py`);
+- replaying the approach to a contact and changing one prefix
+  (`holder_interventions.py`), where the `rescue` demonstrations come from;
+- the two-obstacle scene with paired goals (`paired_obstacles.py`,
+  `two_obstacle_pilot.py`, `route_validation.py`) and an audit of the
+  demonstrations (`demo_audits.py`);
+- training on whole trajectories against the action expert
+  (`full_route_training.py`, `replicate_shared_control.py`), which became the
+  study above, with the three users (`two_obstacle_users.py`) and a pilot that
+  samples the approach to an obstacle more often (`approach_study.py`).
 
-`--reference` selects the source holder run with its demonstrations, checkpoint
-revision and development-selected steering settings. The default output directory
-is `outputs/pi05_libero_holder_camera_stages`. It contains the dataset digest,
-six trained heads, and paired test results for plain FRS and each head with the
-real and alternate holder views. Rerunning the command resumes completed heads and
-trials. The report gives placement, contact and joint success by destination and layout.
-
-### Gripper geometry and corrective demonstrations
-
-Run the three post-fusion conditions against the archived real-view baseline from
-`camera-pilot`. The collector uses the baseline heads on training resets. Evaluation
-loads the archived baseline rows for the paired comparisons.
-
-```bash
-source examples/pi05/mars/libero/env.sh
-"${UV_RUN[@]}" python examples/pi05/mars/libero/holder_factorial.py experiment
-```
-
-`--baseline` defaults to `outputs/pi05_libero_holder_camera_stages`. The new
-checkpoints, recovery attempt logs, projection overlay, and report go under
-`outputs/pi05_libero_holder_factorial`. Use the `collect` stage to run just the
-resumable recovery collection. The geometry head adds external patch offsets from
-the projected end effector. The mixed head samples one original chunk and one
-clean teacher-recovery chunk per update. The combined head uses both changes.
-Recovery quotas are 16 blocked-plate and 16 other episodes, with a minimum of
-eight in each group and a limit of 200 attempts per group. Below the minimum,
-the experiment runs geometry only.
-
-To continue collection and train just the mixed head, use `holder_factorial.py mixed`.
-It reuses completed trials from `--recovery-source` (the factorial run by default),
-extends the collection limit to 2,000 attempts per pool, and writes to
-`outputs/pi05_libero_holder_mixed`. It targets 16 recoveries per pool and uses
-the same minimum of eight and the same held-out reset schedule.
-
-### Replaying the approach to holder contact
-
-The clean 10/10 intervention pilot starts from the seed-0 post-fusion checkpoint in
-`outputs/pi05_libero_holder_camera_stages`. Run from the repository root, with the
-same cached π0.5 snapshot as that experiment.
-
-```bash
-source examples/pi05/mars/libero/env.sh
-PILOT=examples/pi05/mars/libero/holder_interventions.py
-"${UV_RUN[@]}" python "$PILOT" collect
-```
-
-Collection replays the two replans before first contact and checks the original contact
-step and geometry. Each branch changes XYZ for one ten-step prefix and then resumes
-the same controller. A rescue requires correct placement without any holder contact.
-The `pairs/` JSON files record failed attempts as well as rescues. Accepted archives
-also store the camera views, input command, Gaussian sample and gripper reference.
-
-The initial screen uses 20 blocked-plate contact episodes. Five rescues trigger
-further collection to 32 rescues including at least 16 on blocked plate, capped at
-200 contacting episodes. With those quotas met, the `train` stage compares
-matched corrective-data continuations with and without the executed-prefix loss,
-then selects a head on development layouts. If neither A nor B meets the development criterion,
-the training stage fits a two-output contact predictor with reset-grouped cross-validation.
-It must rank the rescuing prefix safer for at least two thirds of the robot-first pairs and
-two thirds of the bowl-first pairs. Only pairs with contact within the executed prefix
-enter this ranking check. Passing enables a third continuation with the frozen predictor
-penalizing predicted contact. When the replay screen falls short and
-gripper contacts dominate, the `wrist` stage tests one additional roll or pitch
-correction on the gripper-first failures. Outputs default to
-`outputs/pi05_libero_holder_interventions`.
-
-### Single-seed rotation grid
-
-With the holder mixed-T run available, run the paired rotation-user comparison:
-
-```bash
-source examples/pi05/mars/libero/env.sh
-"${UV_RUN[@]}" python examples/pi05/mars/libero/holder_rotation_grid.py
-```
-
-This calibrates a learned U for the fixed 60° rotation on Goal tasks 0, 2, 3 and 9,
-then pairs FRS, U, seed-0 mixed T and UT on the first five scheduled held-out resets
-per destination and holder layout. The output under `outputs/pi05_libero_holder_rotation_grid`
-includes the known-command check, checkpoint digests, reset schedule, per-trial JSON,
-videos and paired gains and losses. Completed checkpoints and rollouts are reused.
+Three options of `lerobot.policies.steering` that only the pilots used went
+with them: a task module that ignores its scene tokens (`mask_scene`), the
+gripper's projection into the overhead view (`gripper_projection`) and another
+view's tokens handed to the module (`adapter_camera_tokens`). A checkpoint
+saved with one of the first two no longer loads.
 
 ## Analysis
 
@@ -962,32 +917,3 @@ size of 1.
   few minutes and the `No valid triton configs` messages are harmless.
 - **Rendering errors** — `env.sh` selects `MUJOCO_GL=egl`; try
   `MUJOCO_GL=osmesa` or make sure EGL drivers are installed.
-
-### Paired goals with two physical obstacles
-
-Run `paired_obstacles.py --layouts 2` in the LIBERO environment for a four-rollout
-smoke test. It uses the post-fusion condition C checkpoint by default. A fixed
-utensil holder and a fixed wooden pepper mill occupy the two direct bowl-to-goal
-routes. Their assignments alternate across layouts. Each layout is replayed for
-both intended destinations on the same underlying LIBERO reset. Only the
-goal-aware operator receives the destination instruction. The evaluator switches
-the native placement predicate and verifies identical initial images, physical
-state and obstacle positions across each pair.
-
-A contact between either designated obstacle and the robot or bowl disqualifies
-joint success. Intentional contacts with the bowl, table and placement surface are
-handled by the ordinary task physics. Trial JSON records the first obstacle hit,
-and the output directory includes initial external camera views.
-
-Run `two_obstacle_pilot.py` for the clean-input training comparison. The pilot
-freezes 16 paired evaluation layouts and runs holder-trained condition C on both
-intentions. On disjoint training reset IDs it screens up to four balanced passes
-of 20 layouts, seeking eight verified rescues per first obstacle hit and
-destination. Each branch must finish at the requested destination without
-contact with either obstacle. Successful source episodes supply preservation
-prefixes. The predictor must rank the rescuing prefix safer on at least two
-thirds of eligible held-out pairs for each obstacle. The run records a shortfall
-before training if either collection or ranking falls short. Otherwise it
-continues the original post-fusion checkpoint with the condition C loss and
-evaluates the new checkpoint against the frozen baseline schedule. Results and
-the advancement decision are in `outputs/pi05_libero_two_obstacle_pilot`.

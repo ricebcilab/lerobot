@@ -1310,13 +1310,21 @@ class PI05Policy(PreTrainedPolicy):
 
     @torch.no_grad()
     def camera_field(self, batch: dict[str, Tensor], *, stage: str = "pre") -> tuple[Callable, Tensor]:
-        """Velocity and the two real cameras’ tokens before or after the frozen VLM prefix encoder."""
+        """One prefix pass for a module that reads the scene as this policy does (the steering policy's
+        ``pi05_cameras`` task module): ``(velocity, cameras)``, the flow field ``velocity_field`` gives and the
+        tokens of the overhead and wrist views (B, 512, width), with ``stage="pre"`` as the language model receives
+        them (the projected vision tokens), with ``"post"`` its last hidden state at the same positions, after it
+        has read the images and the instruction together. The batch must hold those two views, in the checkpoint's
+        order. Pass the velocity back as ``batch["pi05.prepared_velocity"]`` and ``predict_action_chunk`` samples
+        from it without encoding the prefix again."""
         if stage not in ("pre", "post"):
-            raise ValueError(f"Invalid camera stage {stage!r}")
+            raise ValueError(f"camera stage must be pre or post, got {stage!r}")
         self.eval()
         cameras = ["observation.images.image", "observation.images.image2"]
         if [k for k in self.config.image_features if k in batch] != cameras:
-            raise ValueError("visual T requires external and wrist images in checkpoint order")
+            raise ValueError(
+                f"camera_field needs the batch's views to be {cameras}, in the checkpoint's order"
+            )
         images, masks = self._preprocess_images(batch)
         tokens = batch[OBS_LANGUAGE_TOKENS]
         embeddings = self.model.embed_prefix(images, masks, tokens, batch[OBS_LANGUAGE_ATTENTION_MASK])
@@ -1342,7 +1350,7 @@ class PI05Policy(PreTrainedPolicy):
         self.eval()
 
         # Prepare inputs
-        prepared = batch.get("pi05.prepared_velocity")
+        prepared = batch.get("pi05.prepared_velocity")  # ``camera_field``'s: the prefix is already encoded
         if prepared is None:
             images, img_masks = self._preprocess_images(batch)
         else:
@@ -1387,13 +1395,18 @@ class PI05Policy(PreTrainedPolicy):
         if self.config.mask_padded_actions:
             is_pad = batch.get("action_is_pad")
             if is_pad is None or is_pad.shape != losses.shape[:2]:
-                raise ValueError("mask_padded_actions requires action_is_pad with shape (batch, action horizon)")
+                raise ValueError(
+                    "mask_padded_actions requires action_is_pad with shape (batch, action horizon)"
+                )
             valid = ~is_pad.to(device=losses.device, dtype=torch.bool).unsqueeze(-1)
             losses = losses.masked_fill(~valid, 0)
             valid_steps = valid.sum(dim=(1, 2))
             loss_dict = {
                 "loss_per_dim": (losses.sum(dim=(0, 1)) / valid_steps.sum().clamp_min(1))
-                .detach().cpu().numpy().tolist(),
+                .detach()
+                .cpu()
+                .numpy()
+                .tolist(),
             }
             if reduction == "none":
                 loss = losses.sum(dim=(1, 2)) / (valid_steps * original_action_dim).clamp_min(1)

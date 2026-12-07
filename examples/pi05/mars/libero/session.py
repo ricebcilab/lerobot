@@ -7,6 +7,7 @@ of the env's task description, an optional action hook (teleop modes) and an
 optional per-step recorder (experiments).
 """
 
+import copy
 import hashlib
 import logging
 import time
@@ -18,6 +19,7 @@ from functools import cache
 import numpy as np
 import torch
 from config import MODES, ControlSettings, SessionSettings, gain_that_cannot_clip, matrix_list, spec_label
+from huggingface_hub import snapshot_download
 from live_view import HeadlessView, LiveView
 from reproducibility import TrialSpec
 from teleop import GRIPPER_OPEN, KeyboardReader, PolicyOperator, TeleopChain
@@ -54,6 +56,20 @@ TELEOP_MAX_STEPS = 900
 # The shared modes are lerobot's steering policy's (`SteeringPolicy`, the cursor example's too) over pi0.5
 STEERING_MODES = {"shared_flow_control": "flow_control", "shared_flow_reversal_steering": "frs"}
 DIRECT_MODES = ("teleop", "shared_override")  # the operator's command moves the robot by itself
+ACTION_EXPERT = (
+    "model.paligemma_with_expert.gemma_expert.model.",
+    "model.action_in_proj.",
+    "model.action_out_proj.",
+    "model.time_mlp_in.",
+    "model.time_mlp_out.",
+)
+
+
+def action_expert_parameters(policy) -> dict[str, torch.nn.Parameter]:
+    """pi0.5's action expert by parameter name: the action transformer and its projections (the expert's
+    vocabulary head, which nothing reads, is not among them). What `finetune_expert.py` trains and saves, and what
+    `policy.action_expert` lays over the checkpoint."""
+    return {name: p for name, p in policy.named_parameters() if name.startswith(ACTION_EXPERT)}
 
 
 @dataclass
@@ -95,9 +111,15 @@ class Session:
         if self.view.url is not None:
             print(f"\nLive view: {self.view.url}  (VSCode should auto-forward the port)\n")
 
-        logging.info(f"Loading policy {settings.policy_path} ...")
-        self.policy_cfg = PreTrainedConfig.from_pretrained(settings.policy_path)
-        self.policy_cfg.pretrained_path = settings.policy_path
+        # a Hub checkpoint pinned to one commit is loaded from that commit's snapshot folder
+        self.policy_path = (
+            settings.policy_path
+            if settings.policy_revision is None
+            else snapshot_download(settings.policy_path, revision=settings.policy_revision)
+        )
+        logging.info(f"Loading policy {self.policy_path} ...")
+        self.policy_cfg = PreTrainedConfig.from_pretrained(self.policy_path)
+        self.policy_cfg.pretrained_path = self.policy_path
         self.policy_cfg.n_action_steps = settings.n_action_steps
         if hasattr(self.policy_cfg, "compile_model"):
             self.policy_cfg.compile_model = settings.compile
@@ -107,6 +129,10 @@ class Session:
 
         self.policy = make_policy(cfg=self.policy_cfg, env_cfg=self.env_cfg)
         self.policy.eval()
+        # The checkpoint as loaded: what the synthetic operator plans with. `policy` is what executes, the same
+        # object unless a fine-tuned action expert is laid over it (`set_action_expert`).
+        self.operator_policy = self.policy
+        self.action_expert: str | None = None
         self.preprocessor, self.postprocessor = make_pre_post_processors(
             policy_cfg=self.policy_cfg,
             pretrained_path=str(self.policy_cfg.pretrained_path),
@@ -131,6 +157,7 @@ class Session:
         self._steering_fields: dict | None = None  # the config fields it was built with
         self.mode = "policy"
         self._scene_names: dict | None = None
+        self.set_action_expert(settings.action_expert)
         self.apply_control(control)
         self.view.open_in_browser()  # after the model load, so a tab left open by the previous run is noticed
 
@@ -267,6 +294,28 @@ class Session:
         }
 
     # ------------------------------------------------------------ mode
+
+    def set_action_expert(self, path) -> None:
+        """Execute with a fine-tuned action expert (`finetune_expert.py`'s file, `policy.action_expert`) in place
+        of the checkpoint's, or with None the checkpoint's own again. The executing copy shares every parameter
+        outside the expert with the checkpoint as loaded, which the synthetic operator keeps planning with: a
+        fine-tuned arm is steered by the same operator as the others."""
+        path = None if path is None else str(path)
+        if path == self.action_expert:
+            return
+        policy = self.operator_policy
+        if path is not None:
+            tuned = {id(p) for p in action_expert_parameters(policy).values()}
+            policy = copy.deepcopy(policy, {id(p): p for p in policy.parameters() if id(p) not in tuned})
+            weights = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            expert = action_expert_parameters(policy)
+            if weights.keys() != expert.keys():
+                raise ValueError(f"{path}: not the action expert's parameters of {self.policy_path}")
+            with torch.no_grad():
+                for name, p in expert.items():
+                    p.copy_(weights[name])
+        self.policy, self.action_expert = policy, path
+        self._steering = None  # built over the executing policy
 
     def set_mode(
         self,
@@ -418,7 +467,7 @@ class Session:
             "policy": self.policy,
             "env_preprocessor": self.env_preprocessor,
             "env_postprocessor": self.env_postprocessor,
-            "preprocessor": self._prepare_policy_batch,
+            "preprocessor": self.preprocessor,
             "postprocessor": self.postprocessor,
             "action_hook": None,
             "max_steps": None,
@@ -554,7 +603,7 @@ class Session:
                 if self.operator.should_refresh(step):
                     if trial_spec is not None:
                         torch.manual_seed((trial_spec.operator_seed + self.operator.refreshes) % 2**32)
-                    self._refresh_operator(observation, step=step)
+                    self.refresh_operator(observation, step=step)
                 self.operator.advance(step)  # deliver before the wrappers sample the source
             obs = preprocess_observation(observation)
             obs["task"] = [prompt]
@@ -627,24 +676,14 @@ class Session:
         obs = preprocess_observation(observation)
         obs["task"] = [prompt]
         obs = self.env_preprocessor(obs)
-        return self._prepare_policy_batch(obs)
-
-    def _prepare_policy_batch(self, obs):
-        xyz = (
-            obs["observation.state"][:, :3]
-            if getattr(self.adapter.task, "gripper_projection", None) is not None
-            else None
-        )
-        batch = self.preprocessor(obs)
-        if xyz is not None:
-            batch["gripper_xyz"] = xyz
-        return batch
+        return self.preprocessor(obs)
 
     def policy_chunk(self, observation, prompt: str) -> torch.Tensor:
-        """The policy's own action chunk for `observation` under `prompt`, in its normalized space."""
+        """The loaded checkpoint's own action chunk for `observation` under `prompt`, in its normalized space: the
+        synthetic operator's plan (with a fine-tuned action expert executing, still the checkpoint's)."""
         obs = self.policy_batch(observation, prompt)
         with torch.inference_mode(), self.autocast_ctx:
-            return self.policy.predict_action_chunk(obs)
+            return self.operator_policy.predict_action_chunk(obs)
 
     def env_actions(self, chunk: torch.Tensor) -> np.ndarray:
         """A normalized chunk (1, T, dim) as the env actions its steps would execute, (T, dim)."""
@@ -680,7 +719,7 @@ class Session:
             return {"eef": eef, "object": button, "destination": None}
         return {"eef": eef, "object": position(names[0]), "destination": position(names[1])}
 
-    def _refresh_operator(self, observation, step: int = 0) -> None:
+    def refresh_operator(self, observation, step: int = 0) -> None:
         """Hand the operator its intent: what the policy, prompted with the scene's real task, would do
         (`policy_operator.intent: plan`), or a straight push at the task's target from the scene's positions
         (`target`: `PolicyOperator.target_push`, held over the chunk, rotation zero and the gripper left open, both the

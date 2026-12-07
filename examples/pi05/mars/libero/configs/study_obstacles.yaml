@@ -1,0 +1,15 @@
+# The obstacle study (README, "Obstacles: a task module"): the bowl onto the stove (task 1) or the plate (task 8)
+# with a utensil holder and a pepper mill on the two routes. The operator knows the destination; the executing
+# policy is told the prompt below, which names none. This file is the readout without corruption or noise; the
+# user files extend the study's users with the same block. obstacle_study.py picks the arm.
+extends: study_goal.yaml
+experiment:
+  output_dir: examples/pi05/mars/results/libero_sim/obstacles
+scene:
+  task_ids: [1, 8]
+prompt: "put the bowl somewhere, avoiding any obstacles"
+policy:
+  revision: 7152f13e34c6c115d808aea0e5d08aca74eac14b  # the commit the modules and the fine-tunes are fitted to
+control:
+  n_reversal_steps: 4
+  pinned_steps: 10
