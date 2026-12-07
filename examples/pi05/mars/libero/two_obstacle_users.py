@@ -251,7 +251,7 @@ def contact_probes(s, scene, cases, directory):
     save_json(directory.parent / "contact_probes.json", results)
 
 
-def run(user, arm, *, original=False):
+def run(user, arm, *, original=False, reference_arm=None):
     cases = original_manifest() if original else manifest()
     auto = arm in AUTO
     directory = (ORIGINAL if original else STUDY) / user / arm
@@ -344,7 +344,9 @@ def run(user, arm, *, original=False):
                     steering=s.metrics(),
                 )
                 ref = STUDY / "none" / "task_auto" / (c["key"] + ".json")
-                if arm != "task_auto":
+                if reference_arm is not None:
+                    ref = directory.parent / reference_arm / (c["key"] + ".json")
+                if arm != "task_auto" and arm != reference_arm:
                     reference = c if original else json.loads(ref.read_text())
                     assert all(row[k] == reference[k] for k in ("image_hash", "initial_state_hash"))
                 save_json(directory / (c["key"] + ".json"), row)
