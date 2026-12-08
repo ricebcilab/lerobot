@@ -1,0 +1,4 @@
+# A user with a two-axis device: the vertical component of the command is dropped. A study file takes it with
+# `extends: [<study>.yaml, users/lowdof.yaml]`.
+control:
+  corruption: {scale: [1, 1, 0]}

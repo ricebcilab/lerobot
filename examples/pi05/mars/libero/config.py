@@ -2,13 +2,17 @@
 
 Both entry points read the same nested YAML shape (policy / scene / control /
 server) into dataclasses. A file may say `extends: other.yaml` (relative to
-itself) to overlay on another; a key set to null keeps the built-in default,
+itself) to overlay on another, or a list of files merged left to right (a
+study and a user's overlay); a key set to null keeps the built-in default,
 and unknown keys are rejected. Matrix specs under `control` are resolved here
 into arrays (the forms: `lerobot.teleoperators.readout.matrix_spec` for a
-matrix, `SteeringConfig.from_spec` for a reversal adapter).
+matrix, `SteeringConfig.from_spec` for a reversal adapter), and an experiment's
+scene (obstacles, a shared environment) into the spec lerobot's LIBERO env takes
+(`lerobot.envs.libero_scene.scene_spec`).
 """
 
 import copy
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,10 +26,11 @@ from teleop import (
     TranslationGain,
 )
 
+from lerobot.envs.libero_scene import scene_spec
 from lerobot.policies.steering import OPERATOR_DIM_GROUPS, SteeringConfig
 from lerobot.teleoperators import readout
 
-MODES = ("policy", "shared_override", "shared_flow_control", "shared_flow_reversal_steering", "teleop")
+MODES = ("policy", "shared_flow_control", "shared_flow_reversal_steering", "teleop")
 TASK_ORDERS = ("random", "shuffled", "sequential")
 OPERATORS = ("human", "policy")  # who drives: SpaceMouse/keyboard, or the task-prompted policy itself
 PROMPT_FROM_TASK = "task"  # `prompt: task` gives the VLA the scene's own instruction
@@ -38,7 +43,7 @@ DEFAULT_INTERACTIVE_CONFIG = CONFIG_DIR / "interactive.yaml"
 class ControlSettings:
     mode: str = "policy"
     tau: int | None = None  # FC: chunk steps the command is written into; None = the whole chunk
-    lam: int = 1  # FC: Euler steps at whose start it is written (YAML `lambda`; the old `n_guided_steps`)
+    lam: int = 1  # FC: Euler steps at whose start it is written (YAML `lambda`)
     ic_gain: float | str = (
         "action"  # FC: the command's scale in the noise prior; "action" = the checkpoint's action units
     )
@@ -53,9 +58,6 @@ class ControlSettings:
     corruption: dict | list | None = None  # spec as written
     reversal_adapter: dict | None = None  # spec as written
     operator_dims: list[str] = field(default_factory=lambda: ["translation"])  # what the operator commands
-    # FRS: the gripper value the reference holds at every chunk (-1 open, 1 closed; Tang et al. on LIBERO: 0);
-    # None = the model's last executed gripper command
-    gripper_reference: float | None = None
     # Resolved from the specs above, not settings.
     corruption_matrix: np.ndarray | None = field(default=None, repr=False)
     reversal_adapter_matrix: np.ndarray | None = field(default=None, repr=False)
@@ -77,6 +79,11 @@ class SessionSettings:
     compile: bool = False
     suite: str = "libero_spatial"
     task_id: int = 0
+    # an experiment's scene: the task whose environment and initial states every trial runs on, each with its
+    # own task's goal and instruction (None: each task on its own), and the obstacles and goals lerobot's
+    # LIBERO env adds to it (`scene_spec`'s; None: the task as it is)
+    environment: int | None = None
+    scene: dict | None = None
     port: int = 8765
     headless: bool = False  # no live view: no page, no frame stream, no browser tab (experiments of the synthetic operator)
     output_dir: Path = Path("examples/pi05/mars/results/libero_study/interactive")
@@ -97,7 +104,10 @@ class ExperimentSettings:
     )
     output_dir: Path = Path("examples/pi05/mars/results/libero_sim/experiments")
     task_ids: list[int] | None = None  # None = every task in the suite
-    prompt: str = "do something"
+    prompt: str = "do something"  # `task` or a text with `{task}` takes the scene's own instruction
+    trials: Path | None = None  # a JSON list of trials (TrialSpec's fields) run in place of a drawn schedule
+    held_out: Path | None = None  # a trial list whose initial states a drawn schedule may not start from
+    demo_prompt: str = "{task}"  # the instruction a trial recorded as a demonstration is trained under
 
 
 # YAML key -> flat settings name. The `control:` and `policy_operator:` blocks mirror
@@ -111,9 +121,9 @@ _RESOLVED = (
     "reversal_adapter_task_path",
     "resolved_translation_gain",
 )
-# `lambda` is the YAML key of the `lam` field (a Python keyword); `n_guided_steps` is its old name.
+# `lambda` is the YAML key of the `lam` field (a Python keyword).
 _CONTROL_SCHEMA = {k: k for k in ControlSettings.__dataclass_fields__ if k not in _RESOLVED and k != "lam"}
-_CONTROL_SCHEMA.update({"lambda": "lam", "n_guided_steps": "lam"})
+_CONTROL_SCHEMA["lambda"] = "lam"
 _POLICY_SCHEMA = {
     "path": "policy_path",
     "revision": "policy_revision",
@@ -138,8 +148,20 @@ EXPERIMENT_SCHEMA = {
         "task_order": "task_order",
         "first_occurrence": "first_occurrence",
         "output_dir": "output_dir",
+        "trials": "trials",
+        "held_out": "held_out",
+        "demo_prompt": "demo_prompt",
     },
-    "scene": {"suite": "suite", "task_ids": "task_ids"},
+    "scene": {
+        "suite": "suite",
+        "task_ids": "task_ids",
+        "environment": "environment",
+        "shapes": "scene_shapes",
+        "obstacles": "scene_obstacles",
+        "contact": "scene_contact",
+        "clearance": "scene_clearance",
+        "fixtures": "scene_fixtures",
+    },
     "prompt": "prompt",
     "operator": "operator",
     "policy_operator": _OPERATOR_SCHEMA,
@@ -185,17 +207,22 @@ def deep_merge(base: dict, overlay: dict) -> dict:
 
 
 def load_yaml_with_extends(path: str | Path, _seen: tuple = ()) -> dict:
-    """Read a YAML file, overlaying it on the file named by its `extends` key (relative to it)."""
+    """Read a YAML file, overlaying it on the file named by its `extends` key (relative to it), or on the files
+    of a list merged left to right."""
     path = Path(path).resolve()
     if path in _seen:
         raise ValueError(f"{path}: circular extends chain")
     data = read_yaml(path)
-    parent = data.pop("extends", None)
-    if parent is None:
+    parents = data.pop("extends", None)
+    if parents is None:
         return data
-    if not isinstance(parent, str):
-        raise ValueError(f"{path}: extends must be a file name, got {parent!r}")
-    base = load_yaml_with_extends(path.parent / parent, (*_seen, path))
+    if isinstance(parents, str):
+        parents = [parents]
+    if not isinstance(parents, list) or not parents or not all(isinstance(p, str) for p in parents):
+        raise ValueError(f"{path}: extends must be a file name or a list of them, got {parents!r}")
+    base: dict = {}
+    for parent in parents:
+        base = deep_merge(base, load_yaml_with_extends(path.parent / parent, (*_seen, path)))
     return deep_merge(base, data)
 
 
@@ -343,14 +370,6 @@ def build_control(flat: dict, where: str) -> ControlSettings:
             where,
             f"control.operator_dims must be a non-empty list drawn from {', '.join(OPERATOR_DIM_GROUPS)}, got {dims!r}",
         )
-    held = control.gripper_reference
-    if held is not None and (
-        isinstance(held, bool) or not isinstance(held, int | float) or not -1 <= held <= 1
-    ):
-        _fail(
-            where,
-            "control.gripper_reference must be a number in [-1, 1] (the gripper value FRS's reference holds: -1 open, 1 closed) or null (the model's last executed command)",
-        )
     control.corruption_quantize = readout.quantize_spec(control.corruption, f"{where}: control.corruption")
     if not control.corruption_quantize:
         control.corruption_curl = Curl.from_spec(control.corruption, f"{where}: control.corruption")
@@ -399,6 +418,35 @@ def _session_from_flat(flat: dict, where: str) -> SessionSettings:
     if session.headless and session.operator != "policy":
         _fail(where, "server.headless needs operator=policy: a human operator steers from the live view")
     return session
+
+
+def _trials_file(value, where: str, key: str) -> Path | None:
+    """`experiment.trials` or `experiment.held_out`: a trial list's file, as given or under configs/."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        _fail(where, f"experiment.{key} must be a file name, got {value!r}")
+    path = Path(value) if Path(value).exists() else CONFIG_DIR / value
+    if not path.exists():
+        _fail(where, f"experiment.{key}: {value} not found (as given, or under {CONFIG_DIR})")
+    return path
+
+
+def _scene(flat: dict, settings: "ExperimentSettings", where: str) -> dict | None:
+    """The env's scene for an experiment: its obstacles (`scene.shapes`, `obstacles`, `contact`, `clearance`,
+    `fixtures`) and, with `scene.environment`, the tasks whose goals that environment is asked for
+    (`scene.task_ids`)."""
+    environment = settings.session.environment
+    if environment is not None:
+        if type(environment) is not int or environment < 0:
+            _fail(where, f"scene.environment must be a task id, got {environment!r}")
+        if settings.task_ids is None:
+            _fail(where, "scene.environment needs scene.task_ids: the tasks whose goals it is asked for")
+    spec = {
+        key: flat.get(f"scene_{key}") for key in ("shapes", "obstacles", "contact", "clearance", "fixtures")
+    }
+    spec["goals"] = None if environment is None else settings.task_ids
+    return scene_spec({k: v for k, v in spec.items() if v is not None}, f"{where}: scene")
 
 
 def load_interactive_settings(path: str | Path | None, overrides: dict) -> SessionSettings:
@@ -456,9 +504,21 @@ def load_experiment_settings(
     settings = ExperimentSettings(
         name=path.stem,
         session=_session_from_flat(flat, where),
-        **_fields_from_flat(ExperimentSettings, flat, exclude=("name", "session", "output_dir")),
+        **_fields_from_flat(
+            ExperimentSettings, flat, exclude=("name", "session", "output_dir", "trials", "held_out")
+        ),
         output_dir=Path(flat.get("output_dir", ExperimentSettings.output_dir)),
+        trials=_trials_file(flat.get("trials"), where, "trials"),
+        held_out=_trials_file(flat.get("held_out"), where, "held_out"),
     )
+    # A trial list runs whole: only a count given on the command line (--n-trials, --set) takes its first trials.
+    # A file's own n_trials (base.yaml's default among them) would cut a fixed study short without a word.
+    asked = overrides.get("n_trials") is not None or any(
+        parse_set(item)[0] == ["experiment", "n_trials"] for item in sets or []
+    )
+    if settings.trials is not None and not asked:
+        settings.n_trials = len(json.loads(settings.trials.read_text()))
+    settings.session.scene = _scene(flat, settings, where)
     if not isinstance(settings.n_trials, int) or settings.n_trials < 1:
         _fail(where, f"experiment.n_trials must be a positive integer, got {settings.n_trials!r}")
     if type(settings.seed) is not int or settings.seed < 0:
@@ -470,8 +530,12 @@ def load_experiment_settings(
             where,
             f"experiment.task_order must be one of {', '.join(TASK_ORDERS)}, got {settings.task_order!r}",
         )
-    if not isinstance(settings.prompt, str) or not settings.prompt.strip():
-        _fail(where, "prompt must be a non-empty string (or `task` to use the scene's own instruction)")
+    for key, value in (("prompt", settings.prompt), ("experiment.demo_prompt", settings.demo_prompt)):
+        if not isinstance(value, str) or not value.strip():
+            _fail(
+                where,
+                f"{key} must be a non-empty string (`task` or `{{task}}` is the scene's own instruction)",
+            )
     if settings.task_ids is not None and (
         not isinstance(settings.task_ids, list)
         or not settings.task_ids

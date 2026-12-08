@@ -188,38 +188,18 @@ class CombinedReader:
         return GRIPPER_CLOSE if n_closed % 2 else GRIPPER_OPEN
 
 
-OPERATOR_INTENTS = ("plan", "target")
-# The target user (`PolicyOperator.target_push`), in metres
-TARGET_SLOW = 0.12  # nearer its point than this, the push shrinks in proportion
-TARGET_NEAR = 0.06  # horizontally nearer than this, and under TARGET_ABOVE over it: it is there, and rests
-TARGET_ABOVE = (
-    0.10  # over the object's position (its base); an open gripper on a bowl's rim sits 0.055 over it
-)
-TARGET_MOVED = 0.03  # from where the object started: it has been taken (or pushed)
-TARGET_LIFTED = 0.02  # above where it started: it is carried, not pushed along the table
-TARGET_HELD = 0.12  # between gripper and object: the object is with the gripper
-TARGET_HOVER = 0.15  # above the destination: where a carried object is brought (it hangs below the gripper)
-
-
 @dataclass
 class PolicyOperatorSettings:
-    """The synthetic operator: where its intent comes from, and its intent-update timing in environment steps (not
-    wall time)."""
+    """The synthetic operator's intent-update timing, in environment steps (not wall time). Its intent is the
+    task-prompted policy's own plan (its executed prefix's mean)."""
 
     update_every_steps: int | None = None  # None = the executing policy's chunk interval
     delay_steps: int = 0
     # The operator lets go (zero translation and rotation) until its next update when the robot's mean executed
     # translation since its last update heads with its new intent at this cosine or more; None = always pushes.
     let_go_cosine: float | None = None
-    # plan: the task-prompted policy's own plan (its executed prefix's mean); target: a straight push at the
-    # task's object and then its destination, from the scene's positions (`PolicyOperator.target_push`)
-    intent: str = "plan"
 
     def __post_init__(self):
-        if self.intent not in OPERATOR_INTENTS:
-            raise ValueError(
-                f"policy_operator.intent must be one of {', '.join(OPERATOR_INTENTS)}, got {self.intent!r}"
-            )
         if self.update_every_steps is not None and (
             type(self.update_every_steps) is not int or self.update_every_steps < 1
         ):
@@ -269,42 +249,6 @@ class PolicyOperator:
         self._generated_at: int | None = None
         self._step = 0
         self.refreshes = 0
-        self.object_start: np.ndarray | None = (
-            None  # where the task's object was at `target_push`'s first call
-        )
-
-    def target_push(self, eef, obj, dest) -> np.ndarray:
-        """The translation a user who pushes straight at the task's target would give (3,): unit length far from
-        its point, shrinking inside TARGET_SLOW, in the simulator's world axes (the action's translation axes). The
-        user steers and the policy manipulates:
-
-        - toward the object (`obj`, its position now) until the gripper (`eef`) is over it, within TARGET_NEAR
-          horizontally and less than TARGET_ABOVE above, then nothing: the grasp is the policy's;
-        - once the object has moved TARGET_MOVED from where it started (its position at the first call since
-          `reset`) and is within TARGET_HELD of the gripper, toward the point TARGET_HOVER above the destination
-          `dest`, or level with the gripper while the object is not lifted (a push along the table);
-        - nothing once the object is within TARGET_NEAR of the destination horizontally: the release is the
-          policy's;
-        - toward the object again if it was moved and is no longer with the gripper (dropped).
-
-        `dest` None is a target with no destination (a button): nothing once the gripper is there."""
-        eef, obj = (np.asarray(p, dtype=np.float64) for p in (eef, obj))
-        if self.object_start is None:
-            self.object_start = obj.copy()
-        start, point = self.object_start, obj
-        if dest is not None:
-            dest = np.asarray(dest, dtype=np.float64)
-            if np.linalg.norm((obj - dest)[:2]) < TARGET_NEAR:
-                return np.zeros(3)
-            held = np.linalg.norm(obj - start) > TARGET_MOVED and np.linalg.norm(obj - eef) < TARGET_HELD
-            if held:
-                lifted = obj[2] - start[2] > TARGET_LIFTED
-                point = np.array([dest[0], dest[1], dest[2] + TARGET_HOVER if lifted else eef[2]])
-        gap = point - eef
-        if point is obj and np.linalg.norm(gap[:2]) < TARGET_NEAR and -gap[2] < TARGET_ABOVE:
-            return np.zeros(3)
-        distance = np.linalg.norm(gap)
-        return gap / max(distance, 1e-9) * min(1.0, distance / TARGET_SLOW)
 
     def should_refresh(self, step: int) -> bool:
         return step % self.update_every_steps == 0

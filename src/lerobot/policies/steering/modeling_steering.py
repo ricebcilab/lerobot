@@ -644,24 +644,6 @@ class LearnedTaskModule(nn.Module):
         a = torch.eye(n, device=x_t.device) + out[..., : n * n].view(b, h, n, n)
         return a, out[..., n * n :]
 
-    def pi05_field_loss(self, velocity, cameras, actions, noise, times, valid, lambda_id):
-        """The flow-matching loss of a ``pi05_cameras`` module on demonstrated chunks, in pi0.5's time convention
-        (t = 0 the action, t = 1 noise): with ``x_t`` between ``actions`` and ``noise`` at ``times`` and ``v`` the
-        frozen policy's ``velocity(x_t, t)``, the squared error of ``A v + b`` against ``noise - actions`` on the
-        module's dims (the first ``n_dims``: LIBERO's translation), plus ``lambda_id`` times the squared distance
-        of ``(A, b)`` from the identity map, averaged over the ``valid`` steps (B, H). ``velocity`` and
-        ``cameras`` are ``PI05Policy.camera_field``'s pair for the observation."""
-        x = torch.lerp(actions, noise, times[:, None, None])
-        n = self.n_dims
-        with torch.no_grad():
-            v = velocity(x, times)[..., :n].float()
-        matrix, bias = self(x, times, v, obs={"scene": {"pi05_cameras": cameras}})
-        corrected = (matrix @ v.unsqueeze(-1)).squeeze(-1) + bias
-        error = (corrected - (noise - actions)[..., :n]).square().mean(-1)
-        identity = (matrix - torch.eye(n, device=x.device)).square().mean((-1, -2)) + bias.square().mean(-1)
-        selected = (error + lambda_id * identity)[valid]
-        return selected.mean() if selected.numel() else selected.sum()
-
     def bind(self, obs: dict) -> _BoundTaskModule:
         """This module with ``obs`` fixed: a ``(x_t, t, v) -> (A, b)`` callable carrying ``n_dims``."""
         return _BoundTaskModule(self, obs)
@@ -676,37 +658,39 @@ class LearnedTaskModule(nn.Module):
     def field_loss(
         task: Callable,
         velocity: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-        chunk: torch.Tensor,
-        z: torch.Tensor,
+        start: torch.Tensor,
+        end: torch.Tensor,
         t: torch.Tensor,
         lambda_id: float,
         n_dims: int,
+        valid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict]:
-        """The task module's flow matching through the adapted field, in the t = 0 noise convention: on the
-        policy's interpolation x_t = (1 - t) z + t a (``chunk`` a, normalized (B, H, n); t (B,)),
+        """The task module's flow matching through the adapted field, on the policy's interpolation from
+        ``start`` (t = 0) to ``end`` (t = 1), x_t = (1 - t) start + t end (both (B, H, n); t (B,)):
 
-            L = || A v + b - (a - z) ||^2 + lambda_id (||A - I||^2 + ||b||^2),   v = velocity(x_t, t) (no grad),
+            L = || A v + b - (end - start) ||^2 + lambda_id (||A - I||^2 + ||b||^2),   v = velocity(x_t, t) (no grad),
 
-        ``task(x_t, t, v) -> (A, b)`` the bound task module, I the ``n_dims`` identity. Returns the loss and its
-        two parts (``fm``, ``identity``) as detached tensors (the caller converts them when it logs: no host sync
-        per step here)."""
-        x = (1 - t[:, None, None]) * z + t[:, None, None] * chunk
+        on the module's dims (the first ``n_dims`` of v and of the target), ``task(x_t, t, v) -> (A, b)`` the bound
+        task module, I the ``n_dims`` identity. The two time conventions are the two orders: a policy whose flow
+        runs from noise to the action (the cursor's) passes the noise then the normalized chunk, one whose flow
+        runs from the action to noise (pi0.5's) the actions then the noise. ``valid`` ((B, H) bool) keeps a
+        demonstration's executed steps: the loss is then the mean over those steps of each one's error (its mean
+        over the dims) and identity term (0 when none is valid); without it, the means over everything. Returns
+        the loss and its two parts (``fm``, ``identity``) as detached tensors (the caller converts them when it
+        logs: no host sync per step here)."""
+        x = (1 - t[:, None, None]) * start + t[:, None, None] * end
         with torch.no_grad():
-            v = velocity(x, t)
+            v = velocity(x, t)[..., :n_dims].float()
         mat, b = task(x, t, v)
-        fm = ((torch.einsum("bsij,bsj->bsi", mat, v) + b - (chunk - z)) ** 2).mean()
-        identity = ((mat - torch.eye(n_dims, device=x.device)) ** 2).mean() + (b**2).mean()
+        error = (torch.einsum("bsij,bsj->bsi", mat, v) + b - (end - start)[..., :n_dims]) ** 2
+        distance = (mat - torch.eye(n_dims, device=x.device)) ** 2
+        if valid is None:
+            fm, identity = error.mean(), distance.mean() + (b**2).mean()
+        else:
+            steps = max(int(valid.sum()), 1)
+            fm = error.mean(-1)[valid].sum() / steps
+            identity = (distance.mean((-1, -2)) + (b**2).mean(-1))[valid].sum() / steps
         return fm + lambda_id * identity, {"fm": fm.detach(), "identity": identity.detach()}
-
-
-def _adapter_kind(has_user: bool, has_task: bool) -> str:
-    """An adapter's kind from which parts it has: composed, user, task or none."""
-    return {
-        (True, True): "composed",
-        (True, False): "user",
-        (False, True): "task",
-        (False, False): "none",
-    }[(has_user, has_task)]
 
 
 class AdaptedField:
@@ -745,16 +729,6 @@ class AdaptedField:
                 head = LearnedUserModule.apply_correction(self.user_module, x_t, t, head)
                 result = torch.cat([head, result[..., n:]], dim=-1)
         return result
-
-
-def _obs_device(obs: dict) -> torch.device | None:
-    """The device of an observation: its first tensor's (depth first through nested dicts), or None."""
-    for value in obs.values():
-        if isinstance(value, torch.Tensor):
-            return value.device
-        if isinstance(value, dict) and (device := _obs_device(value)) is not None:
-            return device
-    return None
 
 
 class AdapterModules(nn.Module):
@@ -813,7 +787,17 @@ class AdapterModules(nn.Module):
 
     @property
     def kind(self) -> str:
-        return _adapter_kind(self.user is not None or self._matrix is not None, self.task is not None)
+        return self._adapter_kind(self.user is not None or self._matrix is not None, self.task is not None)
+
+    @staticmethod
+    def _adapter_kind(has_user: bool, has_task: bool) -> str:
+        """An adapter's kind from which parts it has: composed, user, task or none."""
+        return {
+            (True, True): "composed",
+            (True, False): "user",
+            (False, True): "task",
+            (False, False): "none",
+        }[(has_user, has_task)]
 
     def format(self) -> str:
         """The holder's matrix on one line, for the terminal (``format_rows``; one per trial, side by side); "off"
@@ -884,12 +868,22 @@ class AdapterModules(nn.Module):
             if like is not None:
                 tensor = torch.as_tensor(matrix, dtype=like.dtype, device=like.device)
             else:
-                device = None if obs is None else _obs_device(obs)
+                device = None if obs is None else self._obs_device(obs)
                 tensor = torch.as_tensor(matrix, dtype=torch.float32, device=device)
         task = self.task
         if obs is not None and task is not None and hasattr(task, "bind"):
             task = task.bind(obs)
         return AdaptedField(tensor, self.user, task, n_dims=self.n_dims)
+
+    @staticmethod
+    def _obs_device(obs: dict) -> torch.device | None:
+        """The device of an observation: its first tensor's (depth first through nested dicts), or None."""
+        for value in obs.values():
+            if isinstance(value, torch.Tensor):
+                return value.device
+            if isinstance(value, dict) and (device := AdapterModules._obs_device(value)) is not None:
+                return device
+        return None
 
     def adapt(self, obs: dict, x: torch.Tensor, t, v: torch.Tensor, backward: bool) -> torch.Tensor:
         field = self.field(obs)
@@ -1819,14 +1813,6 @@ STEERING_BATCH_KEYS = (COMMAND, *TRAINING_KEYS)
 SAMPLER_CONFIG_FIELDS = ("num_inference_steps", "chunk_size", "max_action_dim", "n_action_steps")
 
 
-def _obs_rows(obs: dict) -> int | None:
-    """The batch size of an observation: its first tensor's leading dim, or None."""
-    for value in obs.values():
-        if torch.is_tensor(value) and value.dim() > 0:
-            return int(value.shape[0])
-    return None
-
-
 class SteeringPolicy(PreTrainedPolicy):
     """Shared-autonomy steering as a lerobot policy: a frozen base policy's chunks steered toward the operator's
     command by the mode's core (``FlowControlSteering`` or ``FlowReversalSteering``; mode ``"none"``: the base's own
@@ -2143,7 +2129,7 @@ class SteeringPolicy(PreTrainedPolicy):
             t = torch.rand(len(chunk), device=chunk.device) if t is None else t
             task = self.adapter.task.bind(view)
             loss, parts = LearnedTaskModule.field_loss(
-                task, velocity, chunk, z, t, self.config.lambda_id, self.config.n_dims
+                task, velocity, z, chunk, t, self.config.lambda_id, self.config.n_dims
             )
             return loss, {k: v.item() for k, v in parts.items()}
         if kind == "user":
@@ -2206,13 +2192,21 @@ class SteeringPolicy(PreTrainedPolicy):
             command = torch.as_tensor(np.asarray(command), dtype=torch.float32)
         if command.dim() == 1:
             command = command[None]
-        rows = _obs_rows(view)
+        rows = SteeringPolicy._obs_rows(view)
         if command.dim() not in (2, 3) or (rows is not None and command.shape[0] != rows):
             raise ValueError(
                 f"command of shape {tuple(command.shape)} for an observation batch of {rows}: the command must be "
                 "(n,) for one unbatched trial, (B, n) per row or (B, H, n) per chunk step"
             )
         return command
+
+    @staticmethod
+    def _obs_rows(obs: dict) -> int | None:
+        """The batch size of an observation: its first tensor's leading dim, or None."""
+        for value in obs.values():
+            if torch.is_tensor(value) and value.dim() > 0:
+                return int(value.shape[0])
+        return None
 
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:

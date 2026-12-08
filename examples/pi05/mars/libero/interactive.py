@@ -23,7 +23,6 @@ open the printed URL. REPL commands:
     tasks               list task ids + instructions for the current suite
     task <suite> <id>   switch scene (e.g. `task libero_spatial 3`)
     mode <name> [n]     policy: pi0.5 only
-                        shared_override: your x/y/z replaces pi0.5's translation
                         shared_flow_control [tau] [lambda]: Kao et al.'s flow control: your
                         x/y/z (scaled by ic_gain, `action` = action units) is written into the
                         first tau chunk steps of x_t at the start of the first lambda denoising
@@ -164,7 +163,7 @@ def _ic_gain(text: str):
 
 
 def cmd_mode(session: Session, tokens: list[str]) -> None:
-    usage = "usage: mode policy|shared_override|shared_flow_control [tau] [lambda]|shared_flow_reversal_steering [n]|teleop"
+    usage = "usage: mode policy|shared_flow_control [tau] [lambda]|shared_flow_reversal_steering [n]|teleop"
     if len(tokens) < 2 or tokens[1] not in MODES:
         print(usage)
         return

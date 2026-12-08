@@ -8,243 +8,226 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
-# The user study (docs/superpowers/specs/2026-11-14-mars-libero-user-study-design.md): one stage's runs, several
-# at a time across the GPUs. Every run is `run.sh experiment` on a study_*.yaml condition with the synthetic
-# operator; the arm is picked with --set control.mode=..., its depth with --sweep.
+# The LIBERO user study (README, "User study"): MARS against FC and FRS under three simulated users, unattended,
+# one launch for everything. This is the launcher the paper's LIBERO figure was made with (2026-11-24/25).
 #
-#   user_study.sh 0        the anchors: floor, ceiling, and FC and FRS on the clean readout, under both operator
-#                          timings (the conditions' immediate one and the SpaceMouse-like 20 / 4)
-#   TRANSLATION_NOISE=0.5 user_study.sh gain
-#                          FC's gain, chosen once as on the cursor: on the clean readout at translation noise TRANSLATION_NOISE, gains
-#                          1.5 (Kao et al.'s on LIBERO), 3, 5, 8 and 12 at tau 10 and at the whole chunk
-#   TRANSLATION_NOISE=0.5 FC_GAIN=3 user_study.sh 1
-#                          the baselines as their papers define them, each with its one knob tuned as on the cursor,
-#                          under the clean readout and the three users at translation noise TRANSLATION_NOISE: FRS at the full reversal
-#                          over the pinned prefix (Tang et al.), FC at lambda 1 over tau with a full push written at
-#                          FC_GAIN sigma and rotation set to 0 (Kao et al., App. G.1), and teleop (the operator
-#                          alone, as on the cursor: its translation, rotation and gripper, no policy; the
-#                          rotation and the gripper carry ROTATION_NOISE and GRIPPER_NOISE, default 0.04 and
-#                          1.0, the study's levels beside TRANSLATION_NOISE 0.5)
-#   TRANSLATION_NOISE=0.2 user_study.sh modules
-#                          stage 2, first half: one user module per user (rotation, lowdof, lag), each
-#                          calibrated by train_user_module.py in the LIBERO-Goal scene on the four tasks outside
-#                          Goal-6 (0, 2, 3, 9): 20 episodes of the policy under "do something", unsteered, the
-#                          synthetic operator watching and pushing or resting by the let-go rule, five start states
-#                          per task; that user's readout, noise TRANSLATION_NOISE drawn once per state; 3000 steps,
-#                          a fifth of the states held out, into
-#                          MODULES/<user>/ (default examples/pi05/mars/checkpoints/adapters/libero_sim). Extra flags
-#                          reach the trainer (e.g. --steps 2000); it has no --dry-run
-#   TRANSLATION_NOISE=0.5 user_study.sh 2
-#                          stage 2, second half: MARS with each user's module on the development split, over the
-#                          reversal depth (1, 2, 4, 6, 10 of the policy's 10 steps; DEPTHS picks some) x the
-#                          pinned prefix (5, 10, 25, 50), Goal-6 first
-#   CONTROL=1 DEPTHS="6 4 2 1" USERS="clean rotation lowdof lag" TRANSLATION_NOISE=0.5 user_study.sh 2
-#                          the control for MARS's depths: the same loop without a module (FRS at a partial
-#                          reversal), so a gain at a shallow depth can be told from the module's
-#   ARMS="frs teleop" TRANSLATION_NOISE=0.5 user_study.sh 1       only those arms (of frs, fc, teleop; fc needs FC_GAIN)
-#   ARMS="frs fc teleop floor ceiling" ... user_study.sh 1        with the anchors beside them (the policy alone
-#                                     under the arm's prompt and under the scene's own instruction: no user in them)
-#   SUITES="goal" ... user_study.sh 1                             only that suite (of object, goal), at any stage
-#   USERS="lag" TRANSLATION_NOISE=0.5 FC_GAIN=3 user_study.sh 1       only those users (of clean, rotation, lowdof, lag)
-#   SPLIT=1 ... user_study.sh 1       a run per knob value instead of one process per sweep: a few cells spread
-#                                     over every worker (each run loads the policy)
-#   TRANSLATION_NOISE=0.5 FC_GAIN=3 user_study.sh 1 --dry-run     validate every run without loading a policy
-#   GPUS="0" PER_GPU=2 user_study.sh 0    two runs at a time on GPU 0
+# The cell (configs/study_users.yaml): LIBERO-Goal tasks 1, 4, 5, 6, 7, 8, released lerobot/pi05_libero_finetuned
+# under "do something", the told policy's plan as the operator at every chunk and always pushing, seed 0, task
+# order sequential; translation noise 0.063 at every read. Tuning on each task's first 5 start states of the
+# schedule (30 trials), the test on its 11th to 20th (60 trials). FC at gain 1.5 (Kao et al.'s LIBERO value).
+# The users (configs/users/<user>.yaml, taken by configs/study_users_<user>.yaml):
+#   rotation  one fixed 3-D rotation of 60 degrees          lowdof  the vertical component dropped
+#   lag       a lag-and-turn field (curl 2, tau 0.5)
+# Per user:
+#   modules  one calibration (20 watched rollouts on tasks 0, 2, 3, 9, the user's readout, noise 0.063 drawn once per
+#            state), a module for depth 1 on it and one for depth 2 on the same states (train/train_user_module.py:
+#            3000 steps, batch 8, a fifth held out) with one validation, at the end, at depths 1 and 2
+#   tuning   FC over tau 5, 10, 20, 30, 40, 50; FRS at the full reversal over the pinned prefix 5, 10, 25, 50; MARS
+#            with the depth's module over depth 1, 2 x prefix 5, 10, 25, 50
+#   test     MARS at its tuned depth and prefix, FRS without a module at that depth and prefix (the ablation), FC,
+#            FRS at the full reversal
+# Picks (user_study_pick.py), stated before any run: a baseline's knob takes the larger value on a tie, MARS the
+# shallower depth and then the shorter prefix. A module is used whatever its open-loop check says (nobody is there
+# to gate it); its open-loop check goes into the report (user_study_report.py) beside the result.
+# Bar per user, stated before any run: MARS ahead of both tuned baselines by 15 points or more pooled, each with a
+# paired p below 0.05.
 #
-# Extra flags reach every run. Environment: OUT (default examples/pi05/mars/results/libero_sim/stage<N>), MODULES (where
-# the user modules are written and read, default examples/pi05/mars/checkpoints/adapters/libero_sim), GPUS (default
-# "0 1"), PER_GPU (runs per GPU at a time, default 3), BASE_PORT (default 8800; each worker takes its own), SEED
-# (default 0). A worker takes the next run as it finishes one. Every launch keeps its own record under
-# $OUT/logs/<launch time>/: each run's log and code_state.txt (HEAD, the working tree's status and its diff); a
-# --dry-run writes nothing under $OUT. A failed run is named and the others continue. notebooks/analyze.py reads
-# the run folders of $OUT (one operator timing profile at a time).
-
-set -uo pipefail
+#   user_study.sh [--dry-run]
+# Environment: USERS (default "rotation lowdof lag"), GPUS (default "0 1"), WORKERS (runs at once on a GPU,
+# default 4; three of them take the trainers first, a trainer holds about 12 GB), BASE_PORT (default 9100), ROOT
+# (the results, default examples/pi05/mars/results/libero_sim/replication/users) and MODULES (the user modules,
+# default examples/pi05/mars/checkpoints/adapters/libero_sim). Output: ROOT/<user>/{tune/<run>, test/<arm>},
+# MODULES/<user>/d<depth>, ROOT/logs/{times.txt, <user>_<job>.log, code_state.txt}.
+set -uf -o pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-RUN="${HERE}/../run.sh"
-REPO_ROOT="$(cd -- "${HERE}/../../../../.." && pwd)"
-
-STAGE="${1:?usage: user_study.sh STAGE [experiment flags...]}"
-shift
-OUT="${OUT:-examples/pi05/mars/results/libero_sim/stage${STAGE}}"
-read -r -a GPU_LIST <<<"${GPUS:-0 1}"
-PER_GPU="${PER_GPU:-3}"
-BASE_PORT="${BASE_PORT:-8800}"
-SEED="${SEED:-0}"
-SUITES="${SUITES:-object goal}"
-SPACEMOUSE="--set policy_operator.update_every_steps=20 --set policy_operator.delay_steps=4"
-FC_MODE="--set control.mode=shared_flow_control"
-FC_ROTATION="--set control.zeroed_dims=[rotation]" # Kao et al. on LIBERO: rotation 0 in the steered steps
-MODULES="${MODULES:-examples/pi05/mars/checkpoints/adapters/libero_sim}" # the user modules: <user>/user.pt
-[[ "${STAGE}" == modules ]] && OUT="${MODULES}" # the trainer's logs go with its modules
-
-# A job is "<name> <experiment flags>"; no flag holds a space. Longer jobs first: workers take them in order.
-JOBS=()
-add_sweep() { # name key values flags...: one process running a block per value, or with SPLIT=1 a job per value
-    local name=$1 key=$2 values=$3 value
-    shift 3
-    if [[ "${SPLIT:-0}" == 1 ]]; then
-        for value in ${values//,/ }; do JOBS+=("${name}_${value} $* --set ${key}=${value}"); done
-    else
-        JOBS+=("${name} $* --sweep ${key}=${values}")
-    fi
-}
-case "${STAGE}" in
-    0)
-        for suite in ${SUITES}; do
-            c="study_${suite}.yaml"
-            JOBS+=("${suite}_fc_immediate --config ${c} ${FC_MODE} --sweep control.tau=10,25,50")
-            JOBS+=("${suite}_frs_immediate --config ${c} --sweep control.n_reversal_steps=2,6,10")
-            JOBS+=("${suite}_fc --config ${c} ${FC_MODE} ${SPACEMOUSE} --sweep control.tau=10,25,50")
-            JOBS+=("${suite}_frs --config ${c} ${SPACEMOUSE} --sweep control.n_reversal_steps=2,6,10")
-        done
-        for suite in ${SUITES}; do
-            c="study_${suite}.yaml"
-            JOBS+=("${suite}_floor --config ${c} --set control.mode=policy")
-            JOBS+=("${suite}_ceiling --config ${c} --set control.mode=policy --set prompt=task")
-        done
-        ;;
-    gain)
-        : "${TRANSLATION_NOISE:?the gain step needs TRANSLATION_NOISE, the translation noise every user carries (the study uses 0.5)}"
-        for gain in 1.5 3 5 8 12; do # one run each, so they spread over the workers
-            for tau in 10 50; do
-                for suite in ${SUITES}; do
-                    JOBS+=("${suite}_gain${gain}_tau${tau} --config study_${suite}.yaml ${FC_MODE} ${FC_ROTATION} --set control.translation_noise=${TRANSLATION_NOISE} --set control.ic_gain=${gain} --set control.tau=${tau}")
-                done
-            done
-        done
-        ;;
-    1)
-        : "${TRANSLATION_NOISE:?stage 1 needs TRANSLATION_NOISE, the translation noise every user carries (the study uses 0.5)}"
-        translation_noise="--set control.translation_noise=${TRANSLATION_NOISE}"
-        ARMS="${ARMS:-frs fc teleop}"
-        USERS="${USERS:-clean rotation lowdof lag}"
-        if [[ " ${ARMS} " == *" fc "* ]]; then
-            : "${FC_GAIN:?stage 1 needs FC_GAIN for the fc arm, the gain the gain step chose}"
-        fi
-        fc="${FC_MODE} ${FC_ROTATION} --set control.ic_gain=${FC_GAIN:-}"
-        # only teleop executes the user's rotation and gripper, so only it carries their noise
-        teleop_noise="--set control.rotation_noise=${ROTATION_NOISE:-0.04} --set control.gripper_noise=${GRIPPER_NOISE:-1.0}"
-        for arm in fc frs teleop; do # the longer sweeps first
-            [[ " ${ARMS} " == *" ${arm} "* ]] || continue
-            for suite in ${SUITES}; do
-                for user in ${USERS}; do
-                    c="study_${suite}_${user}.yaml"
-                    [[ "${user}" == clean ]] && c="study_${suite}.yaml"
-                    case "${arm}" in
-                        fc) add_sweep "${suite}_${user}_fc" control.tau 5,10,20,30,40,50 --config "${c}" ${fc} ${translation_noise} ;;
-                        frs) add_sweep "${suite}_${user}_frs" control.pinned_steps 5,10,25,50 --config "${c}" ${translation_noise} ;;
-                        teleop) JOBS+=("${suite}_${user}_teleop --config ${c} --set control.mode=teleop ${translation_noise} ${teleop_noise}") ;;
-                    esac
-                done
-            done
-        done
-        for suite in ${SUITES}; do # the anchors, on request: the policy alone, so no user and no noise in them
-            if [[ " ${ARMS} " == *" floor "* ]]; then
-                JOBS+=("${suite}_floor --config study_${suite}.yaml --set control.mode=policy")
-            fi
-            if [[ " ${ARMS} " == *" ceiling "* ]]; then
-                JOBS+=("${suite}_ceiling --config study_${suite}.yaml --set control.mode=policy --set prompt=task")
-            fi
-        done
-        ;;
-    modules)
-        : "${TRANSLATION_NOISE:?the modules stage needs TRANSLATION_NOISE, the noise of the readout they calibrate on}"
-        for user in ${USERS:-rotation lowdof lag}; do
-            JOBS+=("module_${user} --config ${HERE}/../configs/study_goal_${user}.yaml --set scene.task_ids=[0,2,3,9] --out ${MODULES}/${user} --episodes 0 --open-episodes 20 --sigma ${TRANSLATION_NOISE} ${TRANSLATION_NOISE} --frozen-noise --steps 3000 --val-frac 0.2 --log-every 300")
-        done
-        ;;
-    2)
-        : "${TRANSLATION_NOISE:?stage 2 needs TRANSLATION_NOISE, the translation noise every user carries (the study uses 0.5)}"
-        for suite in goal object; do # Goal-6 first: stage 1 found the gap to close there
-            [[ " ${SUITES} " == *" ${suite} "* ]] || continue
-            for depth in ${DEPTHS:-10 6 4 2 1}; do # the longer runs first
-                for user in ${USERS:-rotation lowdof lag}; do
-                    c="study_${suite}_${user}.yaml"
-                    [[ "${user}" == clean ]] && c="study_${suite}.yaml"
-                    if [[ "${CONTROL:-0}" == 1 ]]; then # the same loop without a module: FRS at this depth
-                        add_sweep "${suite}_${user}_frs_d${depth}" control.pinned_steps 5,10,25,50 --config "${c}" \
-                            --set "control.n_reversal_steps=${depth}" --set "control.translation_noise=${TRANSLATION_NOISE}"
-                    else
-                        add_sweep "${suite}_${user}_mars_d${depth}" control.pinned_steps 5,10,25,50 --config "${c}" \
-                            --set "control.reversal_adapter.learned=${MODULES}/${user}/user.pt" --set "control.n_reversal_steps=${depth}" \
-                            --set "control.translation_noise=${TRANSLATION_NOISE}"
-                    fi
-                done
-            done
-        done
-        ;;
+cd "${HERE}/../../../../.."
+export ROOT="${ROOT:-examples/pi05/mars/results/libero_sim/replication/users}"
+export MODULES="${MODULES:-examples/pi05/mars/checkpoints/adapters/libero_sim}" # <user>/d<depth>/
+USERS="${USERS:-rotation lowdof lag}"
+BASE_PORT="${BASE_PORT:-9100}"
+DRY=0
+case "${1:-}" in
+    "") ;;
+    --dry-run) DRY=1 ;;
     *)
-        echo "Stage ${STAGE} is not set up yet; 0, gain, 1, modules and 2 are." >&2
+        echo "usage: user_study.sh [--dry-run]   (got: $*; nothing was launched)" >&2
         exit 2
         ;;
 esac
+SLOT_GPUS=() TRAINER_SLOTS=" "
+for gpu in ${GPUS:-0 1}; do
+    for ((worker = 0; worker < ${WORKERS:-4}; worker++)); do
+        ((worker < 3)) && TRAINER_SLOTS+="${#SLOT_GPUS[@]} "
+        SLOT_GPUS+=("${gpu}")
+    done
+done
+NOISE="--set control.translation_noise=0.063"
+FC="--set control.mode=shared_flow_control --set control.zeroed_dims=[rotation] --set control.ic_gain=1.5"
+TUNE="--n-trials 30"
+TEST="--n-trials 60 --set experiment.first_occurrence=10"
+TUNE_RUNS="fc_tau5 fc_tau10 fc_tau20 fc_tau30 fc_tau40 fc_tau50 frs_p5 frs_p10 frs_p25 frs_p50"
+for depth in 1 2; do for prefix in 5 10 25 50; do TUNE_RUNS+=" mars_d${depth}_p${prefix}"; done; done
 
-run_job() { # slot name flags...: one run on the slot's GPU and port; names a failure without stopping
-    local slot=$1 name=$2
-    shift 2
-    local gpu=${GPU_LIST[$((slot % ${#GPU_LIST[@]}))]}
-    echo "[slot ${slot}, GPU ${gpu}] ${name}"
-    local command=(experiment "$@" --seed "${SEED}" --output-dir "${OUT}" --port "$((BASE_PORT + slot))")
-    if [[ "${STAGE}" == modules ]]; then # the trainer, on its own port (it builds a session as a run does)
-        command=(python "${HERE}/../train_user_module.py" "$@" --seed "${SEED}" --set "server.port=$((BASE_PORT + slot))")
-    fi
-    if ! CUDA_VISIBLE_DEVICES="${gpu}" MUJOCO_EGL_DEVICE_ID="${gpu}" "${RUN}" "${command[@]}" "${EXTRA[@]}" \
-        >"${LOGS}/${name}.log" 2>&1; then
-        echo "FAILED ${name} (see ${LOGS}/${name}.log)"
-        return 1
-    fi
+study() { # user: its study file (the cell through the user's readout)
+    local file="examples/pi05/mars/libero/configs/study_users_$1.yaml"
+    [[ -f "${file}" ]] || { echo "unknown user $1 (no ${file})" >&2; exit 2; }
+    echo "${file}"
 }
 
-next_job() { # the index of the next job not yet taken (nothing when none is left), one worker at a time
+# Jobs are "<kind> <user> <name>"; the trainers' queue and the runs' queue, the longer runs first within a kind.
+TRAIN_JOBS=() RUN_JOBS=()
+for user in ${USERS}; do study "${user}" >/dev/null || exit 2; TRAIN_JOBS+=("train ${user} d1"); done
+for user in ${USERS}; do TRAIN_JOBS+=("train ${user} d2"); done
+for run in ${TUNE_RUNS}; do
+    [[ "${run}" == mars_* ]] && continue
+    for user in ${USERS}; do RUN_JOBS+=("tune ${user} ${run}"); done
+done
+for run in ${TUNE_RUNS}; do
+    [[ "${run}" == mars_* ]] || continue
+    for user in ${USERS}; do RUN_JOBS+=("tune ${user} ${run}"); done
+done
+for arm in fc frs mars frs_shallow; do
+    for user in ${USERS}; do RUN_JOBS+=("test ${user} ${arm}"); done
+done
+
+if ((DRY)); then
+    LOGS="$(mktemp -d)"
+else
+    LOGS="${ROOT}/logs"
+    mkdir -p "${LOGS}"
+    { git rev-parse HEAD; git status --short; } >"${LOGS}/code_state.txt"
+fi
+QUEUE="$(mktemp -d)"
+echo 0 >"${QUEUE}/train"
+echo 0 >"${QUEUE}/run"
+note() { echo "$(date +%H:%M) $*" >>"${LOGS}/times.txt"; }
+
+next_job() { # queue name, its length: the index of the next job not yet taken, one worker at a time
     (
         flock 9
         local i
-        i=$(<"${QUEUE}/next")
-        if ((i < ${#JOBS[@]})); then
+        i=$(<"${QUEUE}/$1")
+        if ((i < $2)); then
             echo "${i}"
-            echo $((i + 1)) >"${QUEUE}/next"
+            echo $((i + 1)) >"${QUEUE}/$1"
         fi
     ) 9>"${QUEUE}/lock"
 }
 
-EXTRA=("$@")
-slots=$((${#GPU_LIST[@]} * PER_GPU))
-out_dir="${OUT}"
-[[ "${out_dir}" == /* ]] || out_dir="${REPO_ROOT}/${out_dir}"
-if [[ " ${EXTRA[*]} " == *" --dry-run "* ]]; then
-    slots=1 # nothing is loaded: one after the other, and nothing of a finished stage is touched
-    LOGS="$(mktemp -d)"
-else
-    LOGS="${out_dir}/logs/$(date +%Y%m%d_%H%M%S)" # a launch's own record: an earlier one is never overwritten
-    mkdir -p "${LOGS}"
-    {
-        echo "stage ${STAGE}, $(date -Iseconds), HEAD $(git -C "${REPO_ROOT}" rev-parse HEAD)"
-        echo "TRANSLATION_NOISE=${TRANSLATION_NOISE:-} ROTATION_NOISE=${ROTATION_NOISE:-0.04} GRIPPER_NOISE=${GRIPPER_NOISE:-1.0} FC_GAIN=${FC_GAIN:-} ARMS=${ARMS:-} USERS=${USERS:-} SUITES=${SUITES} DEPTHS=${DEPTHS:-} CONTROL=${CONTROL:-0} SEED=${SEED} flags: ${EXTRA[*]:-}"
-        git -C "${REPO_ROOT}" status --short -- src/lerobot examples/pi05/mars/libero
-        git -C "${REPO_ROOT}" diff HEAD -- src/lerobot examples/pi05/mars/libero
-    } >"${LOGS}/code_state.txt"
-fi
-QUEUE="$(mktemp -d)"
-echo 0 >"${QUEUE}/next"
-echo "stage ${STAGE}: ${#JOBS[@]} runs, ${slots} at a time, into ${OUT}; logs in ${LOGS}"
-pids=()
-for ((slot = 0; slot < slots; slot++)); do
-    (
-        set -f # a job's flags are split on spaces below, never matched against file names
-        failed=0
-        while i=$(next_job) && [[ -n "${i}" ]]; do
-            # shellcheck disable=SC2086  # split on purpose
-            run_job "${slot}" ${JOBS[$i]} || failed=1
+await() { # file, the marker that says it will never come: 0 once the file is there and no longer growing
+    local size=-1 now
+    while :; do
+        [[ -e "$2" ]] && return 1
+        if [[ -e "$1" ]]; then
+            now=$(stat -c %s "$1")
+            [[ "${now}" == "${size}" ]] && return 0
+            size=${now}
+        fi
+        sleep 30
+    done
+}
+
+experiment() { # slot user out-dir log flags...: one run of run.sh experiment in the user's cell
+    local slot=$1 user=$2 out=$3 log=$4 gpu=${SLOT_GPUS[$1]} extra=()
+    shift 4
+    ((DRY)) && extra=(--dry-run)
+    CUDA_VISIBLE_DEVICES=${gpu} MUJOCO_EGL_DEVICE_ID=${gpu} examples/pi05/mars/libero/run.sh experiment \
+        --config "$(study "${user}")" "$@" --output-dir "${out}" --port $((BASE_PORT + slot)) "${extra[@]}" >"${log}" 2>&1
+}
+
+train() { # slot user d<depth>: the depth 1 trainer collects the user's states, the depth 2 trainer reuses them
+    local slot=$1 user=$2 name=$3 gpu=${SLOT_GPUS[$1]} dir="${MODULES}/$2/$3" states=()
+    if ((DRY)); then
+        note "dry: train ${user} ${name}"
+        return 0
+    fi
+    mkdir -p "${dir}"
+    if [[ "${name}" != d1 ]]; then
+        await "${MODULES}/${user}/d1/states.pt" "${MODULES}/${user}/d1/failed" || { touch "${dir}/failed"; return 1; }
+        states=(--states "${MODULES}/${user}/d1/states.pt")
+    fi
+    { date -Iseconds; git rev-parse HEAD; } >"${dir}/launch.txt"
+    CUDA_VISIBLE_DEVICES=${gpu} MUJOCO_EGL_DEVICE_ID=${gpu} examples/pi05/mars/libero/run.sh python \
+        examples/pi05/mars/libero/train/train_user_module.py --config "$(study "${user}")" \
+        --set 'scene.task_ids=[0,2,3,9]' --set "server.port=$((BASE_PORT + slot))" --out "${dir}" --episodes 0 \
+        --open-episodes 20 --sigma 0.063 0.063 --frozen-noise --steps 3000 --val-frac 0.2 --log-every 3000 \
+        --val-depths 1 2 --seed 0 --depth "${name#d}" "${states[@]}" >"${dir}/train.log" 2>&1 ||
+        { touch "${dir}/failed"; return 1; }
+}
+
+tune() { # slot user run: one tuning run; a MARS run waits for its depth's module
+    local slot=$1 user=$2 run=$3 out="${ROOT}/$2/tune/$3" value depth module
+    value=${run##*_}
+    case "${run}" in
+        fc_tau*) set -- ${FC} --set control.tau="${value#tau}" ;;
+        frs_p*) set -- --set control.pinned_steps="${value#p}" ;;
+        mars_d*)
+            depth=${run#mars_d}
+            depth=${depth%%_*}
+            module="${MODULES}/${user}/d${depth}/user.pt"
+            if ((!DRY)); then
+                await "${module}" "${MODULES}/${user}/d${depth}/failed" || return 1
+            fi
+            set -- --set control.reversal_adapter.learned="${module}" --set control.n_reversal_steps="${depth}" --set control.pinned_steps="${value#p}"
+            ;;
+    esac
+    # shellcheck disable=SC2086  # the flags are words; no flag holds a space, and globbing is off
+    experiment "${slot}" "${user}" "${out}" "${LOGS}/${user}_${run}.log" ${TUNE} ${NOISE} "$@"
+}
+
+test_arm() { # slot user arm: one test run at the user's tuned settings, once all of its tuning runs have ended
+    local slot=$1 user=$2 arm=$3 picks run
+    if ((DRY)); then
+        picks="FC_TAU=50 FRS_PREFIX=25 MARS_DEPTH=1 MARS_PREFIX=25"
+    else
+        for run in ${TUNE_RUNS}; do
+            until [[ -e "${ROOT}/${user}/tune/${run}.ended" ]]; do sleep 30; done
         done
-        exit "${failed}"
-    ) &
-    pids+=($!)
-done
-status=0
-for pid in "${pids[@]}"; do
-    wait "${pid}" || status=1
-done
-rm -rf "${QUEUE}"
-echo "stage ${STAGE} complete: ${OUT}$([[ ${status} -eq 0 ]] || echo ' (with failed runs)')"
-exit "${status}"
+        picks=$(examples/pi05/mars/libero/run.sh python "${HERE}/user_study_pick.py" "${user}" 2>>"${LOGS}/picks.err" | tail -n 1)
+    fi
+    local FC_TAU="" FRS_PREFIX="" MARS_DEPTH="" MARS_PREFIX=""
+    eval "${picks}" # KEY=number words, written by user_study_pick.py
+    case "${arm}" in
+        fc) [[ -n "${FC_TAU}" ]] || return 1; set -- ${FC} --set control.tau="${FC_TAU}" ;;
+        frs) [[ -n "${FRS_PREFIX}" ]] || return 1; set -- --set control.pinned_steps="${FRS_PREFIX}" ;;
+        mars) [[ -n "${MARS_DEPTH}" ]] || return 1; set -- --set control.reversal_adapter.learned="${MODULES}/${user}/d${MARS_DEPTH}/user.pt" --set control.n_reversal_steps="${MARS_DEPTH}" --set control.pinned_steps="${MARS_PREFIX}" ;;
+        frs_shallow) [[ -n "${MARS_DEPTH}" ]] || return 1; set -- --set control.n_reversal_steps="${MARS_DEPTH}" --set control.pinned_steps="${MARS_PREFIX}" ;;
+    esac
+    # shellcheck disable=SC2086
+    experiment "${slot}" "${user}" "${ROOT}/${user}/test/${arm}" "${LOGS}/${user}_test_${arm}.log" ${TEST} ${NOISE} "$@"
+}
+
+run_job() { # slot "<kind> <user> <name>"
+    local slot=$1 kind user name status
+    read -r kind user name <<<"$2"
+    note "launch ${kind} ${user} ${name} on gpu${SLOT_GPUS[$slot]}"
+    case "${kind}" in
+        train) train "${slot}" "${user}" "${name}" ;;
+        tune) tune "${slot}" "${user}" "${name}" ;;
+        test) test_arm "${slot}" "${user}" "${name}" ;;
+    esac
+    status=$?
+    [[ "${kind}" == tune ]] && ((!DRY)) && { mkdir -p "${ROOT}/${user}/tune"; touch "${ROOT}/${user}/tune/${name}.ended"; }
+    note "${kind} ${user} ${name} ended (exit ${status})"
+}
+
+worker() { # slot: a trainer slot empties the trainers' queue first; then every slot takes runs until none is left
+    local slot=$1 i
+    if [[ "${TRAINER_SLOTS}" == *" ${slot} "* ]]; then
+        while i=$(next_job train ${#TRAIN_JOBS[@]}) && [[ -n "${i}" ]]; do run_job "${slot}" "${TRAIN_JOBS[$i]}"; done
+    fi
+    while i=$(next_job run ${#RUN_JOBS[@]}) && [[ -n "${i}" ]]; do run_job "${slot}" "${RUN_JOBS[$i]}"; done
+}
+
+echo "users ${USERS}: ${#TRAIN_JOBS[@]} trainers, ${#RUN_JOBS[@]} runs, ${#SLOT_GPUS[@]} workers, into ${ROOT}; logs in ${LOGS}"
+if ((DRY)); then
+    SLOT_GPUS=(0)
+    TRAINER_SLOTS=" 0 "
+    worker 0
+else
+    for slot in "${!SLOT_GPUS[@]}"; do worker "${slot}" & done
+    wait
+fi
+note "all done"
+grep -c "exit 0" "${LOGS}/times.txt"
+grep -v "exit 0\|launch\|dry:" "${LOGS}/times.txt" | tail -n 20

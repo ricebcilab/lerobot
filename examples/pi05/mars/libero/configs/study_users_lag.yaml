@@ -1,0 +1,2 @@
+# The user study's cell (study_users.yaml) through the lag user's readout (users/lag.yaml).
+extends: [study_users.yaml, users/lag.yaml]

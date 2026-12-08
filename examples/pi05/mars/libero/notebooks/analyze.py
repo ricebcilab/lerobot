@@ -4,23 +4,24 @@ A run directory holds `config.yaml` (resolved settings, schedule and the
 matrices in force), `trials.jsonl` (one record per completed trial) and per
 trial a `.npz` of step arrays. Every trial row is tagged with the run's
 *method* (FC = shared flow control, FRS = flow reversal steering without an
-adapter, MARS = flow reversal with a reversal adapter, the method formerly
-called FRS-RA (old notebooks may still say so; `LEGACY_METHODS` maps it), Teleop
-= the operator's command alone, no policy (mode `teleop`), or a
-policy-only anchor: floor = the arm's prompt, ceiling = the scene's own
-instruction), its *depth* (`tau`, the chunk steps the command is written into,
-for FC runs recorded with Kao et al.'s knobs, `n_guided_steps` for older FC runs,
-where it counted denoising steps; `n_reversal_steps` for the reversal arms) and
+adapter, MARS = flow reversal with a reversal adapter, Teleop = the operator's
+command alone, no policy (mode `teleop`), or a policy-only anchor: floor = the
+arm's prompt, ceiling = the scene's own instruction), its *depth* (`tau`, the
+chunk steps the command is written into, for FC; `n_reversal_steps` for the
+reversal arms) and
 who the operator was. Authority is
 measured, not scheduled: `step_authority` reads it off the recorded arrays, and
 the plots put every method/depth cell at its measured user authority.
 
 Pairing requires recorded pair IDs and matching initial-state hashes.
 
-Sections: loading, tables, paired tests, per-trial metrics from the step arrays, plots.
+Sections: loading, tables, paired tests, per-trial metrics from the step arrays, plots, and the report of a
+study whose trials carry a scene's outcome (`analyze.py report RUN_FOLDER...`).
 """
 
+import argparse
 import json
+from collections import Counter
 from itertools import combinations
 from pathlib import Path
 
@@ -34,10 +35,6 @@ from lerobot.policies.steering import DEADBAND
 
 METHODS = ("Teleop", "FC", "FRS", "MARS", "policy (floor)", "policy (ceiling)")
 STEERED = ("FC", "FRS", "MARS")
-LEGACY_METHODS = {"FRS-RA": "MARS"}  # the adapted arm's old name, accepted wherever a method is named
-# Trial fields renamed on 2026-11-16, when the rotation and the gripper got a noise of their own: old runs load
-# under the new names.
-LEGACY_COLUMNS = {"input_noise": "translation_noise", "input_gain": "translation_gain"}
 CHUNK_SIZE = 50  # pi0.5's action chunk: FC's `tau: null` writes the whole chunk
 # One fixed colour per method in every figure (identity is never cycled). The three
 # steered hues are colourblind-safe as a set (worst adjacent CVD dE 9.2); the anchors
@@ -97,16 +94,15 @@ def method_of(config: dict) -> str:
         return "policy (ceiling)" if config.get("prompt") == PROMPT_FROM_TASK else "policy (floor)"
     if mode == "teleop":
         return "Teleop"  # the operator alone, as on the cursor: its translation, rotation and gripper
-    return mode  # shared_override: not part of the study
+    return mode
 
 
 def depth_of(config: dict) -> float:
     """Denoising steps the operator controls; NaN for modes without a depth."""
     mode = config["mode"]
     if mode == "shared_flow_control":
-        if "tau" in config:  # Kao et al.'s knobs: chunk steps (null = the whole chunk)
-            return float(CHUNK_SIZE if config["tau"] is None else config["tau"])
-        return float(config["n_guided_steps"])  # older runs: denoising steps
+        tau = config.get("tau")  # Kao et al.'s knob: chunk steps (null = the whole chunk)
+        return float(CHUNK_SIZE if tau is None else tau)
     if mode == "shared_flow_reversal_steering":
         depth = config.get("n_reversal_steps")
         return float(NUM_INFERENCE_STEPS if depth is None else depth)  # None = full reversal
@@ -134,7 +130,6 @@ def load_run(run_dir: Path) -> tuple[pd.DataFrame, dict]:
     config = yaml.safe_load((run_dir / "config.yaml").read_text())
     columns = ["trial", "task_id", "success", "steps", "duration_s", "steps_file", "mode_expressed"]
     df = pd.DataFrame(trials, columns=columns) if not trials else pd.DataFrame(trials)
-    df = df.rename(columns=LEGACY_COLUMNS)
     df["success"] = df["success"].astype(bool)
     method, depth = method_of(config), depth_of(config)
     df["run"] = run_dir.name
@@ -300,10 +295,8 @@ def paired_test(
     continuous one; both report `p`. `paired_test(trials, "run", a, b)` compares two
     runs trial by trial; `paired_test(trials[trials.depth == 4], "method", "FRS",
     "MARS", ["task_id", "trial"])` compares two methods at one depth, paired by scene
-    reset and pooled over tasks. Method names may use the old "FRS-RA".
+    reset and pooled over tasks.
     """
-    if by == "method":
-        a, b = LEGACY_METHODS.get(a, a), LEGACY_METHODS.get(b, b)
     required = ["pair_id", "initial_state_hash"]
     selected = trials[trials[by].isin([a, b])]
     if any(k not in selected for k in required) or selected[required].isna().any().any():
@@ -748,3 +741,168 @@ def plot_best_vs_best(selected: pd.DataFrame, ax, metric: str = "success", title
         ax.yaxis.set_major_locator(MaxNLocator(5))
         ax.spines["left"].set_bounds(0, peak)
     return table, comparisons
+
+
+# ---------------------------------------------------------------- the report of a study with scene outcomes
+
+SCENE_KEYS = ("initial_state_hash", "image_hash")  # two arms' trials of one scene agree on these
+
+
+def arm_summary(trials: pd.DataFrame, metric: str = "joint") -> dict:
+    """One arm's counts: its trials, those that succeeded, those that touched an obstacle, those that met
+    `metric` (overall, per task and per obstacle on the way), the scenes in which the trial of every task met
+    it (`every_task`; a scene is an initial state with a layout), and the first touches."""
+    met = trials[metric].astype(bool)
+    # a scene: one initial state as one reset and one layout left it (the fields a record has of these)
+    keyed = trials.assign(_met=met)
+    if "assignment" in trials:
+        keyed["assignment"] = trials["assignment"].map(json.dumps)
+    key = ["group", *(k for k in ("init_state_id", "env_seed", "layout_seed", "assignment") if k in trials)]
+    touches = trials.get("first_contact", [])
+    contacts = Counter(f"{c['obstacle']}/{c['with']}" for c in touches if isinstance(c, dict))
+    on_the_way = trials["on_the_way"] if "on_the_way" in trials else pd.Series(None, index=trials.index)
+    return {
+        "trials": len(trials),
+        "success": int(trials["success"].sum()),
+        "violation": int(trials["violation"].astype(bool).sum()) if "violation" in trials else 0,
+        metric: int(met.sum()),
+        "by_task": {int(task): int(rows.sum()) for task, rows in met.groupby(trials["task_id"])},
+        "by_obstacle": {str(name): int(rows.sum()) for name, rows in met.groupby(on_the_way)},
+        "every_task": int(keyed.groupby(key, dropna=False)["_met"].all().sum()),
+        "first_contacts": dict(contacts),
+    }
+
+
+def paired_difference(
+    first: pd.DataFrame,
+    second: pd.DataFrame,
+    metric: str = "joint",
+    cluster: str = "init_state_id",
+    draws: int = 50000,
+    seed: int = 0,
+) -> dict:
+    """`first` minus `second` on `metric` over the same trials: the trials one arm meets and the other does
+    not, the difference in points, and its 95% interval from resampling the initial states (the trials of one
+    initial state are not independent). Raises `ValueError` unless both hold the same trials of the same
+    scenes."""
+    a, b = (frame.set_index(["group", "pair_id"]) for frame in (first, second))
+    if not a.index.is_unique or sorted(a.index) != sorted(b.index):
+        raise ValueError("the two arms' records are not of the same trials")
+    b = b.loc[a.index]
+    for key in SCENE_KEYS:
+        if key in a and (a[key] != b[key]).any():
+            raise ValueError(f"the two arms' trials did not share their scenes ({key} differs)")
+    diff = a[metric].astype(int).to_numpy() - b[metric].astype(int).to_numpy()
+    clusters = a[cluster].to_numpy()
+    by_cluster = np.array([diff[clusters == c].mean() for c in pd.unique(clusters)])  # in the trials' order
+    picks = np.random.default_rng(seed).integers(len(by_cluster), size=(draws, len(by_cluster)))
+    return {
+        "gained": int((diff > 0).sum()),
+        "lost": int((diff < 0).sum()),
+        "difference_pp": float(100 * diff.mean()),
+        "ci95_pp": np.percentile(100 * by_cluster[picks].mean(axis=1), [2.5, 97.5]).tolist(),
+    }
+
+
+def build_report(run_dirs: list[Path], metric: str = "joint", comparisons=()) -> dict:
+    """The report of the runs in `run_dirs`: each arm's summary (an arm is a run's recorded `arm`, else its
+    folder's name; several run folders of one arm are pooled) and, per `(first, second)` of `comparisons` run
+    for both, their paired difference. Trials pair within a parent folder: run folders side by side met the
+    same scenes."""
+    frames: dict[str, list[pd.DataFrame]] = {}
+    readouts = set()
+    for run_dir in sorted(Path(d) for d in run_dirs):
+        trials, config = load_run(run_dir)
+        trials["group"] = str(run_dir.parent)
+        frames.setdefault(str(config.get("arm") or run_dir.name), []).append(trials)
+        corruption = config.get("corruption")
+        label = "no corruption" if corruption is None else json.dumps(corruption, sort_keys=True)
+        readouts.add(f"{label}, noise {float(config.get('translation_noise') or 0):g}")
+    arms = {arm: pd.concat(parts, ignore_index=True) for arm, parts in frames.items()}
+    return {
+        "runs": [str(d) for d in sorted(Path(d) for d in run_dirs)],
+        "metric": metric,
+        "readout": sorted(readouts),
+        "arms": {arm: arm_summary(trials, metric) for arm, trials in arms.items()},
+        "paired": {
+            f"{first} - {second}": paired_difference(arms[first], arms[second], metric)
+            for first, second in comparisons
+            if first in arms and second in arms
+        },
+    }
+
+
+def report_markdown(report: dict) -> str:
+    metric = report["metric"]
+    tasks = sorted({task for arm in report["arms"].values() for task in arm["by_task"]})
+    obstacles = sorted({name for arm in report["arms"].values() for name in arm["by_obstacle"]})
+    columns = [*(f"Task {t}" for t in tasks), *(f"Past {name}" for name in obstacles)]
+    lines = [
+        f"# {metric}: {len(report['runs'])} runs",
+        "",
+        f"Readout: {'; '.join(report['readout'])}.",
+        "",
+        f"| Arm | Trials | Success | Touched | {metric} | {' | '.join(columns)} | Every task of a scene |",
+        "|---|---:|---:|---:|---:|" + "---:|" * (len(columns) + 1),
+    ]
+    for arm, m in report["arms"].items():
+        cells = [m["by_task"].get(t, 0) for t in tasks] + [
+            m["by_obstacle"].get(name, 0) for name in obstacles
+        ]
+        lines.append(
+            f"| {arm} | {m['trials']} | {m['success']} | {m['violation']} | {m[metric]} | "
+            f"{' | '.join(str(c) for c in cells)} | {m['every_task']} |"
+        )
+    if report["paired"]:
+        lines += [
+            "",
+            "| First minus second | Gained | Lost | Difference (points) | 95% interval |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for names, m in report["paired"].items():
+            first, second = names.split(" - ")
+            low, high = m["ci95_pp"]
+            lines.append(
+                f"| {first} minus {second} | {m['gained']} | {m['lost']} | {m['difference_pp']:+.1f} | "
+                f"[{low:+.1f}, {high:+.1f}] |"
+            )
+    contacts = {arm: m["first_contacts"] for arm, m in report["arms"].items() if m["first_contacts"]}
+    if contacts:
+        lines += ["", "First touches (obstacle/what touched it): "]
+        lines += [
+            f"- {arm}: " + ", ".join(f"{k} {v}" for k, v in sorted(c.items())) for arm, c in contacts.items()
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description="Reports from runs written by experiment.py.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    report = commands.add_parser(
+        "report", help="count the arms of a study whose trials carry a scene's outcome"
+    )
+    report.add_argument("runs", nargs="+", type=Path, help="run folders, or folders of run folders")
+    report.add_argument(
+        "--metric", default="joint", help="the trial record's column to count (default: joint)"
+    )
+    report.add_argument(
+        "--compare", nargs="*", default=[], metavar="A:B", help="arm pairs to compare on their shared trials"
+    )
+    report.add_argument("--out", type=Path, default=None, help="write <out>.json and <out>.md")
+    args = parser.parse_args(argv)
+    run_dirs = [run for d in args.runs for run in ([d] if (d / "trials.jsonl").exists() else find_runs(d))]
+    if not run_dirs:
+        raise SystemExit(f"no run with trials under {', '.join(map(str, args.runs))}")
+    comparisons = [tuple(pair.split(":", 1)) for pair in args.compare]
+    summary = build_report(run_dirs, args.metric, comparisons)
+    text = report_markdown(summary)
+    print(text)
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.with_suffix(".json").write_text(json.dumps(summary, indent=2))
+        args.out.with_suffix(".md").write_text(text)
+        print(f"wrote {args.out.with_suffix('.json')} and {args.out.with_suffix('.md')}")
+
+
+if __name__ == "__main__":
+    main()

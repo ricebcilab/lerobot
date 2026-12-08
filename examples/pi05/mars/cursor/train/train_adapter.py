@@ -626,8 +626,8 @@ def task_loss(policy, task, obs, chunk, z, t, lambda_id):
     """Flow matching through the adapted field on the policy's interpolation x_t = (1 - t) z + t a (the cursor's
     time convention, t = 0 noise; a the chunk in normalized units), plus the pull of A, b toward the identity.
     Returns the loss and its two parts. The core's `LearnedTaskModule.field_loss` on this policy and observation."""
-    return LearnedTaskModule.field_loss(task.bind(obs), lambda x, t_: policy(obs, x, t_), chunk / policy.action_scale,
-                                        z, t, lambda_id, n_dims=2)
+    return LearnedTaskModule.field_loss(task.bind(obs), lambda x, t_: policy(obs, x, t_), z,
+                                        chunk / policy.action_scale, t, lambda_id, n_dims=2)
 
 
 def field_loss(policy, user, task, free, latent, bci, weight=None):

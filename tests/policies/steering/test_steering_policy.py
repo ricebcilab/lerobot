@@ -487,7 +487,7 @@ def test_a_task_batch_is_normalized_by_the_statistics_it_needs(tmp_path):
     loss, parts = steering({**batch, "kind": "task", "chunk": chunk, "noise": z, "time": t})
     normalized = (chunk - 0.1 * torch.arange(3.0)) / (0.5 + 0.25 * torch.arange(3.0))
     bound = steering.adapter.task.bind(steering._adapter_view(steering.observation(batch)))
-    want, want_parts = LearnedTaskModule.field_loss(bound, _SamplerBase.velocity, normalized, z, t, 0.01, 3)
+    want, want_parts = LearnedTaskModule.field_loss(bound, _SamplerBase.velocity, z, normalized, t, 0.01, 3)
     assert torch.equal(loss, want) and parts == {k: v.item() for k, v in want_parts.items()}
     with pytest.raises(
         ValueError, match=r"a task batch's chunk .*base_policy_path.*policy_postprocessor\.json"

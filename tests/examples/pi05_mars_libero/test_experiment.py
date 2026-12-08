@@ -1,11 +1,12 @@
 import json
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import experiment
 import numpy as np
 import pytest
 import torch
-from config import ExperimentSettings, SessionSettings, load_experiment_settings
+from config import CONFIG_DIR, ExperimentSettings, SessionSettings, load_experiment_settings
 from experiment import TrialRecorder, build_schedule, expand_blocks, prompt_for
 from reproducibility import TrialSpec
 from session import TELEOP_MAX_STEPS, RolloutResult, Session
@@ -37,10 +38,15 @@ class FakeSession:
     def initial_state_hash(self):
         return "verified-state"
 
+    def policy_state(self, observation):
+        return np.zeros(8, np.float32)
+
     def rollout(self, prompt, **kwargs):
         if self._rollout is not None:
             self._rollout(self, **kwargs)
-        return RolloutResult(success=True, steps=1, frames=[], metrics={})
+        return RolloutResult(
+            success=True, steps=1, frames=[], metrics={}, scene=getattr(self, "scene_result", None)
+        )
 
     def mode_label(self):
         return self.mode
@@ -55,10 +61,10 @@ def run_block(monkeypatch):
     monkeypatch.setattr(experiment, "write_video", lambda *args, **kwargs: None)
     monkeypatch.setattr(Session, "initial_state_count", lambda suite, task: 50)
 
-    def run(session, settings, schedule, directory):
+    def run(session, settings, schedule, directory, **kwargs):
         directory.mkdir(exist_ok=True)
         specs = experiment.build_trial_specs(settings, schedule)
-        return experiment.run_block(session, settings, specs, directory)
+        return experiment.run_block(session, settings, specs, directory, **kwargs)
 
     return run
 
@@ -125,10 +131,21 @@ def test_show_scene_passes_explicit_reset_without_consuming_another_state():
     session = Session.__new__(Session)
     session.vec_env = SimpleNamespace(reset=reset)
     session.view = SimpleNamespace(stream=SimpleNamespace(publish=published.append))
+    session.settings = SimpleNamespace(environment=None)
     spec = TrialSpec.for_schedule([0], "libero_goal", seed=7, state_counts={0: 50})[0]
     assert session.show_scene(spec) is observation
     assert calls == [{"seed": spec.env_seed, "options": {"init_state_id": spec.init_state_id}}]
     np.testing.assert_array_equal(published[0], observation["pixels"]["image"][0][::-1, ::-1])
+    # a trial with a layout on a shared environment: the env lays it out and takes the trial's task as its goal
+    session.settings = SimpleNamespace(environment=1)
+    laid = replace(spec, task_id=8, layout_seed=5, assignment=(1, 0))
+    session.show_scene(laid)
+    assert calls[-1]["options"] == {
+        "init_state_id": laid.init_state_id,
+        "layout_seed": 5,
+        "assignment": [1, 0],
+        "goal_task_id": 8,
+    }
 
 
 @pytest.mark.parametrize("chunk_steps,update_steps,delay,steps", [(1, None, 0, 2), (10, 20, 4, 31)])
@@ -267,81 +284,11 @@ def test_the_operator_lets_go_unless_it_drives_the_robot_alone(monkeypatch, mode
     )  # the chunk it meant, kept for calibration
 
 
-def test_the_target_user_reads_the_scene_and_pushes_at_the_tasks_object(monkeypatch):
-    """`policy_operator.intent: target`: the synthetic operator's intent is a straight push from the gripper at the
-    task's object (`PolicyOperator.target_push` on the scene's points), not the task-prompted policy's plan; the
-    operator keeps where the object started, the session the push as a held chunk in the policy's normalized space."""
-    session = Session.__new__(Session)
-    session.settings = SessionSettings(
-        n_action_steps=2, operator="policy", policy_operator=PolicyOperatorSettings(intent="target")
-    )
-    session.mode = "shared_flow_reversal_steering"
-    session.operator = PolicyOperator(2, session.settings.policy_operator)
-    session.policy_chunk = lambda observation, prompt: pytest.fail("the target user does not ask the policy")
-    points = {
-        "eef": np.array([0.0, 0.0, 1.0]),
-        "object": np.array([0.3, 0.0, 0.6]),
-        "destination": np.array([0.0, 0.4, 0.6]),
-    }
-    session.task_points = lambda: points
-    session.operator_mean, session.operator_std = np.full(7, 0.1), np.full(7, 0.2)
-    session.refresh_operator(observation=None, step=0)
-    np.testing.assert_allclose(session.operator.translation, [0.6, 0.0, -0.8])  # unit length, at the object
-    np.testing.assert_allclose(session.operator.object_start, points["object"])
-    assert session.operator_chunk.shape == (2, 7)
-    np.testing.assert_allclose(session.operator_chunk[0, :3], (np.array([0.6, 0.0, -0.8]) - 0.1) / 0.2)
-    # the object lifted and with the gripper: now toward the hover point above the destination
-    points.update(eef=np.array([0.0, 0.0, 0.8]), object=np.array([0.0, 0.0, 0.75]))
-    session.refresh_operator(observation=None, step=2)
-    np.testing.assert_allclose(
-        session.operator.object_start, [0.3, 0.0, 0.6]
-    )  # kept from the first refresh of the rollout
-    push = session.operator.oracle_translation
-    assert push[1] > 0.9 and abs(push[0]) < 1e-9
-    with pytest.raises(ValueError, match="intent"):
-        PolicyOperatorSettings(intent="guess")
-
-
-def test_task_points_come_from_the_tasks_goal():
-    """The scene's points for the target user: the gripper, the goal's object (a fixture's button for `turnon`) and
-    its destination, a region's site or another object; a goal of another shape is refused by name."""
-    xpos = {"bowl_main": [0.1, 0.2, 0.9], "plate_main": [0.3, 0.0, 0.9], "stove_button": [-0.4, 0.2, 0.9]}
-    sites = {"gripper0_grip_site": [0.0, 0.0, 1.2], "stove_cook_region": [-0.3, 0.2, 0.9]}
-
-    def domain(goal):
-        model = SimpleNamespace(body_name2id=lambda name: name, site_names=list(sites), body_names=list(xpos))
-        data = SimpleNamespace(body_xpos=xpos, get_site_xpos=lambda name: np.array(sites[name]))
-        return SimpleNamespace(
-            parsed_problem={"goal_state": goal},
-            objects_dict={
-                "bowl": SimpleNamespace(root_body="bowl_main"),
-                "plate": SimpleNamespace(root_body="plate_main"),
-            },
-            fixtures_dict={"stove": SimpleNamespace(root_body="stove_main")},
-            sim=SimpleNamespace(model=model, data=data),
-        )
-
-    session = Session.__new__(Session)
-    for goal, obj, dest in (
-        ([["on", "bowl", "stove_cook_region"]], xpos["bowl_main"], sites["stove_cook_region"]),
-        ([["on", "bowl", "plate"]], xpos["bowl_main"], xpos["plate_main"]),
-        ([["turnon", "stove"]], xpos["stove_button"], None),
-    ):
-        session._sim = lambda goal=goal: domain(goal)
-        points = session.task_points()
-        np.testing.assert_allclose(points["eef"], sites["gripper0_grip_site"])
-        np.testing.assert_allclose(points["object"], obj)
-        assert (points["destination"] is None) == (dest is None)
-        if dest is not None:
-            np.testing.assert_allclose(points["destination"], dest)
-    session._sim = lambda: domain([["open", "cabinet_top_region"]])
-    with pytest.raises(ValueError, match="open"):
-        session.task_points()
-
-
 def test_prompt_for():
     assert prompt_for("do something", "pick up the bowl") == "do something"
     assert prompt_for("task", "pick up the bowl") == "pick up the bowl"
+    told = prompt_for("{task}, avoiding any obstacles", "put the bowl on the stove")
+    assert told == "put the bowl on the stove, avoiding any obstacles"
 
 
 def test_trial_recorder_rows_and_per_trial_reads(tmp_path):
@@ -384,19 +331,24 @@ def test_trial_recorder_rows_and_per_trial_reads(tmp_path):
 
 
 def test_expand_blocks_names_and_sets():
-    [single] = expand_blocks("study_goal", [], None)
-    assert single.name == "study_goal" and single.sets == []
-    [one] = expand_blocks("study_goal", ["control.corruption=null"], None)
-    assert one.name == "study_goal_corruption-null"
-    blocks = expand_blocks("study_goal_lag", ["experiment.seed=1"], "control.n_reversal_steps=2, 4,10")
+    [single] = expand_blocks("study_users", [], None)
+    assert single.name == "study_users" and single.sets == []
+    [one] = expand_blocks("study_users", ["control.corruption=null"], None)
+    assert one.name == "study_users_corruption-null"
+    blocks = expand_blocks("study_users_lag", ["experiment.seed=1"], "control.n_reversal_steps=2, 4,10")
     assert [b.name for b in blocks] == [
-        "study_goal_lag_seed-1_n_reversal_steps-2",
-        "study_goal_lag_seed-1_n_reversal_steps-4",
-        "study_goal_lag_seed-1_n_reversal_steps-10",
+        "study_users_lag_seed-1_n_reversal_steps-2",
+        "study_users_lag_seed-1_n_reversal_steps-4",
+        "study_users_lag_seed-1_n_reversal_steps-10",
     ]
     assert blocks[0].sets == ["experiment.seed=1", "control.n_reversal_steps=2"]
     with pytest.raises(ValueError, match="--sweep"):
         expand_blocks("x", [], "control.n_reversal_steps")
+    # --name: an arm's own name in place of the file's and its settings' (a sweep still tells its blocks apart)
+    [named] = expand_blocks("study_obstacles", ["control.tau=10", "control.ic_gain=1.5"], None, name="ft_fc")
+    assert named.name == "ft_fc" and named.sets == ["control.tau=10", "control.ic_gain=1.5"]
+    swept = expand_blocks("study_obstacles", ["control.ic_gain=1.5"], "control.tau=5,10", name="ft_fc")
+    assert [b.name for b in swept] == ["ft_fc_tau-5", "ft_fc_tau-10"]
 
 
 def test_summarize_scene_motion_picks_the_largest_change():
@@ -513,11 +465,7 @@ def test_the_shared_modes_run_lerobots_steering_policy(tmp_path):
     assert (core.n_reversal_steps, core.pinned_steps) == (None, 25)
     session.apply_control(control)
     assert session.steering_policy().config.pinned_steps == 10
-    # the gripper value FRS's reference holds (default: the model's last executed command)
-    halfway = _settings(tmp_path, "mode: shared_flow_reversal_steering, gripper_reference: 0").session.control
-    session.apply_control(halfway)
-    assert session.steering_policy().core.gripper_reference == 0 and frs.core.gripper_reference is None
-    session.apply_control(control)
+    assert frs.core.gripper_reference is None  # the reference holds the model's last executed gripper command
 
     keyboard.update({"ArrowRight"}, toggles=0)
     reads = session.chain.served.reads
@@ -554,10 +502,10 @@ def _run_block_recording_what_is_in_force(tmp_path, run_block, settings, n_trial
     return in_force, saved
 
 
-def test_teleop_executes_the_operators_whole_command_and_override_only_its_translation():
+def test_teleop_executes_the_operators_whole_command():
     """Teleop is the operator alone: its translation (through the readout), rotation and gripper replace every dim
     of the action, for the suite's own episode length when the operator is synthetic (a person keeps the longer
-    limit). Shared override replaces the translation of the policy's action only."""
+    limit)."""
     session = Session.__new__(Session)
     session.chain = TeleopChain(KeyboardReader(clock=lambda: 0.0))
     session.operator = PolicyOperator(n_action_steps=1)
@@ -571,9 +519,6 @@ def test_teleop_executes_the_operators_whole_command_and_override_only_its_trans
         kwargs["action_hook"](np.zeros((1, 7))), [[0.5, 0.0, -0.2, 0.1, 0.0, -0.3, 1.0]]
     )
     assert kwargs["max_steps"] is None  # the suite's episode length, as in every other arm
-    session.mode = "shared_override"
-    hook = session._rollout_kwargs()["action_hook"]
-    np.testing.assert_allclose(hook(np.full((1, 7), 9.0)), [[0.5, 0.0, -0.2, 9.0, 9.0, 9.0, 9.0]])
     session.mode, session.operator = "teleop", None
     assert session._rollout_kwargs()["max_steps"] == TELEOP_MAX_STEPS
 
@@ -668,3 +613,204 @@ def test_first_occurrence_continues_a_tasks_states_where_a_shorter_run_stopped(t
     assert load_experiment_settings(path, {}, ["experiment.first_occurrence=null"]).first_occurrence == 0
     with pytest.raises(ValueError, match="first_occurrence"):
         load_experiment_settings(path, {}, ["experiment.first_occurrence=-1"])
+
+
+# ---------------------------------------------------------------- scenes with obstacles
+
+
+def test_the_obstacle_studys_trials_are_the_recorded_list(monkeypatch):
+    monkeypatch.setattr(Session, "initial_state_count", lambda suite, task: 50)
+    study = CONFIG_DIR / "study_obstacles.yaml"
+    schedule, specs = experiment.plan_trials(load_experiment_settings(study, {}))
+    assert len(specs) == 64 and schedule == [1, 8] * 32
+    # the first and last trial of the runs the paper reports
+    assert asdict(specs[0]) == {
+        "suite": "libero_goal",
+        "task_id": 1,
+        "init_state_id": 32,
+        "env_seed": 3617613824,
+        "policy_seed": 2923884472,
+        "operator_seed": 3294102845,
+        "input_noise_seed": 3546970015,
+        "layout_seed": 1056748585,
+        "assignment": (0, 1),
+    }
+    last = specs[-1]
+    assert (last.task_id, last.init_state_id, last.policy_seed) == (8, 24, 2527158355)
+    assert (last.layout_seed, last.assignment) == (1526217765, (0, 1))
+    for stove, plate in zip(specs[::2], specs[1::2], strict=True):  # one scene, both destinations
+        assert replace(stove, task_id=8) == plate
+    for one, two in zip(
+        specs[::4], specs[2::4], strict=True
+    ):  # the obstacles swap places between the layouts
+        assert one.init_state_id == two.init_state_id and {one.assignment, two.assignment} == {(0, 1), (1, 0)}
+    # a smoke run takes the list's first trials; a list too short, or a trial of a task the scene does not name,
+    # is refused before anything runs
+    assert experiment.plan_trials(load_experiment_settings(study, {"n_trials": 4}))[1] == specs[:4]
+    with pytest.raises(ValueError, match="64"):
+        experiment.plan_trials(load_experiment_settings(study, {"n_trials": 65}))
+    with pytest.raises(ValueError, match="task 8"):
+        experiment.plan_trials(load_experiment_settings(study, {}, sets=["scene.task_ids=[1]"]))
+
+
+SHARED_SCENE = (
+    "scene: {suite: libero_goal, task_ids: [1, 8], environment: 1, "
+    "shapes: {post: {radius: 0.03, geoms: [{type: cylinder, size: [0.03, 0.05]}]}}, "
+    "obstacles: [{name: post, shape: post, at: [0, 0]}]}\n"
+    "experiment: {n_trials: 4, task_order: sequential}\n"
+)
+
+
+def test_a_shared_environment_runs_each_drawn_scene_once_per_task(monkeypatch, tmp_path):
+    monkeypatch.setattr(Session, "initial_state_count", lambda suite, task: 50)
+    path = tmp_path / "c.yaml"
+    path.write_text(SHARED_SCENE)
+    schedule, specs = experiment.plan_trials(load_experiment_settings(path, {}))
+    assert schedule == [1, 8, 1, 8]
+    assert replace(specs[0], task_id=8) == specs[1] and replace(specs[2], task_id=8) == specs[3]
+    assert specs[0].init_state_id != specs[2].init_state_id and specs[0].layout_seed != specs[2].layout_seed
+    assert specs[0].layout_seed is not None and specs[0].assignment is None
+    # the scenes are the environment's task's: its states and the seeds a plain run of that task draws
+    plain = TrialSpec.for_schedule([1, 1], "libero_goal", 0, {1: 50})
+    assert [replace(s, layout_seed=None) for s in specs[::2]] == plain
+    # a layout does not change which trial pairs with which across arms
+    assert specs[0].metadata()["pair_id"] == plain[0].metadata()["pair_id"]
+    assert "layout_seed" in specs[0].metadata() and "layout_seed" not in plain[0].metadata()
+    with pytest.raises(ValueError, match="multiple"):
+        experiment.plan_trials(load_experiment_settings(path, {"n_trials": 3}))
+
+
+def test_run_block_records_the_scenes_outcome_and_the_arm(tmp_path, run_block):
+    settings = ExperimentSettings("mars_t", SessionSettings(operator="policy", suite="libero_goal"))
+    session = FakeSession()
+    session.scene_result = {
+        "violation": True,
+        "first_contact": {"obstacle": "post", "with": "robot"},
+        "picked": [],
+        "max_lift_m": {},
+        "goals_met": [0],
+        "obstacles": {"post": [0.0, 0.1]},
+        "on_the_way": "post",
+        "image_hash": "abc",
+    }
+    (record,) = run_block(session, settings, [0], tmp_path / "a")
+    assert record["arm"] == "mars_t" and record["success"] and record["joint"] is False
+    assert (record["violation"], record["goals_met"], record["image_hash"]) == (True, [0], "abc")
+    (plain,) = run_block(FakeSession(), settings, [0], tmp_path / "b")  # no scene: no outcome to record
+    assert plain["arm"] == "mars_t" and "joint" not in plain
+
+
+def test_the_policy_alone_runs_through_a_loaded_task_module(tmp_path):
+    """Mode `policy` executes the policy itself, and with a task module loaded lerobot's `SteeringPolicy` in mode
+    `none`: the policy's own chunk through the module (an arm that is told the destination instead of steered)."""
+    from lerobot.policies.steering import SteeringPolicy
+
+    base = SimpleNamespace(
+        config=SimpleNamespace(
+            num_inference_steps=10, chunk_size=50, max_action_dim=32, n_action_steps=10, device="cpu"
+        ),
+        predict_action_chunk=lambda batch, **hooks: None,
+        reset=lambda: None,
+    )
+    session = Session.__new__(Session)
+    session.settings = SessionSettings(policy_path="some/pi05")
+    session.policy, session.policy_cfg = base, SimpleNamespace(type="pi05")
+    session.postprocessor = session.preprocessor = None
+    session.env_preprocessor = session.env_postprocessor = None
+    session.chain = TeleopChain(KeyboardReader(clock=lambda: 0.0))
+    session.adapter = AdapterModules(n_dims=None)
+    session._steering = session._steering_fields = None
+    session.operator = object()
+    session.apply_control(_settings(tmp_path, "mode: policy").session.control)
+    assert session._rollout_kwargs()["policy"] is base
+    session.adapter.task = torch.nn.Identity()  # a loaded task module
+    told = session._rollout_kwargs()["policy"]
+    assert isinstance(told, SteeringPolicy) and told.config.mode == "none"
+    assert told.adapter is session.adapter and told.base_policy is base and session.metrics() == {}
+
+
+def test_a_trial_that_succeeds_without_a_touch_is_kept_as_a_demonstration(tmp_path, run_block):
+    settings = ExperimentSettings(
+        "demos", SessionSettings(operator="policy", suite="libero_goal"), demo_prompt="{task}, carefully"
+    )
+    views = {"image": np.zeros((1, 4, 4, 3), np.uint8), "image2": np.ones((1, 4, 4, 3), np.uint8)}
+
+    def rollout(session, **kwargs):
+        kwargs["recorder"](
+            step=1,
+            observation={"pixels": views},
+            action=np.ones((1, 7), np.float32),
+            reward=0.0,
+            terminated=[True],
+            truncated=[False],
+            info={},
+        )
+
+    placed, touched = FakeSession(rollout=rollout), FakeSession(rollout=rollout)
+    touched.scene_result = {"violation": True, "first_contact": {"obstacle": "post", "with": "robot"}}
+    run_block(placed, settings, [0], tmp_path / "a", demos=tmp_path / "demos")
+    run_block(touched, settings, [0], tmp_path / "b", demos=tmp_path / "demos")  # a touch is no demonstration
+    rows = json.loads((tmp_path / "demos" / "dataset.json").read_text())
+    assert [(r["goal"], r["prompt"], r["rescue"]) for r in rows] == [(0, "open drawer, carefully", False)]
+    with np.load(tmp_path / "demos" / f"{rows[0]['trial']}.npz") as z:
+        assert z["action"].shape == (1, 7) and int(z["stride"]) == 10 and z["frame_0"].shape == (2, 4, 4, 3)
+
+
+class _TinyPolicy(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.action_in_proj = torch.nn.Linear(2, 2)  # of the action expert
+        self.model.backbone = torch.nn.Linear(2, 2)  # not of it
+
+    def action_expert_parameters(self):  # as pi0.5 names its own
+        return {name: p for name, p in self.named_parameters() if name.startswith("model.action_in_proj.")}
+
+
+def test_a_fine_tuned_expert_executes_while_the_operator_keeps_the_checkpoint(tmp_path):
+    session = Session.__new__(Session)
+    session.policy = session.operator_policy = checkpoint = _TinyPolicy()
+    session.policy_path, session.action_expert, session._steering = "tiny", None, object()
+    expert = {name: torch.full_like(p, 7.0) for name, p in checkpoint.action_expert_parameters().items()}
+    torch.save(expert, tmp_path / "expert.pt")
+    before = checkpoint.model.action_in_proj.weight.clone()
+    session.set_action_expert(tmp_path / "expert.pt")
+    assert session.operator_policy is checkpoint and session.policy is not checkpoint
+    assert session._steering is None  # built again over the executing policy
+    assert (session.policy.model.action_in_proj.weight == 7).all()
+    torch.testing.assert_close(checkpoint.model.action_in_proj.weight, before)  # the operator's is untouched
+    assert session.policy.model.backbone.weight is checkpoint.model.backbone.weight  # shared, not copied
+    session.set_action_expert(None)
+    assert session.policy is checkpoint and session.action_expert is None
+    torch.save({"model.backbone.weight": before}, tmp_path / "other.pt")
+    with pytest.raises(ValueError, match="action expert"):
+        session.set_action_expert(tmp_path / "other.pt")
+
+
+def test_a_trial_list_runs_whole_unless_the_command_line_asks_for_fewer(tmp_path):
+    rows = [asdict(spec) for spec in TrialSpec.for_schedule([1, 1, 1], "libero_goal", 0, {1: 50})]
+    (tmp_path / "three.json").write_text(json.dumps(rows))
+    path = tmp_path / "c.yaml"
+    path.write_text(
+        f"extends: {CONFIG_DIR / 'base.yaml'}\nexperiment: {{trials: {tmp_path / 'three.json'}}}\n"
+        "scene: {task_ids: [1]}\n"
+    )
+    assert load_experiment_settings(path, {}).n_trials == 3  # the list, not base.yaml's 10 trials
+    assert load_experiment_settings(path, {"n_trials": 2}).n_trials == 2
+    assert load_experiment_settings(path, {}, sets=["experiment.n_trials=1"]).n_trials == 1
+    assert len(experiment.plan_trials(load_experiment_settings(path, {}))[1]) == 3
+
+
+def test_a_drawn_schedule_may_not_start_from_a_held_out_state(monkeypatch):
+    """`experiment.held_out`: a trial list whose initial states a drawn schedule leaves alone (demonstrations
+    must not start where the evaluation does)."""
+    monkeypatch.setattr(Session, "initial_state_count", lambda suite, task: 50)
+    study = CONFIG_DIR / "study_obstacles.yaml"
+    drawn = ["experiment.trials=null"]
+    assert load_experiment_settings(study, {}).held_out == CONFIG_DIR / "trials" / "obstacles.json"
+    schedule, specs = experiment.plan_trials(load_experiment_settings(study, {"n_trials": 60}, sets=drawn))
+    assert len(specs) == 60 and schedule[:2] == [1, 8]  # the 30 scenes before the evaluation's
+    held = {spec.init_state_id for spec in experiment.plan_trials(load_experiment_settings(study, {}))[1]}
+    assert not held & {spec.init_state_id for spec in specs}
+    with pytest.raises(ValueError, match="held out"):
+        experiment.plan_trials(load_experiment_settings(study, {"n_trials": 62}, sets=drawn))

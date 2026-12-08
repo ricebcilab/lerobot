@@ -29,7 +29,7 @@ Reads (results/ is git-ignored, so these are local):
           results/cursor_study/p<k>/study_T<t>_U<k>_s<visit>/ and, beside them, the T1 sessions recorded with the earlier
           short protocols, results/cursor_study/p<k>/study_short_U<k>_s<visit>_T1/
     fig3  the LIBERO study's users: results/libero_sim/replication/users/<user>/test/<arm>/<run>/trial_*.npz and the trial
-          videos beside them (users.sh: MARS, FRS at MARS's setting without the module, flow control, FRS; ffmpeg reads one frame)
+          videos beside them (user_study.sh: MARS, FRS at MARS's setting without the module, flow control, FRS; ffmpeg reads one frame)
 """
 
 import argparse
@@ -903,9 +903,9 @@ def outcome_key():
 # ================================================================ Figure 3: LIBERO
 
 
-LIBERO_RUNS = Path("libero_sim") / "replication" / "users"  # under results/: <user>/test/<arm>/<run>/trial_*.npz (users.sh)
+LIBERO_RUNS = Path("libero_sim") / "replication" / "users"  # under results/: <user>/test/<arm>/<run>/trial_*.npz (user_study.sh)
 LIBERO_USERS = {"rotation": "U1\nrotation 60°", "lowdof": "U2\nno vertical", "lag": "U3\nlag + turn"}  # the users, as
-# libero/configs/study_object_<user>.yaml name them: a fixed 3-D rotation of 60 degrees, the command's vertical component
+# libero/configs/users/<user>.yaml name them: a fixed 3-D rotation of 60 degrees, the command's vertical component
 # dropped, a lag-and-turn field
 LIBERO_ARMS = ("fc", "frs", "mars")  # drawing order. The ablation "frs_shallow" (FRS at MARS's depth and prefix without the
 # module) is left out of the extended abstract's figure; put it back before "mars" to draw it beside MARS (its label and
@@ -1107,7 +1107,7 @@ def build_fig3(out, results):
     write_stats(out, "fig3", dict(
         users={u: v.replace("\n", " ") for u, v in LIBERO_USERS.items()}, arms={a: LIBERO_LABEL[a] for a in LIBERO_ARMS},
         success=stats, examples=examples,
-        note="LIBERO-Goal tasks 1, 4, 5, 6, 7, 8, 10 test trials each per arm on shared resets (users.sh); success with a "
+        note="LIBERO-Goal tasks 1, 4, 5, 6, 7, 8, 10 test trials each per arm on shared resets (user_study.sh); success with a "
              "Wilson 95% interval over the 60 trials, a dot per task; FC at gain 1.5, each arm at its tuned setting"))
     return png
 

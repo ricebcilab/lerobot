@@ -22,7 +22,7 @@ from config import MODES, ControlSettings, SessionSettings, gain_that_cannot_cli
 from huggingface_hub import snapshot_download
 from live_view import HeadlessView, LiveView
 from reproducibility import TrialSpec
-from teleop import GRIPPER_OPEN, KeyboardReader, PolicyOperator, TeleopChain
+from teleop import KeyboardReader, PolicyOperator, TeleopChain
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.envs import (
@@ -55,21 +55,6 @@ RATE_HZ = 20  # LIBERO control rate; caps the loop so teleop feels real-time
 TELEOP_MAX_STEPS = 900
 # The shared modes are lerobot's steering policy's (`SteeringPolicy`, the cursor example's too) over pi0.5
 STEERING_MODES = {"shared_flow_control": "flow_control", "shared_flow_reversal_steering": "frs"}
-DIRECT_MODES = ("teleop", "shared_override")  # the operator's command moves the robot by itself
-ACTION_EXPERT = (
-    "model.paligemma_with_expert.gemma_expert.model.",
-    "model.action_in_proj.",
-    "model.action_out_proj.",
-    "model.time_mlp_in.",
-    "model.time_mlp_out.",
-)
-
-
-def action_expert_parameters(policy) -> dict[str, torch.nn.Parameter]:
-    """pi0.5's action expert by parameter name: the action transformer and its projections (the expert's
-    vocabulary head, which nothing reads, is not among them). What `finetune_expert.py` trains and saves, and what
-    `policy.action_expert` lays over the checkpoint."""
-    return {name: p for name, p in policy.named_parameters() if name.startswith(ACTION_EXPERT)}
 
 
 @dataclass
@@ -78,6 +63,8 @@ class RolloutResult:
     steps: int
     frames: list[np.ndarray] = field(repr=False)
     metrics: dict
+    # in a scene with obstacles or shared goals (`LiberoEnv.scene_outcome`): what was touched, picked up, met
+    scene: dict | None = None
 
 
 class _ZeroPolicy:
@@ -124,8 +111,10 @@ class Session:
         if hasattr(self.policy_cfg, "compile_model"):
             self.policy_cfg.compile_model = settings.compile
 
-        self.env_cfg, self.envs_dict, self.vec_env = self._build_env(settings.suite, settings.task_id)
-        self.suite, self.task_id = settings.suite, settings.task_id
+        # an experiment's shared environment: every trial on that task's scene, whatever its own task
+        task_id = settings.task_id if settings.environment is None else settings.environment
+        self.env_cfg, self.envs_dict, self.vec_env = self._build_env(settings.suite, task_id, settings.scene)
+        self.suite, self.task_id = settings.suite, task_id
 
         self.policy = make_policy(cfg=self.policy_cfg, env_cfg=self.env_cfg)
         self.policy.eval()
@@ -179,9 +168,10 @@ class Session:
         return len(get_task_init_states(_get_suite(suite), task_id))
 
     @staticmethod
-    def _build_env(suite: str, task_id: int):
-        """Build a 1-env SyncVectorEnv for one LIBERO scene, mirroring the README's lerobot-eval settings."""
-        env_cfg = LiberoEnvConfig(task=suite, task_ids=[task_id])
+    def _build_env(suite: str, task_id: int, scene: dict | None = None):
+        """Build a 1-env SyncVectorEnv for one LIBERO scene, mirroring the README's lerobot-eval settings;
+        `scene` adds the experiment's obstacles and goals to it (`lerobot.envs.libero_scene`)."""
+        env_cfg = LiberoEnvConfig(task=suite, task_ids=[task_id], scene=scene)
         envs_dict = make_env(env_cfg, n_envs=1, use_async_envs=False)
         vec_env = envs_dict[suite][task_id]
         check_env_attributes_and_types(vec_env)
@@ -193,7 +183,7 @@ class Session:
 
     def set_scene(self, suite: str, task_id: int) -> None:
         """Switch scene; raises ValueError / FileNotFoundError and keeps the old scene on failure."""
-        env_cfg, envs_dict, vec_env = self._build_env(suite, task_id)
+        env_cfg, envs_dict, vec_env = self._build_env(suite, task_id, self.settings.scene)
         close_envs(self.envs_dict)
         self.env_cfg, self.envs_dict, self.vec_env = env_cfg, envs_dict, vec_env
         self.suite, self.task_id = suite, task_id
@@ -204,10 +194,13 @@ class Session:
 
     # ------------------------------------------------------------ scene state (mode recording)
 
+    def _env(self):
+        """lerobot's LiberoEnv behind the 1-env vector env (None for a vector env that shows none)."""
+        envs = getattr(self.vec_env, "envs", None)
+        return None if not envs else getattr(envs[0], "unwrapped", envs[0])
+
     def _sim(self):
-        env = self.vec_env.envs[0]
-        env = getattr(env, "unwrapped", env)
-        return env._env.env  # lerobot LiberoEnv -> hf-libero OffScreenRenderEnv -> BDDL domain env
+        return self._env()._env.env  # lerobot LiberoEnv -> hf-libero OffScreenRenderEnv -> BDDL domain env
 
     def scene_state(self) -> dict | None:
         """Object positions and articulation joint values, for recording which mode a trial expressed.
@@ -249,12 +242,18 @@ class Session:
             return None
 
     def show_scene(self, trial_spec: TrialSpec | None = None):
-        """Reset once and return the observation displayed to the operator."""
-        kwargs = (
-            {}
-            if trial_spec is None
-            else {"seed": trial_spec.env_seed, "options": {"init_state_id": trial_spec.init_state_id}}
-        )
+        """Reset once and return the observation displayed to the operator: the trial's initial state, and in an
+        experiment's scene its layout of the obstacles and (on a shared environment) its task as the goal."""
+        kwargs = {}
+        if trial_spec is not None:
+            options = {"init_state_id": trial_spec.init_state_id}
+            if trial_spec.layout_seed is not None:
+                options["layout_seed"] = trial_spec.layout_seed
+            if trial_spec.assignment is not None:
+                options["assignment"] = list(trial_spec.assignment)
+            if self.settings.environment is not None:
+                options["goal_task_id"] = trial_spec.task_id
+            kwargs = {"seed": trial_spec.env_seed, "options": options}
         observation, _ = self.vec_env.reset(**kwargs)
         self.view.stream.publish(self._frame(observation))
         return observation
@@ -296,19 +295,20 @@ class Session:
     # ------------------------------------------------------------ mode
 
     def set_action_expert(self, path) -> None:
-        """Execute with a fine-tuned action expert (`finetune_expert.py`'s file, `policy.action_expert`) in place
-        of the checkpoint's, or with None the checkpoint's own again. The executing copy shares every parameter
-        outside the expert with the checkpoint as loaded, which the synthetic operator keeps planning with: a
-        fine-tuned arm is steered by the same operator as the others."""
+        """Execute with a fine-tuned action expert (`train/finetune_expert.py`'s file, `policy.action_expert`;
+        the parameters `PI05Policy.action_expert_parameters` names) in place of the checkpoint's, or with None
+        the checkpoint's own again. The executing copy shares every parameter outside the expert with the
+        checkpoint as loaded, which the synthetic operator keeps planning with: a fine-tuned arm is steered by
+        the same operator as the others."""
         path = None if path is None else str(path)
         if path == self.action_expert:
             return
         policy = self.operator_policy
         if path is not None:
-            tuned = {id(p) for p in action_expert_parameters(policy).values()}
+            tuned = {id(p) for p in policy.action_expert_parameters().values()}
             policy = copy.deepcopy(policy, {id(p): p for p in policy.parameters() if id(p) not in tuned})
             weights = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-            expert = action_expert_parameters(policy)
+            expert = policy.action_expert_parameters()
             if weights.keys() != expert.keys():
                 raise ValueError(f"{path}: not the action expert's parameters of {self.policy_path}")
             with torch.no_grad():
@@ -383,7 +383,6 @@ class Session:
         self.n_reversal_steps = control.n_reversal_steps  # None = full reversal, so set it explicitly
         self.pinned_steps = control.pinned_steps  # None = the executed prefix; the steering core checks it
         self.operator_dims = tuple(control.operator_dims)
-        self.gripper_reference = control.gripper_reference  # None = the model's last executed gripper command
         self.set_mode(control.mode)
 
     def refresh_translation_gain(self) -> str:
@@ -419,8 +418,6 @@ class Session:
             lines.append("Teleop: you drive x/y/z and the gripper (a synthetic operator turns the hand too);")
             lines.append("the model is not involved.")
             lines.append("Press Enter to start a rollout.")
-        elif self.mode == "shared_override":
-            lines.append("Shared override: pi0.5 drives, your x/y/z replaces its translation.")
         elif self.mode == "shared_flow_control":
             chunk = self.policy.config.chunk_size
             tau = self.tau or chunk
@@ -459,7 +456,7 @@ class Session:
                 "env_postprocessor": self._identity,
                 "preprocessor": self._identity,
                 "postprocessor": self._identity,
-                "action_hook": self._teleop_hook(source, full=True),
+                "action_hook": self._teleop_hook(source),
                 # a person gets teleop's longer limit; a synthetic operator the suite's, as in every other arm
                 "max_steps": TELEOP_MAX_STEPS if self.operator is None else None,
             }
@@ -472,20 +469,19 @@ class Session:
             "action_hook": None,
             "max_steps": None,
         }
-        if self.mode == "shared_override":
-            kwargs["action_hook"] = self._teleop_hook(source, full=False)
-        elif self.mode in STEERING_MODES:
-            kwargs["policy"] = self.steering_policy()
+        if self.mode in STEERING_MODES or (self.mode == "policy" and self.adapter.task is not None):
+            kwargs["policy"] = self.steering_policy()  # alone, the policy still samples through a task module
         return kwargs
 
     def steering_policy(self) -> SteeringPolicy:
         """lerobot's `SteeringPolicy` for the current shared mode and its knobs, over the loaded pi0.5 and its
         postprocessor, with this session's adapter in its adapter slot (the 7-D holder, read on every chunk, so
         a matrix or module swapped in the REPL takes effect at once). Built on first use and again when a knob
-        changes. The command reaches it in the batch (`chunk_command`), as on the cursor."""
+        changes. The command reaches it in the batch (`chunk_command`), as on the cursor. In mode `policy` it is
+        the steering policy's mode `none`: the policy's own chunk through the task module, no command."""
         cfg = self.policy.config
         fields = {
-            "mode": STEERING_MODES[self.mode],
+            "mode": STEERING_MODES.get(self.mode, "none"),
             "deadband": DEADBAND,
             "n_dims": 3,  # the commanded translation
             "base_policy_type": self.policy_cfg.type,
@@ -500,19 +496,19 @@ class Session:
                 zeroed_dims=list(self.zeroed_dims) or None,
                 operator_dims=["translation"],
             )
-        else:  # the reference pins a prefix (default: the executed steps); the rest is the policy's
+        elif self.mode in STEERING_MODES:  # the reference pins a prefix (default: the executed steps)
             fields.update(
                 n_reversal_steps=self.n_reversal_steps,
                 pinned_steps=cfg.n_action_steps if self.pinned_steps is None else self.pinned_steps,
                 operator_dims=list(self.operator_dims),
-                gripper_reference=self.gripper_reference,
             )
         if self._steering is None or fields != self._steering_fields:
             steering = SteeringPolicy(
                 SteeringConfig(**fields), base_policy=self.policy, postprocessor=self.postprocessor
             )
             steering.adapter = self.adapter
-            _ = steering.core  # built now: its knobs are checked before the rollout starts
+            if steering.config.mode != "none":
+                _ = steering.core  # built now: its knobs are checked before the rollout starts
             self._steering, self._steering_fields = steering, fields
         return self._steering
 
@@ -528,7 +524,7 @@ class Session:
         """Steering statistics of the last rollout in the current mode."""
         steering = self._steering
         if steering is None or steering.config.mode != STEERING_MODES.get(self.mode):
-            return {}
+            return {}  # also the policy alone through a task module: nothing steered
         core = steering.core
         if self.mode == "shared_flow_control":
             return {
@@ -669,7 +665,11 @@ class Session:
 
         print()
         stream.set_status(state="success" if success else "failed")
-        return RolloutResult(success=success, steps=step, frames=frames, metrics=self.metrics())
+        env = self._env()
+        outcome = env.scene_outcome() if hasattr(env, "scene_outcome") else None
+        return RolloutResult(
+            success=success, steps=step, frames=frames, metrics=self.metrics(), scene=outcome
+        )
 
     def policy_batch(self, observation, prompt: str) -> dict:
         """`observation` under `prompt` as the preprocessed batch the policy consumes (batch size 1)."""
@@ -677,6 +677,12 @@ class Session:
         obs["task"] = [prompt]
         obs = self.env_preprocessor(obs)
         return self.preprocessor(obs)
+
+    def policy_state(self, observation) -> np.ndarray:
+        """The policy's state input for `observation` (what a demonstration stores at each replan)."""
+        return (
+            self.env_preprocessor(preprocess_observation(observation))["observation.state"][0].cpu().numpy()
+        )
 
     def policy_chunk(self, observation, prompt: str) -> torch.Tensor:
         """The loaded checkpoint's own action chunk for `observation` under `prompt`, in its normalized space: the
@@ -692,50 +698,15 @@ class Session:
         ]
         return np.stack([a.to("cpu").numpy()[0] for a in steps])
 
-    def task_points(self) -> dict:
-        """The scene's points a person pointing at the task's target looks at, in world coordinates: `eef` (the
-        gripper), `object` (the goal's object; for `turnon` the fixture's button) and `destination` (the region's
-        site or the other object it goes on or in; None when the goal has none). One goal predicate of `on`, `in`
-        or `turnon`; anything else is refused by name."""
-        domain = self._sim()
-        sim, goal = domain.sim, domain.parsed_problem["goal_state"]
-        things = {**domain.objects_dict, **domain.fixtures_dict}
-
-        def position(name: str) -> np.ndarray:
-            if name in things:
-                return np.asarray(
-                    sim.data.body_xpos[sim.model.body_name2id(things[name].root_body)], dtype=float
-                )
-            if name in sim.model.site_names:
-                return np.asarray(sim.data.get_site_xpos(name), dtype=float)
-            raise ValueError(f"the target user finds no object or region named {name!r} in the scene")
-
-        if len(goal) != 1 or goal[0][0] not in ("on", "in", "turnon"):
-            raise ValueError(f"the target user handles one goal of on, in or turnon, got {goal}")
-        predicate, *names = goal[0]
-        eef = np.asarray(sim.data.get_site_xpos("gripper0_grip_site"), dtype=float)
-        if predicate == "turnon":
-            button = np.asarray(sim.data.body_xpos[sim.model.body_name2id(f"{names[0]}_button")], dtype=float)
-            return {"eef": eef, "object": button, "destination": None}
-        return {"eef": eef, "object": position(names[0]), "destination": position(names[1])}
-
     def refresh_operator(self, observation, step: int = 0) -> None:
-        """Hand the operator its intent: what the policy, prompted with the scene's real task, would do
-        (`policy_operator.intent: plan`), or a straight push at the task's target from the scene's positions
-        (`target`: `PolicyOperator.target_push`, held over the chunk, rotation zero and the gripper left open, both the
-        policy's under a steering arm). It may let go unless it drives the robot alone (teleop, override): under a
-        steering arm, or watching the policy alone, the robot moves without it."""
-        if self.settings.policy_operator.intent == "target":
-            points = self.task_points()
-            push = self.operator.target_push(points["eef"], points["object"], points["destination"])
-            env_chunk = np.tile([*push, 0.0, 0.0, 0.0, GRIPPER_OPEN], (self.settings.n_action_steps, 1))
-            self.operator_chunk = (env_chunk - self.operator_mean) / self.operator_std
-        else:
-            chunk = self.policy_chunk(observation, self.task_description)
-            self.operator_chunk = chunk[0, :, : self.operator_mean.shape[0]].float().cpu().numpy()
-            env_chunk = self.operator_chunk * self.operator_std + self.operator_mean
+        """Hand the operator its intent: what the policy, prompted with the scene's real task, would do. It may
+        let go unless it drives the robot alone (teleop): under a steering arm, or watching the policy alone, the
+        robot moves without it."""
+        chunk = self.policy_chunk(observation, self.task_description)
         # operator_chunk: normalized, what the operator means, a calibration's label; the operator takes env units
-        self.operator.refresh(env_chunk, step=step, may_rest=self.mode not in DIRECT_MODES)
+        self.operator_chunk = chunk[0, :, : self.operator_mean.shape[0]].float().cpu().numpy()
+        env_chunk = self.operator_chunk * self.operator_std + self.operator_mean
+        self.operator.refresh(env_chunk, step=step, may_rest=self.mode != "teleop")
 
     def close(self) -> None:
         close_envs(self.envs_dict)
@@ -763,16 +734,15 @@ class Session:
         return observation["pixels"]["image"][0][::-1, ::-1]
 
     @staticmethod
-    def _teleop_hook(source, full: bool) -> Callable[[np.ndarray], np.ndarray]:
-        """Paste the teleop command into the env action: its translation (shared override), or the whole of it,
-        translation, rotation and gripper (`full`, teleop mode: nothing of the action is the policy's)."""
+    def _teleop_hook(source) -> Callable[[np.ndarray], np.ndarray]:
+        """Paste the teleop command into the env action, the whole of it: translation, rotation and gripper
+        (teleop mode: nothing of the action is the policy's)."""
 
         def hook(action: np.ndarray) -> np.ndarray:
             action = action.copy()
             action[0, :3] = source.translation
-            if full:
-                action[0, 3:6] = source.rotation
-                action[0, GRIPPER_DIM] = source.gripper
+            action[0, 3:6] = source.rotation
+            action[0, GRIPPER_DIM] = source.gripper
             return action
 
         return hook

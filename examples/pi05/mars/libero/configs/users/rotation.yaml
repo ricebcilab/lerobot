@@ -1,7 +1,7 @@
-# U1, decoding error: one random 3-D rotation, fixed for the user: 60 degrees about the axis
+# A user whose decoder is off by a rotation: one random 3-D rotation, fixed for the user: 60 degrees about the axis
 # (0.189, -0.198, 0.962), 16 degrees off vertical, the direction of numpy's default_rng(0).normal(size=3)
-# (test_the_study_rotation_is_the_recorded_draw rebuilds it).
-extends: study_object.yaml
+# (test_the_study_rotation_is_the_recorded_draw rebuilds it). A study file takes it with
+# `extends: [<study>.yaml, users/rotation.yaml]`.
 control:
   corruption:
     M:

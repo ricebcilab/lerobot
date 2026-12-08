@@ -290,8 +290,8 @@ def test_core_task_field_loss_matches_the_reference(setup, exact):
     got, parts = LearnedTaskModule.field_loss(
         new_task.bind(s["obs"]),
         lambda x, t: s["policy"](s["obs"], x, t),
-        chunk / s["policy"].action_scale,
         z,
+        chunk / s["policy"].action_scale,
         t,
         0.01,
         n_dims=2,

@@ -32,7 +32,7 @@ of the reversed reference (the rest is handed to the policy). A module that land
 rebuild the meant chunk, where one fitted to the full reversal reaches no further than FRS on an exact command.
 
 Usage (from the example directory, in the LIBERO environment):
-    python train_user_module.py --config configs/base.yaml \
+    python train/train_user_module.py --config configs/base.yaml \
         --set 'control.corruption={rotation_z_deg: 20}' --out examples/pi05/mars/checkpoints/adapters/libero_sim/<user>/d<k> --episodes 20 --steps 3000
 The log's validation, on held-out states: the chunk the rollouts' steering computes (`FlowReversalSteering`, the
 executed prefix pinned) at each of `--val-depths`, from the same noise for the policy's own plan, FRS on the
@@ -67,7 +67,7 @@ import numpy as np
 import torch
 from torch import nn
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the example's folder
 
 from lerobot.policies.steering import (  # noqa: E402
     ACTION_DIMS,

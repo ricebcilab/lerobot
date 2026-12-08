@@ -982,6 +982,15 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         return self.action_out_proj(suffix_out)
 
 
+ACTION_EXPERT_PARAMETERS = (
+    "model.paligemma_with_expert.gemma_expert.model.",
+    "model.action_in_proj.",
+    "model.action_out_proj.",
+    "model.time_mlp_in.",
+    "model.time_mlp_out.",
+)
+
+
 class PI05Policy(PreTrainedPolicy):
     """PI05 Policy for LeRobot."""
 
@@ -1307,6 +1316,12 @@ class PI05Policy(PreTrainedPolicy):
             self._action_queue.extend(actions.transpose(0, 1))
 
         return self._action_queue.popleft()
+
+    def action_expert_parameters(self) -> dict[str, nn.Parameter]:
+        """The action expert by parameter name: the action transformer and the projections around it (the expert's
+        vocabulary head, which nothing reads, is not among them). What a fine-tune of the expert alone trains and
+        saves, the vision-language backbone frozen."""
+        return {name: p for name, p in self.named_parameters() if name.startswith(ACTION_EXPERT_PARAMETERS)}
 
     @torch.no_grad()
     def camera_field(self, batch: dict[str, Tensor], *, stage: str = "pre") -> tuple[Callable, Tensor]:

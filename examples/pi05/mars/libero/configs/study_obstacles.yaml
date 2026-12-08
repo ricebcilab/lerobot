@@ -1,13 +1,54 @@
 # The obstacle study (README, "Obstacles: a task module"): the bowl onto the stove (task 1) or the plate (task 8)
-# with a utensil holder and a pepper mill on the two routes. The operator knows the destination; the executing
-# policy is told the prompt below, which names none. This file is the readout without corruption or noise; the
-# user files extend the study's users with the same block. obstacle_study.py picks the arm.
-extends: study_goal.yaml
+# with a utensil holder and a pepper mill on the two routes. Every trial runs on task 1's environment with the
+# drawn task's goal, so both destinations meet the same scene. The operator knows the destination; the executing
+# policy is told the prompt below, which names none. This file is the readout without corruption at noise 0; a
+# user's file adds its overlay (users/) and the study's noise. experiments/obstacle_study.sh picks the arm.
+extends: base.yaml
 experiment:
+  task_order: sequential
   output_dir: examples/pi05/mars/results/libero_sim/obstacles
+  trials: trials/obstacles.json   # 16 held-out initial states x 2 layouts (the obstacles swap places) x 2 goals;
+                                  # all 64 run unless --n-trials asks for the first few (a smoke run)
+  held_out: trials/obstacles.json # a drawn schedule (experiment.trials=null: the demonstrations') may not start
+                                  # from one of those states
+  demo_prompt: "{task}, avoiding any obstacles"   # what a recorded demonstration is trained under
 scene:
+  suite: libero_goal
   task_ids: [1, 8]
+  environment: 1
+  shapes:
+    utensil_holder:           # a ceramic crock with two wooden utensils, 18.4 cm tall with them
+      radius: 0.028
+      geoms:
+        - {type: cylinder, pos: [0, 0, 0.057], size: [0.028, 0.057], rgba: [0.26, 0.54, 0.55, 1]}
+        - {type: cylinder, pos: [0, 0, 0.114], size: [0.029, 0.002], rgba: [0.26, 0.54, 0.55, 1]}
+        - {type: cylinder, pos: [0, 0, 0.116], size: [0.024, 0.0005], rgba: [0.12, 0.18, 0.18, 1]}
+        - {type: capsule, pos: [0.010, 0, 0.136], size: [0.0035, 0.025], rgba: [0.73, 0.45, 0.22, 1]}
+        - {type: ellipsoid, pos: [0.010, 0, 0.165], size: [0.011, 0.004, 0.016], rgba: [0.73, 0.45, 0.22, 1]}
+        - {type: capsule, pos: [-0.012, 0.003, 0.14], size: [0.003, 0.028], rgba: [0.73, 0.45, 0.22, 1]}
+        - {type: box, pos: [-0.012, 0.003, 0.172], size: [0.009, 0.0025, 0.012], rgba: [0.73, 0.45, 0.22, 1]}
+    pepper_mill:              # a wooden pepper mill
+      radius: 0.028
+      geoms:
+        - {type: cylinder, pos: [0, 0, 0.014], size: [0.028, 0.014], rgba: [0.31, 0.13, 0.055, 1]}
+        - {type: capsule, pos: [0, 0, 0.060], size: [0.018, 0.035], rgba: [0.31, 0.13, 0.055, 1]}
+        - {type: ellipsoid, pos: [0, 0, 0.119], size: [0.026, 0.026, 0.031], rgba: [0.31, 0.13, 0.055, 1]}
+        - {type: sphere, pos: [0, 0, 0.152], size: [0.006], rgba: [0.7, 0.7, 0.7, 1]}
+  obstacles:                  # each on the straight route from the bowl; a trial's `assignment` may swap them
+    - {name: utensil_holder, shape: utensil_holder, between: [akita_black_bowl_1, flat_stove_1], id: 1}
+    - {name: pepper_mill, shape: pepper_mill, between: [akita_black_bowl_1, plate_1], id: 8}
+  contact: [robot, akita_black_bowl_1]
+  fixtures: ignore            # the paper's layouts were drawn without regard to fixtures: in 34 of the 64 trials
+                              # the obstacle on the stove's route stands in the stove's base plate. `avoid` (the
+                              # default) would redraw those places, and with them the trials
 prompt: "put the bowl somewhere, avoiding any obstacles"
+operator: policy
+server:
+  headless: true              # nobody watches a study run: no live view, no browser tab (videos are still saved)
+policy_operator:              # the immediate operator: a new intent at every chunk, consumed at once
+  update_every_steps: null
+  delay_steps: 0
+  let_go_cosine: 0.5          # it rests for a chunk once the robot's executed motion heads with its intent
 policy:
   revision: 7152f13e34c6c115d808aea0e5d08aca74eac14b  # the commit the modules and the fine-tunes are fitted to
 control:

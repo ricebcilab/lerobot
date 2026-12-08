@@ -4,14 +4,14 @@
 
 The comparison is matched to `train_task_module.py`: the same demonstrations, the same examples at every update
 (the schedule both draw from `--seed`), the same 50-step chunks under the same instructions. What differs is what
-is trained: here the action expert (the action transformer and its projections, `session.action_expert_parameters`)
+is trained: here the action expert (the action transformer and its projections, `PI05Policy.action_expert_parameters`)
 with pi0.5's own flow-matching loss on the executed steps, the vision-language backbone frozen; there a small
 module on the frozen policy.
 
 The optimizer's master weights and their Adam moments are kept in float32 in host memory: an update smaller than a
 bfloat16 rounding unit would be lost on the model's own weights, and a 16 GB GPU has no room for the moments.
 
-    ./run.sh python examples/pi05/mars/libero/finetune_expert.py --config study_obstacles.yaml \
+    ./run.sh python examples/pi05/mars/libero/train/finetune_expert.py --config study_obstacles.yaml \
         --out examples/pi05/mars/checkpoints/policies/libero_obstacles/n32_s0 --budget 32 --steps 2000
 
 Writes <out>/expert.pt (the fine-tuned parameters by name; run them with `policy.action_expert: <out>/expert.pt`)
@@ -28,30 +28,30 @@ from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the example's folder
 
-import obstacle_demos  # noqa: E402
+from demos import Demonstrations, add_arguments, chosen_rows  # noqa: E402
 
 LR = 2.5e-5
 
 
 def train(args) -> None:
     from config import CONFIG_DIR, load_experiment_settings
-    from session import Session, action_expert_parameters
+    from session import Session
 
     config = args.config if Path(args.config).exists() else CONFIG_DIR / args.config
     settings = load_experiment_settings(config, {}, args.sets)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    rows = obstacle_demos.chosen_rows(args)
+    rows = chosen_rows(args)
     session = Session(settings.session)
     try:
         policy = session.policy.requires_grad_(False).eval()
         model, device = policy.model, policy.config.device
-        demos = obstacle_demos.Demonstrations(args.demos, rows, policy.config.chunk_size)
+        demos = Demonstrations(args.demos, rows, policy.config.chunk_size)
         schedule = demos.balanced_schedule(args.steps, args.seed)
         torch.manual_seed(args.seed)
-        expert = action_expert_parameters(policy)
+        expert = policy.action_expert_parameters()
         for p in expert.values():
             p.requires_grad_(True)
         model.paligemma_with_expert.train_expert_only = True
@@ -126,8 +126,10 @@ def parse_args(argv=None):
         metavar="KEY=VALUE",
         help="override a key of the study file, as experiment.py does (repeatable)",
     )
-    obstacle_demos.add_arguments(p)
-    p.add_argument("--steps", type=int, default=1000, help="updates, four examples each")
+    add_arguments(p)
+    p.add_argument(
+        "--steps", type=int, default=1000, help="updates, one example per (goal, rescue) group each"
+    )
     p.add_argument("--log-every", type=int, default=100)
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)

@@ -332,6 +332,8 @@ class LiberoEnv(EnvConfig):
     observation_height: int = 360
     observation_width: int = 360
     is_libero_plus: bool = False
+    # obstacles added to each task's scene and the goals it may be asked for (lerobot.envs.libero_scene)
+    scene: dict[str, Any] | None = None
     features: dict[str, PolicyFeature] = field(
         default_factory=lambda: {
             ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(7,)),
@@ -415,6 +417,8 @@ class LiberoEnv(EnvConfig):
         }
         if self.task_ids is not None:
             kwargs["task_ids"] = self.task_ids
+        if self.scene is not None:
+            kwargs["scene"] = self.scene
         return kwargs
 
     def create_envs(self, n_envs: int, use_async_envs: bool = False):

@@ -70,7 +70,7 @@ def path(*points) -> dict:
 def config(mode="shared_flow_reversal_steering", **kw) -> dict:
     return {
         "mode": mode,
-        "n_guided_steps": 8,
+        "tau": 8,
         "n_reversal_steps": None,
         "prompt": "do something",
         "corruption_matrix": None,
@@ -89,16 +89,6 @@ def outcomes(*flags):
 
 
 # ---------------------------------------------------------------- loading and describing
-
-
-def test_a_run_recorded_under_the_old_names_loads_with_the_new_ones(tmp_path):
-    old = write_run(tmp_path, "old", config(), [{"success": True, "input_noise": 0.5, "input_gain": 1.0}])
-    new = write_run(
-        tmp_path, "new", config(), [{"success": True, "translation_noise": 0.5, "translation_gain": 1.0}]
-    )
-    df, _ = analyze.load_runs([old, new])
-    assert list(df["translation_noise"]) == [0.5, 0.5] and list(df["translation_gain"]) == [1.0, 1.0]
-    assert "input_noise" not in df and "input_gain" not in df
 
 
 def test_operator_profiles_cannot_be_silently_pooled(tmp_path):
@@ -130,12 +120,10 @@ def test_method_and_depth():
     assert (analyze.method_of(c), analyze.depth_of(c)) == ("MARS", 4.0)
     assert analyze.depth_of(config("shared_flow_control", tau=25)) == 25.0  # Kao et al.'s knobs: chunk steps
     assert analyze.depth_of(config("shared_flow_control", tau=None)) == float(analyze.CHUNK_SIZE)
-    c = config("shared_flow_control", n_guided_steps=6)  # an older run: denoising steps
-    assert (analyze.method_of(c), analyze.depth_of(c)) == ("FC", 6.0)
+    assert analyze.method_of(config("shared_flow_control", tau=6)) == "FC"
     assert analyze.method_of(config("policy")) == "policy (floor)"
     assert analyze.method_of(config("policy", prompt="task")) == "policy (ceiling)"
     assert analyze.method_of(config("teleop")) == "Teleop"  # the operator alone, named as on the cursor
-    assert analyze.method_of(config("shared_override")) == "shared_override"  # not a study arm
     assert np.isnan(analyze.depth_of(config("policy")))
 
 
@@ -235,10 +223,6 @@ def test_paired_test_by_run_and_by_method(tmp_path):
     assert len(analyze.paired_comparisons(trials[trials["run"].isin([a.name, b.name])])) == 1
 
     by_method = analyze.paired_test(trials, "method", "FRS", "MARS", ["task_id", "trial"])
-    legacy = analyze.paired_test(
-        trials, "method", "FRS", "FRS-RA", ["task_id", "trial"]
-    )  # the old name still works
-    assert legacy["p"] == by_method["p"]
     assert by_method["paired_trials"] == 6 and by_method["B_only"] == 2 and by_method["A_only"] == 0
     assert by_method["A_rate"] == pytest.approx(2 / 6) and by_method["B_rate"] == pytest.approx(4 / 6)
     assert by_method["mcnemar_p"] == pytest.approx(0.5)  # 2 discordant pairs, both in B's favour
@@ -406,8 +390,8 @@ def test_success_over_time_and_continuous_summary(tmp_path):
 
 def test_best_vs_best_selects_on_the_data_and_pairs_by_reset(tmp_path):
     for name, cfg, flags in [
-        ("fc4", config("shared_flow_control", n_guided_steps=4), (False, False, True)),
-        ("fc8", config("shared_flow_control", n_guided_steps=8), (True, False, True)),
+        ("fc4", config("shared_flow_control", tau=4), (False, False, True)),
+        ("fc8", config("shared_flow_control", tau=8), (True, False, True)),
         ("frs1", config(n_reversal_steps=1), (True, True, True)),
         ("frs4", config(n_reversal_steps=4), (False, True, False)),
     ]:
@@ -427,7 +411,7 @@ def test_plot_metric_handles_binary_and_continuous_metrics_on_either_axis(tmp_pa
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    write_run(tmp_path, "fc8", config("shared_flow_control", n_guided_steps=8), outcomes(True, False))
+    write_run(tmp_path, "fc8", config("shared_flow_control", tau=8), outcomes(True, False))
     write_run(tmp_path, "frs2", config(n_reversal_steps=2), outcomes(True, True))
     write_run(tmp_path, "ceiling", config("policy", prompt="task"), outcomes(True, True))
     trials, _ = analyze.load_runs(analyze.find_runs(tmp_path))
@@ -457,7 +441,7 @@ def test_plot_best_vs_best_draws_a_bar_per_method_and_a_bracket_per_pair(tmp_pat
     import matplotlib.pyplot as plt
 
     for name, cfg, flags in [
-        ("fc8", config("shared_flow_control", n_guided_steps=8), (True, False, True)),
+        ("fc8", config("shared_flow_control", tau=8), (True, False, True)),
         ("frs1", config(n_reversal_steps=1), (True, True, True)),
         (
             "ra2",
@@ -549,8 +533,8 @@ def test_plot_metric_places_cells_at_the_mean_of_a_measured_x(tmp_path):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    write_run(tmp_path, "fc4", config("shared_flow_control", n_guided_steps=4), outcomes(True, False))
-    write_run(tmp_path, "fc8", config("shared_flow_control", n_guided_steps=8), outcomes(True, True))
+    write_run(tmp_path, "fc4", config("shared_flow_control", tau=4), outcomes(True, False))
+    write_run(tmp_path, "fc8", config("shared_flow_control", tau=8), outcomes(True, True))
     trials, _ = analyze.load_runs(analyze.find_runs(tmp_path))
     fig, ax = plt.subplots()
     table = analyze.plot_metric(
@@ -569,7 +553,7 @@ def test_paired_test_uses_wilcoxon_for_a_continuous_metric_and_head_to_head_draw
     write_run(
         tmp_path,
         "fc8",
-        config("shared_flow_control", n_guided_steps=8),
+        config("shared_flow_control", tau=8),
         outcomes(*[True] * 6),
         task_of=lambda i: 0,
     )
@@ -617,3 +601,84 @@ def test_wrong_target_is_another_element_moving_most(tmp_path):
     assert table["n"].item() == 3 and table["value"].item() == pytest.approx(
         1 / 3
     )  # a rate over the known tasks
+
+
+# ---------------------------------------------------------------- the report of a study with scene outcomes
+
+
+def scene_records(joints, placed=None):
+    """Trials of four scenes, each run for task 1 then task 8: two scenes per initial state."""
+    rows = []
+    for i, joint in enumerate(joints):
+        scene, task = divmod(i, 2)
+        success = joint if placed is None else placed[i]
+        rows.append(
+            {
+                "task_id": (1, 8)[task],
+                "pair_id": f"pair-{i}",
+                "init_state_id": 10 + scene // 2,
+                "layout_seed": scene,
+                "assignment": [0, 1],
+                "success": success,
+                "violation": success and not joint,
+                "joint": joint,
+                "on_the_way": ("holder", "mill")[task],
+                "first_contact": {"obstacle": "mill", "with": "robot"} if success and not joint else None,
+                "initial_state_hash": f"state-{scene}",
+                "image_hash": f"image-{scene}",
+            }
+        )
+    return rows
+
+
+def test_the_report_counts_each_arm_and_compares_arms_on_shared_scenes(tmp_path):
+    a = write_run(
+        tmp_path, "t1_a", config(arm="a"), scene_records([1, 1, 1, 0, 0, 1, 1, 1], placed=[True] * 8)
+    )
+    b = write_run(tmp_path, "t2_b", config(arm="b"), scene_records([1, 0, 0, 0, 0, 1, 1, 0]))
+    report = analyze.build_report([a, b], metric="joint", comparisons=[("a", "b")])
+    assert report["arms"]["a"] == {
+        "trials": 8,
+        "success": 8,
+        "violation": 2,
+        "joint": 6,
+        "by_task": {1: 3, 8: 3},
+        "by_obstacle": {"holder": 3, "mill": 3},
+        "every_task": 2,  # the scenes in which the trial of every task met the metric
+        "first_contacts": {"mill/robot": 2},
+    }
+    assert (report["arms"]["b"]["joint"], report["arms"]["b"]["every_task"]) == (3, 0)
+    # two initial states, whose mean differences are 0.5 and 0.25: the resampled interval spans them
+    assert report["paired"]["a - b"] == {
+        "gained": 3,
+        "lost": 0,
+        "difference_pp": 37.5,
+        "ci95_pp": [25.0, 50.0],
+    }
+    text = analyze.report_markdown(report)
+    assert "| a | 8 | 8 | 2 | 6 |" in text and "| a minus b | 3 | 0 | +37.5 | [+25.0, +50.0] |" in text
+
+    short = write_run(tmp_path, "t3_c", config(arm="c"), scene_records([1, 1, 1, 0]))
+    with pytest.raises(ValueError, match="same trials"):
+        analyze.build_report([a, short], comparisons=[("a", "c")])
+    other = scene_records([1, 0, 0, 0, 0, 1, 1, 0])
+    other[0]["image_hash"] = "another-image"
+    moved = write_run(tmp_path, "t4_d", config(arm="d"), other)
+    with pytest.raises(ValueError, match="scene"):
+        analyze.build_report([a, moved], comparisons=[("a", "d")])
+
+
+def test_the_report_reads_a_drawn_schedule_and_a_study_without_a_scene(tmp_path):
+    """Records of a drawn schedule carry no `assignment`, those of a study without a scene no outcome at all."""
+    drawn = [{k: v for k, v in row.items() if k != "assignment"} for row in scene_records([1, 1, 1, 0])]
+    run = write_run(tmp_path / "drawn", "t1_a", config(arm="a"), drawn)
+    assert analyze.build_report([run])["arms"]["a"]["every_task"] == 1
+    plain = write_run(tmp_path / "plain", "t1_a", config(arm="a"), outcomes(True, False, True))
+    counts = analyze.build_report([plain], metric="success")["arms"]["a"]
+    assert (counts["trials"], counts["success"], counts["violation"], counts["first_contacts"]) == (
+        3,
+        2,
+        0,
+        {},
+    )
+    assert "| a | 3 | 2 | 0 | 2 |" in analyze.report_markdown(analyze.build_report([plain], metric="success"))

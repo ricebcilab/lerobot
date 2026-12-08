@@ -15,6 +15,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from collections import defaultdict
@@ -32,6 +33,7 @@ from libero.libero.envs import OffScreenRenderEnv
 
 from lerobot.types import RobotObservation
 
+from .libero_scene import LiberoScene, layout_options, scene_spec, task_goal
 from .utils import _LazyAsyncVectorEnv, parse_camera_names
 
 
@@ -127,9 +129,19 @@ class LiberoEnv(gym.Env):
         num_steps_wait: int = 10,
         control_mode: str = "relative",
         is_libero_plus: bool = False,
+        scene: dict[str, Any] | None = None,
     ):
         super().__init__()
         self.task_id = task_id
+        # Obstacles added to the task's scene and the goals it may be asked for (libero_scene); None: the task as is
+        spec = scene_spec(scene)
+        self._scene = None if spec is None else LiberoScene(spec)
+        self._task_suite = task_suite
+        # the last reset's layout options, which a reset without options repeats
+        self._layout: dict[str, Any] = {}
+        self._goals: dict[int, list[list[str]]] = {}
+        # the reset `step` makes after an episode: nobody is there to be told that a layout cannot stand
+        self._own_reset = False
         self.is_libero_plus = is_libero_plus
         self.obs_type = obs_type
         self.render_mode = render_mode
@@ -261,6 +273,8 @@ class LiberoEnv(gym.Env):
             camera_heights=self.observation_height,
             camera_widths=self.observation_width,
         )
+        if self._scene is not None:
+            env.env.set_xml_processor(self._scene.xml)
         env.reset()
         self._env = env
 
@@ -334,6 +348,8 @@ class LiberoEnv(gym.Env):
             if type(requested_state) is not int or not 0 <= requested_state < len(self._init_states):
                 raise ValueError(f"init_state_id must be an integer in [0, {len(self._init_states) - 1}]")
             self.init_state_id = requested_state
+        if self._scene is not None and options is not None:
+            self._layout = layout_options(options, len(self._scene.obstacles))
         self._ensure_env()
         assert self._env is not None
         super().reset(seed=seed)
@@ -359,9 +375,50 @@ class LiberoEnv(gym.Env):
                 robot.controller.use_delta = True
         else:
             raise ValueError(f"Invalid control mode: {self.control_mode}")
+        if self._scene is not None:
+            raw_obs = self._lay_out_scene()
         observation = self._format_raw_obs(raw_obs)
-        info = {"is_success": False, "init_state_id": state_id}
+        info: dict[str, Any] = {"is_success": False, "init_state_id": state_id}
+        if self._scene is not None:
+            views = b"".join(image.tobytes() for image in observation["pixels"].values())
+            self._scene.image_hash = info["image_hash"] = hashlib.sha256(views).hexdigest()
         return observation, info
+
+    def _goal(self, task_id: int) -> list[list[str]]:
+        """The goal predicates of a task of this env's suite."""
+        if task_id not in self._goals:
+            task = self._task_suite.get_task(task_id)
+            path = os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file)
+            self._goals[task_id] = task_goal(path)
+        return self._goals[task_id]
+
+    def _lay_out_scene(self) -> RobotObservation:
+        """Give the settled environment the trial's goal (`goal_task_id`: that task's goal predicate and
+        instruction, on this task's scene) and its obstacles, and read the observation again."""
+        assert self._env is not None and self._scene is not None
+        domain = self._env.env
+        goal_task: int = self._layout.get("goal_task_id", self.task_id)
+        tasks = list(self._scene.spec["goals"] or [self.task_id])
+        goals = {task: self._goal(task) for task in (tasks if goal_task in tasks else [*tasks, goal_task])}
+        self._scene.reset(
+            domain,
+            goals,
+            goal_task,
+            int(self._layout.get("layout_seed", 0)),
+            self._layout.get("assignment"),
+            lenient=self._own_reset,
+        )
+        # LIBERO reads this predicate for its reward and its termination
+        domain.parsed_problem["goal_state"] = goals[goal_task]
+        self.task_description = self._task_suite.get_task(goal_task).language
+        raw_obs: RobotObservation = domain._get_observations(force_update=True)
+        return raw_obs
+
+    def scene_outcome(self) -> dict[str, Any] | None:
+        """What the trial did in a scene with obstacles or shared goals (`LiberoScene.outcome`): the finished
+        episode's until the next one steps (the env has reset itself since), else as things stand. None without
+        a scene."""
+        return None if self._scene is None else self._scene.outcome()
 
     def step(self, action: np.ndarray) -> tuple[RobotObservation, float, bool, bool, dict[str, Any]]:
         self._ensure_env()
@@ -372,6 +429,8 @@ class LiberoEnv(gym.Env):
                 f"but got shape {action.shape} with ndim={action.ndim}"
             )
         raw_obs, reward, done, info = self._env.step(action)
+        if self._scene is not None:
+            self._scene.after_step(raw_obs)
 
         is_success = self._env.check_success()
         terminated = done or is_success
@@ -385,7 +444,15 @@ class LiberoEnv(gym.Env):
         )
         observation = self._format_raw_obs(raw_obs)
         if terminated:
-            self.reset()
+            outcome = self.scene_outcome()  # before the reset wipes it
+            self._own_reset = True
+            try:
+                self.reset()
+            finally:
+                self._own_reset = False
+            if self._scene is not None and outcome is not None:
+                self._scene.keep(outcome)
+                info["scene"] = outcome
         truncated = False
         return observation, reward, terminated, truncated, info
 

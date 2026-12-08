@@ -11,7 +11,7 @@ scene:
   task_id: 0
 
 control:
-  mode: policy                # policy | teleop | shared_override | shared_flow_control | shared_flow_reversal_steering
+  mode: policy                # policy | teleop | shared_flow_control | shared_flow_reversal_steering
   tau: null                   # FC: chunk steps your command is written into (null = the whole chunk)
   lambda: 1                   # FC: denoising steps at whose start it is written (1 = the initial condition)
   ic_gain: action             # FC: scale in the noise prior, or `action` = the checkpoint's action units

@@ -12,10 +12,10 @@ Fitted by flow matching on the demonstrated translations, in pi0.5's time conven
     A v(x_t, t) + b = noise - action,   x_t = (1 - t) action + t noise,   t ~ pi0.5's own time distribution
 
 on the steps a demonstration executed, with `LAMBDA_ID` times the squared distance of (A, b) from the identity map.
-Every update takes one example from each (goal, rescue) group of the demonstrations (`obstacle_demos.py`), each
+Every update takes one example from each (goal, rescue) group of the demonstrations (`demos.py`), each
 weighted by the steps it executed.
 
-    ./run.sh python examples/pi05/mars/libero/train_task_module.py --config study_obstacles.yaml \
+    ./run.sh python examples/pi05/mars/libero/train/train_task_module.py --config study_obstacles.yaml \
         --out examples/pi05/mars/checkpoints/adapters/libero_obstacles/n32_s0 --budget 32 --steps 2000
 
 Writes <out>/task.pt (load it with `control.reversal_adapter: {task: <out>/task.pt}`) and train_log.json (the
@@ -33,9 +33,9 @@ from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the example's folder
 
-import obstacle_demos  # noqa: E402
+from demos import Demonstrations, add_arguments, chosen_rows  # noqa: E402
 
 from lerobot.policies.steering import AdapterModules, LearnedTaskModule  # noqa: E402
 
@@ -64,12 +64,12 @@ def train(args) -> None:
     settings = load_experiment_settings(config, {}, args.sets)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    rows = obstacle_demos.chosen_rows(args)
+    rows = chosen_rows(args)
     session = Session(settings.session)
     try:
         policy = session.policy.requires_grad_(False).eval()
         model, device = policy.model, policy.config.device
-        demos = obstacle_demos.Demonstrations(args.demos, rows, policy.config.chunk_size)
+        demos = Demonstrations(args.demos, rows, policy.config.chunk_size)
         schedule = demos.balanced_schedule(args.steps, args.seed)
         torch.manual_seed(args.seed)
         task = build_task_module(policy.config.chunk_size).to(device)
@@ -99,14 +99,16 @@ def train(args) -> None:
                 batch, mask = session.preprocessor(raw), mask.to(device)
                 actions = policy.prepare_action(batch)
                 velocity, cameras = policy.camera_field(batch, stage=task.camera_stage)
-                loss = task.pi05_field_loss(
+                # pi0.5's flow runs from the action (t = 0) to noise: the loss's start and end
+                loss, _ = LearnedTaskModule.field_loss(
+                    task.bind({"scene": {"pi05_cameras": cameras}}),
                     velocity,
-                    cameras,
                     actions,
                     model.sample_noise(actions.shape, device),
                     model.sample_time(1, device),
-                    mask,
                     LAMBDA_ID,
+                    task.n_dims,
+                    valid=mask,
                 )
                 loss = loss * (int(mask.sum()) / executed)  # every executed step weighs the same
                 loss.backward()
@@ -147,8 +149,10 @@ def parse_args(argv=None):
         metavar="KEY=VALUE",
         help="override a key of the study file, as experiment.py does (repeatable)",
     )
-    obstacle_demos.add_arguments(p)
-    p.add_argument("--steps", type=int, default=1000, help="updates, four examples each")
+    add_arguments(p)
+    p.add_argument(
+        "--steps", type=int, default=1000, help="updates, one example per (goal, rescue) group each"
+    )
     p.add_argument("--log-every", type=int, default=100)
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)

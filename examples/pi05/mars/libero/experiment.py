@@ -18,12 +18,17 @@ the VLA only ever sees the config's `prompt`.
 
 `--config` is looked up as given, then under configs/. `--set` overrides one YAML
 key (dotted path, YAML value); `--sweep` runs one block per listed value with a single policy
-load. Every block is written to `<output_dir>/<timestamp>_<config stem>[_<key>-<value>...]/`:
+load. Every block is written to `<output_dir>/<timestamp>_<config stem>[_<key>-<value>...]/`, or with
+`--name ARM` to `<output_dir>/<timestamp>_<ARM>/` (an arm of a study: the file plus its `--set` items):
 
-    config.yaml     the resolved configuration, schedule and matrices in force
-    trials.jsonl    one JSON record per completed trial, with that trial's matrices
+    config.yaml     the resolved configuration, schedule, scene and matrices in force
+    trials.jsonl    one JSON record per completed trial, with that trial's matrices; in a scene with
+                    obstacles also what was touched and `joint` (success without a touch)
     trial_XXX.npz   per-step arrays (operator input, executed action, robot state)
     trial_XXX.mp4   the rollout video
+
+`--record-demos DIR` also keeps every trial that succeeded (and, in a scene with obstacles, touched none) as a
+demonstration in DIR, for the trainers (demos.py).
 """
 
 import argparse
@@ -31,7 +36,7 @@ import datetime as dt
 import json
 import random
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +50,7 @@ from config import (
     set_label,
     spec_label,
 )
+from demos import DemoRecorder
 from reproducibility import TrialSpec
 from session import VIDEO_FPS, Session
 from teleop import TeleopChain
@@ -54,12 +60,84 @@ from lerobot.utils.io_utils import write_video
 from lerobot.utils.utils import init_logging
 
 EXPERIMENT_CONFIG_DIR = CONFIG_DIR  # base.yaml and the study conditions, beside interactive.yaml
+# what names a demonstration's trial in its dataset row, beside the arm that drove it
+DEMO_IDENTITY = ("pair_id", "init_state_id", "layout_seed", "assignment")
 
 
 def build_trial_specs(settings: ExperimentSettings, schedule: list[int]):
+    """The schedule's trials, each with a layout seed when the scene has obstacles to lay out."""
     suite = settings.session.suite
     counts = {task: Session.initial_state_count(suite, task) for task in set(schedule)}
-    return TrialSpec.for_schedule(schedule, suite, settings.seed, counts, settings.first_occurrence)
+    layouts = bool((settings.session.scene or {}).get("obstacles"))
+    return TrialSpec.for_schedule(
+        schedule, suite, settings.seed, counts, settings.first_occurrence, layouts=layouts
+    )
+
+
+def plan_trials(settings: ExperimentSettings) -> tuple[list[int], list[TrialSpec]]:
+    """A block's trials, decided up front: the task of each (the schedule) and its scene.
+
+    - `experiment.trials`: the file's list, its first `n_trials` (a study whose trials are fixed).
+    - `scene.environment`: every trial runs on that task's environment, so scenes are drawn for it (its initial
+      states, seeds and layouts) and each is run once for every task of `scene.task_ids`, one after the other:
+      the same scene under each goal.
+    - otherwise each trial runs its own task's environment, in `task_order`.
+
+    A drawn schedule may not start from an initial state of `experiment.held_out`'s trials (an evaluation's,
+    which demonstrations must stay away from).
+
+    Raises `ValueError` for a list shorter than `n_trials` or with a trial outside `scene.task_ids`, for an
+    `n_trials` that does not cover every task of a shared scene, and for a drawn trial on a held-out state."""
+    session = settings.session
+    task_ids = settings.task_ids
+    if task_ids is None:
+        task_ids = list(range(len(Session.list_tasks(session.suite))))
+    if settings.trials is not None:
+        rows = json.loads(Path(settings.trials).read_text())
+        if settings.n_trials > len(rows):
+            raise ValueError(
+                f"experiment.n_trials is {settings.n_trials}, but {settings.trials} lists {len(rows)} trials"
+            )
+        specs = [TrialSpec.from_dict(row) for row in rows[: settings.n_trials]]
+        for index, spec in enumerate(specs):
+            if spec.suite != session.suite or spec.task_id not in task_ids:
+                raise ValueError(
+                    f"{settings.trials}: trial {index} is of {spec.suite} task {spec.task_id}, which is not in "
+                    f"scene.task_ids {task_ids} of {session.suite}"
+                )
+        return [spec.task_id for spec in specs], specs
+    if session.environment is not None:
+        if settings.n_trials % len(task_ids):
+            raise ValueError(
+                f"experiment.n_trials ({settings.n_trials}) must be a multiple of the {len(task_ids)} tasks of "
+                "scene.task_ids: with scene.environment every drawn scene runs once per task"
+            )
+        scenes = build_trial_specs(settings, [session.environment] * (settings.n_trials // len(task_ids)))
+        specs = [replace(scene, task_id=task) for scene in scenes for task in task_ids]
+        _refuse_held_out(settings, specs)
+        return [spec.task_id for spec in specs], specs
+    schedule = build_schedule(task_ids, settings.n_trials, settings.task_order, settings.seed)
+    specs = build_trial_specs(settings, schedule)
+    _refuse_held_out(settings, specs)
+    return schedule, specs
+
+
+def _refuse_held_out(settings: ExperimentSettings, specs: list[TrialSpec]) -> None:
+    """Raise `ValueError` if a drawn trial starts from an initial state of `experiment.held_out`'s trials. On a
+    shared environment the states are that environment's, whatever task a trial names."""
+    if settings.held_out is None:
+        return
+    shared = settings.session.environment is not None
+    held = {
+        (row["suite"], None if shared else row["task_id"], row["init_state_id"])
+        for row in json.loads(Path(settings.held_out).read_text())
+    }
+    for index, spec in enumerate(specs):
+        if (spec.suite, None if shared else spec.task_id, spec.init_state_id) in held:
+            raise ValueError(
+                f"trial {index} would start from initial state {spec.init_state_id}, which is held out for the "
+                f"trials of {settings.held_out}: draw fewer trials, or another seed or experiment.first_occurrence"
+            )
 
 
 def build_schedule(task_ids: list[int], n_trials: int, order: str, seed: int) -> list[int]:
@@ -131,10 +209,10 @@ class TrialRecorder:
                 "operator_command_age_steps": operator.command_age_steps if operator is not None else -1,
                 "operator_resting": bool(operator.resting) if operator is not None else False,
                 "operator_query_count": operator.refreshes if operator is not None else 0,
-                "eef_pos": _first(eef.get("pos"), 3),
-                "eef_quat": _first(eef.get("quat"), 4),
-                "gripper_qpos": _first(gripper.get("qpos"), 2),
-                "joint_pos": _first(joints.get("pos"), 7),
+                "eef_pos": self._first(eef.get("pos"), 3),
+                "eef_quat": self._first(eef.get("quat"), 4),
+                "gripper_qpos": self._first(gripper.get("qpos"), 2),
+                "joint_pos": self._first(joints.get("pos"), 7),
                 "reward": float(np.asarray(reward).reshape(-1)[0]),
                 "terminated": bool(np.asarray(terminated).reshape(-1)[0]),
                 "truncated": bool(np.asarray(truncated).reshape(-1)[0]),
@@ -142,6 +220,16 @@ class TrialRecorder:
         )
         self.scene_rows.append(scene)
         self._reads = reads
+
+    @staticmethod
+    def _first(value, size: int) -> np.ndarray:
+        """First sub-env's vector from a batched observation entry (NaNs if absent)."""
+        if value is None:
+            return np.full(size, np.nan, dtype=np.float32)
+        array = np.asarray(value, dtype=np.float32)
+        if array.ndim > 1:
+            array = array[0]
+        return array.reshape(-1)[:size]
 
     def save(self, path: Path, **scalars) -> None:
         arrays = {}
@@ -188,18 +276,12 @@ def summarize_scene_motion(
     return {"mode": mode, "moved": moved}
 
 
-def _first(value, size: int) -> np.ndarray:
-    """First sub-env's vector from a batched observation entry (NaNs if absent)."""
-    if value is None:
-        return np.full(size, np.nan, dtype=np.float32)
-    array = np.asarray(value, dtype=np.float32)
-    if array.ndim > 1:
-        array = array[0]
-    return array.reshape(-1)[:size]
-
-
 def prompt_for(prompt_setting: str, task_description: str) -> str:
-    return task_description if prompt_setting == PROMPT_FROM_TASK else prompt_setting
+    """What the VLA is told: the setting, with `{task}` (or the whole of it, for `prompt: task`) replaced by the
+    scene's own instruction."""
+    if prompt_setting == PROMPT_FROM_TASK:
+        return task_description
+    return prompt_setting.replace("{task}", task_description)
 
 
 @dataclass
@@ -210,10 +292,11 @@ class Block:
     sets: list[str]
 
 
-def expand_blocks(stem: str, sets: list[str], sweep: str | None) -> list[Block]:
-    """The blocks a command line describes: one per sweep value, or a single block without --sweep."""
+def expand_blocks(stem: str, sets: list[str], sweep: str | None, name: str | None = None) -> list[Block]:
+    """The blocks a command line describes: one per sweep value, or a single block without --sweep. A block is
+    named for the file and its `--set` items, or with `--name` by that name (a sweep adds its value)."""
     if sweep is None:
-        return [Block(stem + (f"_{set_label(sets)}" if sets else ""), list(sets))]
+        return [Block(name or stem + (f"_{set_label(sets)}" if sets else ""), list(sets))]
     key, sep, values = sweep.partition("=")
     values = [v.strip() for v in values.split(",") if v.strip()]
     if not sep or not key.strip() or not values:
@@ -221,7 +304,8 @@ def expand_blocks(stem: str, sets: list[str], sweep: str | None) -> list[Block]:
     blocks = []
     for value in values:
         block_sets = [*sets, f"{key.strip()}={value}"]
-        blocks.append(Block(f"{stem}_{set_label(block_sets)}", block_sets))
+        label = f"{name}_{set_label(block_sets[-1:])}" if name else f"{stem}_{set_label(block_sets)}"
+        blocks.append(Block(label, block_sets))
     return blocks
 
 
@@ -249,11 +333,27 @@ def parse_args() -> tuple[argparse.Namespace, list[Block]]:
         "e.g. --sweep control.n_reversal_steps=2,4,6,8,10",
     )
     parser.add_argument(
+        "--name",
+        default=None,
+        metavar="ARM",
+        help="name the block (its run folder, and `arm` in its records) instead of deriving it from the file "
+        "and the --set items: an arm of a study",
+    )
+    parser.add_argument(
         "--n-trials", dest="n_trials", type=int, default=None, help="= --set experiment.n_trials"
     )
     parser.add_argument("--seed", type=int, default=None, help="= --set experiment.seed")
     parser.add_argument("--output-dir", dest="output_dir", default=None, help="= --set experiment.output_dir")
     parser.add_argument("--port", type=int, default=None, help="= --set server.port")
+    parser.add_argument(
+        "--record-demos",
+        dest="record_demos",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="keep every trial that succeeds without touching an obstacle as a demonstration in DIR "
+        "(<trial>.npz and dataset.json; demos.py)",
+    )
     parser.add_argument(
         "--dry-run", action="store_true", help="validate the config, print each block's schedule and exit"
     )
@@ -270,7 +370,7 @@ def parse_args() -> tuple[argparse.Namespace, list[Block]]:
             f"--config: {args.config} not found. Available in {EXPERIMENT_CONFIG_DIR}: {', '.join(found)}"
         )
     try:
-        blocks = expand_blocks(Path(args.config).stem, args.sets, args.sweep)
+        blocks = expand_blocks(Path(args.config).stem, args.sets, args.sweep, args.name)
     except ValueError as e:
         parser.error(str(e))
     return args, blocks
@@ -301,6 +401,7 @@ def _provenance(
     control = settings.session.control
     resolved = {
         "name": settings.name,
+        "arm": settings.name,
         "overrides": list(block.sets),
         "n_trials": settings.n_trials,
         "seed": settings.seed,
@@ -309,6 +410,9 @@ def _provenance(
         "output_dir": str(settings.output_dir),
         "suite": settings.session.suite,
         "task_ids": settings.task_ids,
+        "environment": settings.session.environment,
+        "scene": settings.session.scene,
+        "trials": None if settings.trials is None else str(settings.trials),
         "prompt": settings.prompt,
         "operator": settings.session.operator,
         "policy_operator": asdict(settings.session.policy_operator),
@@ -325,7 +429,6 @@ def _provenance(
         "zeroed_dims": list(control.zeroed_dims),
         "n_reversal_steps": control.n_reversal_steps,
         "pinned_steps": control.pinned_steps,
-        "gripper_reference": control.gripper_reference,
         "reversal_adapter_modules": {
             "user": control.reversal_adapter_user_path,
             "task": control.reversal_adapter_task_path,
@@ -348,6 +451,8 @@ def _provenance(
 
 
 _FIXED_PER_PROCESS = (
+    "environment",
+    "scene",
     "policy_path",
     "policy_revision",
     "action_expert",
@@ -366,8 +471,7 @@ def _describe_block(settings: ExperimentSettings) -> str:
         + ("  (the scene's own instruction)" if settings.prompt == PROMPT_FROM_TASK else ""),
         f"mode: {control.mode}   tau: {control.tau}   lambda: {control.lam}   ic_gain: {control.ic_gain}   zeroed_dims: {control.zeroed_dims}   "
         f"n_reversal_steps: {control.n_reversal_steps}   pinned_steps: {control.pinned_steps}",
-        f"operator: {settings.session.operator}   operator commands: {', '.join(control.operator_dims)}"
-        + ("" if control.gripper_reference is None else f"   gripper_reference: {control.gripper_reference}"),
+        f"operator: {settings.session.operator}   operator commands: {', '.join(control.operator_dims)}",
     ]
     if settings.session.operator == "policy":
         lines.append(f"operator timing (environment steps): {asdict(settings.session.policy_operator)}")
@@ -405,13 +509,19 @@ def _rate_line(results: list[dict]) -> str:
 
 
 def run_block(
-    session: Session, settings: ExperimentSettings, specs: list[TrialSpec], run_dir: Path
+    session: Session,
+    settings: ExperimentSettings,
+    specs: list[TrialSpec],
+    run_dir: Path,
+    demos: Path | None = None,
 ) -> list[dict]:
     """Run one block's trials in `session`, writing trials.jsonl and per-trial files under run_dir.
 
     Before each trial the live view offers "Start trial" / "Skip trial" buttons and the
     loop blocks until one is clicked. Returns the trial records; a KeyboardInterrupt
-    (Ctrl+C in the terminal) propagates after the partial results are on disk.
+    (Ctrl+C in the terminal) propagates after the partial results are on disk. With `demos`
+    (a folder) every trial that succeeded, without a touch where the scene has obstacles, is also
+    kept there as a demonstration, named for the run and the trial.
     """
     control = settings.session.control
     mode = session.mode
@@ -423,10 +533,17 @@ def run_block(
     def or_nan(matrix, size: int) -> np.ndarray:  # NaN when off, so the step file needs no pickle
         return np.full((size, size), np.nan) if matrix is None else np.asarray(matrix, dtype=np.float64)
 
+    environment = settings.session.environment
     for trial, spec in enumerate(specs):
         task_id = spec.task_id
-        if (settings.session.suite, task_id) != (session.suite, session.task_id):
-            session.set_scene(settings.session.suite, task_id)  # a new scene needs its own env + processors
+        scene_task = task_id if environment is None else environment  # the task whose environment it runs on
+        if (settings.session.suite, scene_task) != (session.suite, session.task_id):
+            session.set_scene(
+                settings.session.suite, scene_task
+            )  # a new scene needs its own env + processors
+        initial_observation = session.show_scene(
+            spec
+        )  # on a shared environment the reset sets the trial's goal
         task_description = session.task_description
         vla_prompt = prompt_for(settings.prompt, task_description)
 
@@ -435,7 +552,6 @@ def run_block(
         print(f"YOUR TASK: {task_description}")
         print(f'VLA prompt: "{vla_prompt}"   mode: {session.mode_label()}')
         print("=" * 78)
-        initial_observation = session.show_scene(spec)
         identity = {**spec.metadata(), "initial_state_hash": session.initial_state_hash()}
         # `task` stays up for the whole trial; rollout only overwrites `prompt`,
         # which is already the VLA's, so nothing visibly changes when it starts.
@@ -454,10 +570,17 @@ def run_block(
             print("operator=policy: starting the trial without waiting.")
 
         recorder = TrialRecorder(session.chain)
+        demo = None if demos is None else DemoRecorder(session.policy_state, settings.session.n_action_steps)
+
+        def record_step(recorder=recorder, demo=demo, **step):
+            recorder(**step)
+            if demo is not None:
+                demo(**step)
+
         started = time.time()
         result = session.rollout(
             vla_prompt,
-            recorder=recorder,
+            recorder=record_step,
             max_steps=control.max_steps,
             initial_observation=initial_observation,
             trial_spec=spec,
@@ -483,6 +606,7 @@ def run_block(
         record = {
             **identity,
             "trial": trial,
+            "arm": settings.name,
             "suite": settings.session.suite,
             "task_id": task_id,
             "task_description": task_description,
@@ -511,6 +635,16 @@ def run_block(
             "finished_at": dt.datetime.now().isoformat(timespec="seconds"),
             **result.metrics,  # n_reversal_steps and the steering statistics in the reversal modes
         }
+        touched = ""
+        if result.scene is not None:  # a scene with obstacles or shared goals: what the trial did in it
+            record.update(result.scene, joint=bool(result.success) and not result.scene["violation"])
+            contact = result.scene["first_contact"]
+            touched = f"   touched {contact['obstacle']} with {contact['with']}" if contact else ""
+        if demo is not None and result.success and not (result.scene or {}).get("violation", False):
+            kept = {"arm": settings.name, **{k: v for k, v in identity.items() if k in DEMO_IDENTITY}}
+            name = f"{run_dir.name}_{trial:03d}"
+            row = demo.save(demos, name, task_id, prompt_for(settings.demo_prompt, task_description), kept)
+            record["demonstration"] = row["trial"]  # an earlier file's name if this trial was already kept
         results.append(record)
         with open(trials_path, "a") as f:
             f.write(json.dumps(record) + "\n")
@@ -518,6 +652,7 @@ def run_block(
         print(
             f"{'SUCCESS' if result.success else 'no success'} after {result.steps} steps ({duration:.0f}s)"
             + (f"   moved most: {motion['mode']}" if motion["mode"] else "")
+            + touched
         )
         stats = session.stats_line()
         if stats:
@@ -538,10 +673,7 @@ def main():
         for block in blocks:
             settings = _load_block(args, block)
             settings.task_ids = _resolve_task_ids(settings, args.config)
-            schedule = build_schedule(
-                settings.task_ids, settings.n_trials, settings.task_order, settings.seed
-            )
-            plan.append((block, settings, schedule, build_trial_specs(settings, schedule)))
+            plan.append((block, settings, *plan_trials(settings)))
     except (OSError, ValueError) as e:
         raise SystemExit(f"--config: {e}") from e
     first = plan[0][1].session
@@ -559,7 +691,10 @@ def main():
             for i, spec in enumerate(specs):
                 print(
                     f"  trial {i:03d}: {spec.suite} task {spec.task_id}, "
-                    f"init_state_id={spec.init_state_id}, env_seed={spec.env_seed}: {tasks[spec.task_id]}"
+                    f"init_state_id={spec.init_state_id}, env_seed={spec.env_seed}"
+                    + ("" if spec.layout_seed is None else f", layout_seed={spec.layout_seed}")
+                    + ("" if spec.assignment is None else f", assignment={list(spec.assignment)}")
+                    + f": {tasks[spec.task_id]}"
                 )
             print(_describe_block(settings) + "\n")
         return
@@ -580,7 +715,7 @@ def main():
                 yaml.safe_dump(_provenance(settings, block, schedule, specs, session), sort_keys=False)
             )
             _print_block_header(index, len(plan), settings, session)
-            all_results[settings.name] = run_block(session, settings, specs, run_dir)
+            all_results[settings.name] = run_block(session, settings, specs, run_dir, args.record_demos)
     except KeyboardInterrupt:
         print("\nInterrupted.")
     finally:

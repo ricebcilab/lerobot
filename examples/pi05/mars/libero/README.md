@@ -16,20 +16,19 @@ config.py                            YAML/CLI settings for both runners
 session.py                           one loaded policy + LIBERO scene + operator input + live view
 teleop.py                            SpaceMouse/keyboard readers, the readout (corruption, noise), the synthetic operator
 live_view.py                         the browser page: camera stream, status, keyboard, trial buttons
-reproducibility.py                   per-trial seeds and initial states
+reproducibility.py                   per-trial seeds, initial states and layouts
 interactive.py                       the REPL
-experiment.py                        the scripted trial runner
-replay.py                            adds policy_translation to runs recorded before it was recorded live
-train_user_module.py                 calibrates a MARS user module for one user's readout
-obstacle_scene.py                    the obstacle study's scene: a utensil holder and a pepper mill on the bowl's routes
-obstacle_demos.py                    its demonstrations, as both of its trainers read them
-train_task_module.py                 trains a MARS task module on them
-finetune_expert.py                   fine-tunes the action expert on them (the task module's baseline)
-obstacle_study.py                    its arms, trials and report
-experiments/*.sh                     the studies' runs, stage by stage
+experiment.py                        the scripted trial runner: every study's trials, any scene
+demos.py                             demonstrations: trials kept for training, as recorded and as the trainers read them
+train/train_user_module.py           calibrates a MARS user module for one user's readout
+train/train_task_module.py           trains a MARS task module on demonstrations
+train/finetune_expert.py             fine-tunes the action expert on them (the task module's baseline)
+experiments/user_study.sh            the user study, unattended (with user_study_pick.py, user_study_report.py)
+experiments/obstacle_study.sh        the obstacle study, stage by stage
 configs/interactive.yaml             REPL settings
-configs/*.yaml                       base.yaml and the studies' conditions (see Experiments)
-notebooks/analyze.py                 loading, tables, paired tests, per-trial metrics, plots
+configs/base.yaml                    the settings every study file extends
+configs/study_*.yaml                 the studies (see Experiments); configs/users/ their users, configs/trials/ fixed trial lists
+notebooks/analyze.py                 loading, tables, paired tests, per-trial metrics, plots, a study's report
 ```
 
 The steering methods themselves live in
@@ -38,7 +37,9 @@ two shared modes are its `SteeringPolicy` over pi0.5 (the policy the cursor
 example runs too), given the operator's command in the batch once per chunk.
 The corruption and the noise are the shared operator readout
 ([`lerobot.teleoperators.readout`](../../../../src/lerobot/teleoperators/readout.py),
-the cursor's `Readout` in 3-D).
+the cursor's `Readout` in 3-D). A scene's obstacles are lerobot's too
+([`lerobot.envs.libero_scene`](../../../../src/lerobot/envs/libero_scene.py),
+taken by `LiberoEnv(scene=...)`).
 
 ## Install
 
@@ -123,8 +124,6 @@ shared-autonomy modes differ in where your command enters that schedule.
 - `mode teleop` — you drive x/y/z and the gripper; the model is not involved.
   A synthetic operator turns the hand too (its planned rotation); the devices
   give no rotation.
-- `mode shared_override` — pi0.5 drives, but your x/y/z replaces the model's
-  translation in the executed action.
 - `mode shared_flow_control [tau] [lambda]` (**FC**, shared flow control, Kao
   et al. 2026) — while you are pushing, your translation, scaled by `ic_gain`
   into the noise prior's units (a full push writes `ic_gain` sigma; `action`
@@ -133,8 +132,7 @@ shared-autonomy modes differ in where your command enters that schedule.
   start of each of the first `lambda` of the 10 denoising steps; the flow itself
   runs unmodified. `lambda` 1 (the default) writes the initial condition only,
   Kao et al.'s method; 0 is the policy alone; more re-writes as the flow
-  proceeds, which is what this example's earlier FC did with its `n_guided_steps`
-  (that name is still accepted for `lambda`). `tau` null writes the whole chunk;
+  proceeds. `tau` null writes the whole chunk;
   with `lambda` 1 and `ic_gain: action` that is the arm the human pilot ran. The
   executed action is entirely the model's output.
 - `mode shared_flow_reversal_steering [n]` (**FRS**, Flow Reversal Steering,
@@ -158,9 +156,8 @@ shared-autonomy modes differ in where your command enters that schedule.
   `control.pinned_steps` sets another prefix (5 is that interface's ratio; in the
   paper's own LIBERO runs the reference covers its whole 10-step chunk, all of it
   executed, and rotation and gripper stay in the reference instead of being
-  handed back: `control.operator_dims=[translation,rotation,gripper]` keeps them,
-  and `control.gripper_reference=0` holds the gripper halfway between open and
-  closed as they do, where the default holds the model's last gripper command).
+  handed back: `control.operator_dims=[translation,rotation,gripper]` keeps them;
+  the reference then holds the model's last gripper command).
   A steered chunk costs `10 + n` velocity evaluations against 10 for FC or an
   unsteered chunk. After each rollout the REPL prints how many chunks were
   steered and how far the executed translation landed from the reference (in
@@ -189,7 +186,7 @@ what is left of it undistorted:
 - **Translation noise** — `--translation-noise STD` (or `noise STD` in the REPL) adds
   independent Gaussian noise to Δx, Δy and Δz whenever the command is sampled
   while you are commanding (once per chunk in FC/FRS, once per control step in
-  teleop/override); `0` (the default) is off.
+  teleop); `0` (the default) is off.
 - **Command corruption** — `control.corruption` in a config (or
   `--corruption FILE` / `corruption FILE` in the REPL) left-multiplies your
   Δx/Δy/Δz by a fixed 3×3 matrix `M` before it reaches the policy, or runs it
@@ -284,7 +281,8 @@ top of the cabinet"). The **VLA** only ever receives the config's `prompt`,
 which defaults to the deliberately uninformative `"do something"` — the policy
 contributes manipulation priors while the operator supplies the intent through
 the steering command. `prompt: task` gives the VLA the scene's own instruction
-instead, the conventional setup where both know the goal.
+instead, the conventional setup where both know the goal, and a prompt with
+`{task}` in it puts the instruction there (`"{task}, avoiding any obstacles"`).
 
 ### Arms, overrides and sweeps
 
@@ -322,15 +320,83 @@ runs one block of `n_trials` per value with a single policy load:
 $R experiment --config base.yaml --set control.mode=shared_flow_control --sweep control.tau=5,10,25,50
 $R experiment --config base.yaml --set control.mode=shared_flow_control --sweep control.ic_gain=1,2,3,5    # Kao's gain, once per condition
 $R experiment --config base.yaml --set 'control.corruption={rotation_z_deg: 20}' --sweep control.n_reversal_steps=1,2,4,6,8
-$R experiment --config study_goal_rotation.yaml --set control.mode=shared_flow_control --sweep control.tau=5,10,25,50   # a study user
+$R experiment --config study_users_rotation.yaml --set control.mode=shared_flow_control --sweep control.tau=5,10,25,50   # a study user
 ```
 
 Each block gets its own run
 directory named after the file and the overrides in force, e.g.
-`20260903_101500_study_goal_n_reversal_steps-4/`, and its
-`config.yaml` lists the overrides under `overrides`. Keys that would need a
-different policy (`policy.*`, `server.port`, `operator`) cannot change between
-blocks.
+`20260903_101500_study_users_rotation_mode-shared_flow_control_tau-5/`, and its
+`config.yaml` lists the overrides under `overrides`. `--name ARM` names the
+block instead (`<timestamp>_<ARM>/`): an arm of a study is the study file plus a
+few `--set` items under one name, which the records carry as `arm`. Keys that
+would need a different policy or scene (`policy.*`, `scene.environment` and the
+obstacles, `server.port`, `operator`) cannot change between blocks.
+
+### Scenes
+
+A study file's `scene:` names the tasks its trials are drawn from, and may add
+to their scenes. Everything but `suite` and `task_ids` is optional.
+
+```yaml
+scene:
+  suite: libero_goal
+  task_ids: [1, 8] # the tasks a trial is drawn from: its goal and its instruction
+  environment:
+    1 # every trial runs on this task's environment and initial states, with the
+    # drawn task's goal and instruction (tasks that share a scene, as LIBERO-Goal's)
+  shapes: # bodies built from primitives, by name
+    post:
+      radius: 0.028 # footprint, m: what the placement rules measure
+      geoms:
+        - {
+            type: cylinder,
+            pos: [0, 0, 0.057],
+            size: [0.028, 0.057],
+            rgba: [0.26, 0.54, 0.55, 1],
+          }
+  obstacles: # fixed bodies; a touch is recorded, they cannot be pushed
+    - { name: post, shape: post, between: [akita_black_bowl_1, flat_stove_1] }
+    - { name: ketchup, object: ketchup, scale: 1.2, at: [0.05, 0.12] }
+    - {
+        name: pot,
+        object: moka_pot,
+        scale: 0.8,
+        region: [[-0.10, 0.00], [0.10, 0.20]],
+      }
+  contact: [robot, akita_black_bowl_1] # touching an obstacle with any of these voids the trial
+  clearance: { margin: 0.012, carried: 0.05 }
+  fixtures: avoid # or `ignore`: an obstacle may stand in a fixture's volume
+```
+
+An obstacle's body is a `shape` or an `object` of LIBERO's own catalogue
+(ketchup, milk, moka_pot, the mugs, the books, wine_bottle, ...), at `scale`
+(default 1). Its place is `at` a point of the table (world x, y in metres;
+with `relative_to: <object>` an offset from that object), `between` two things
+of the scene (on their line, a fraction `along` it, default `[0.38, 0.62]`, at
+most `within` metres to either side, by default near enough to block what is
+carried along the line), or somewhere in a `region`. A drawn place is redrawn
+until the obstacle stands clear of every route's ends, of every other
+obstacle's route and of the obstacles already placed, and touches nothing,
+neither an object nor a fixture (the stove's plate, the cabinet, the rack); a
+fixed place that cannot stand is an error. `fixtures: ignore` lets an obstacle
+stand in a fixture's volume, as the obstacle study's layouts were drawn (the
+simulator reports no contact between two fixed bodies, so its first scripts
+did not see them). The draws come from the trial's `layout_seed`; a trial's
+`assignment` can swap obstacles between places. The rules and their numbers
+are in
+[`lerobot.envs.libero_scene`](../../../../src/lerobot/envs/libero_scene.py).
+`contact` defaults to the robot and the thing the task moves.
+
+With `scene.environment` a drawn schedule runs every scene once per task of
+`task_ids`, one after the other (so `n_trials` is a multiple of their number),
+and the records of one scene share everything but the goal. A study whose
+trials are fixed lists them instead: `experiment.trials: <file>` (a JSON list
+of trials under `configs/trials/`, each with its task, initial state, seeds,
+`layout_seed` and `assignment`). A list runs whole; `--n-trials N` on the
+command line takes its first N (a smoke run). `experiment.held_out: <file>`
+names a trial list whose initial states a drawn schedule may not start from:
+the obstacle study holds out its evaluation's, so demonstrations cannot be
+recorded on them.
 
 ### Configuration
 
@@ -346,17 +412,22 @@ file's stem plus any `--set`/`--sweep` values.
 | `experiment.task_order`              | `random`                                            | `random` (uniform, with replacement), `shuffled` (permuted blocks, each task once per block), `sequential` (cycle in order)                                                                          |
 | `experiment.first_occurrence`        | `0`                                                 | Each task's trials start at this occurrence of its initial states: `5` continues where a 5-per-task run stopped, so a development and a test split share no state within a pass                      |
 | `experiment.output_dir`              | `examples/pi05/mars/results/libero_sim/experiments` | Parent of the run directory                                                                                                                                                                          |
+| `experiment.trials`                  | `null`                                              | A JSON list of trials run in place of a drawn schedule (as given, or under `configs/`); it runs whole unless `--n-trials` asks for its first trials                                                  |
+| `experiment.held_out`                | `null`                                              | A trial list whose initial states a drawn schedule may not start from                                                                                                                                |
+| `experiment.demo_prompt`             | `"{task}"`                                          | The instruction a trial kept by `--record-demos` is trained under                                                                                                                                    |
 | `scene.suite`                        | `libero_goal`                                       | LIBERO suite (`libero_spatial`, `libero_object`, `libero_goal`, `libero_10`, `libero_90`, `libero_100`)                                                                                              |
 | `scene.task_ids`                     | `null`                                              | Task pool to draw from; `null` = every task in the suite                                                                                                                                             |
+| `scene.environment`                  | `null`                                              | The task whose environment and initial states every trial runs on, each with its own task's goal and instruction; `null` = each task on its own (see [Scenes](#scenes))                              |
+| `scene.obstacles`                    | `null`                                              | Fixed bodies added to the scene, with `scene.shapes`, `scene.contact` and `scene.clearance` (see [Scenes](#scenes))                                                                                  |
 | `prompt`                             | `"do something"`                                    | Instruction handed to the VLA; the literal `task` uses the scene's own instruction                                                                                                                   |
 | `policy.path`                        | `lerobot/pi05_libero_finetuned`                     | Hub id or local checkpoint directory                                                                                                                                                                 |
 | `policy.revision`                    | `null`                                              | A Hub checkpoint's commit, loaded from that commit's snapshot; `null` = its latest                                                                                                                   |
 | `policy.action_expert`               | `null`                                              | A fine-tuned action expert (`finetune_expert.py`'s `expert.pt`) executes in place of the checkpoint's; the synthetic operator keeps the checkpoint's own                                             |
 | `policy.n_action_steps`              | `10`                                                | Actions executed per predicted chunk                                                                                                                                                                 |
 | `policy.compile`                     | `false`                                             | `torch.compile` the model (slow first trial, faster after)                                                                                                                                           |
-| `control.mode`                       | `shared_flow_reversal_steering`                     | `policy`, `teleop`, `shared_override`, `shared_flow_control`, `shared_flow_reversal_steering` — see [Interactive prompting](#interactive-prompting)                                                  |
+| `control.mode`                       | `shared_flow_reversal_steering`                     | `policy`, `teleop`, `shared_flow_control`, `shared_flow_reversal_steering` — see [Interactive prompting](#interactive-prompting)                                                                     |
 | `control.tau`                        | `null`                                              | `shared_flow_control`: chunk steps (of 50) the command is written into; `null` = the whole chunk                                                                                                     |
-| `control.lambda`                     | `1`                                                 | `shared_flow_control`: denoising steps at whose start it is written (1 = the initial condition, Kao et al.; 0 = policy alone). `n_guided_steps` is accepted as the old name                          |
+| `control.lambda`                     | `1`                                                 | `shared_flow_control`: denoising steps at whose start it is written (1 = the initial condition, Kao et al.; 0 = policy alone)                                                                        |
 | `control.ic_gain`                    | `action`                                            | `shared_flow_control`: the command's scale in the noise prior (a full push writes `ic_gain` sigma), or `action` for the checkpoint's action units                                                    |
 | `control.zeroed_dims`                | `[]`                                                | `shared_flow_control`: dim groups (`rotation`, `gripper`) set to 0 in the steps the command is written into; Kao et al. on LIBERO zero rotation                                                      |
 | `control.n_reversal_steps`           | `null`                                              | `shared_flow_reversal_steering` only: denoising steps the reference is reversed through; `null` = all the way to noise                                                                               |
@@ -372,13 +443,14 @@ file's stem plus any `--set`/`--sweep` values.
 | `operator`                           | `human`                                             | `human` (SpaceMouse / keyboard) or `policy` — see [Synthetic operator](#synthetic-operator)                                                                                                          |
 | `policy_operator.update_every_steps` | `null`                                              | Environment steps between synthetic intent queries; `null` uses `policy.n_action_steps`. Requires `operator: policy`                                                                                 |
 | `policy_operator.delay_steps`        | `0`                                                 | Environment steps from observing the scene to delivering that synthetic command                                                                                                                      |
-| `policy_operator.intent`             | `plan`                                              | Where the synthetic operator's intent comes from: `plan` the task-prompted policy's own plan, `target` a straight push at the task's object and then its destination (see Synthetic operator)        |
 | `policy_operator.let_go_cosine`      | `null`                                              | Under a steering arm (FC, FRS, MARS) the operator rests (zero command) for the next update while the robot's executed motion heads with its intent at this cosine or more; `null` = it always pushes |
 | `server.port`                        | `8765`                                              | Live view port                                                                                                                                                                                       |
 | `server.headless`                    | `false`                                             | No live view: no page, no frame stream, no browser tab; for runs of the synthetic operator (the study files set it), refused with a human operator                                                   |
 
 `--n-trials`, `--seed`, `--output-dir` and `--port` are aliases for the
-corresponding `--set`.
+corresponding `--set`. `--name ARM` names the block and `--record-demos DIR`
+keeps its successes that touched nothing as demonstrations
+(see [Obstacles](#obstacles-a-task-module)).
 
 ### Running a session
 
@@ -409,9 +481,9 @@ Each run creates `<output_dir>/<YYYYmmdd_HHMMSS>_<config stem>/` containing:
 | `trial_XXX.npz` | Per-step arrays for trial `XXX`                                                                                                                                             |
 | `trial_XXX.mp4` | The rollout video (30 fps)                                                                                                                                                  |
 
-`trials.jsonl` fields: `trial`, `suite`, `task_id`, `task_description`,
+`trials.jsonl` fields: `trial`, `arm` (the block's name), `suite`, `task_id`, `task_description`,
 `vla_prompt`, `operator`, `policy_operator`, `operator_dims`, `mode`,
-`tau`, `lambda`, `ic_gain` (older runs: `n_guided_steps`), `translation_noise`, `translation_gain` (`input_noise` and `input_gain` in runs recorded before 2026-11-16, which `analyze.py` loads under the new names; the gain in force, `null` when
+`tau`, `lambda`, `ic_gain`, `translation_noise`, `translation_gain` (the gain in force, `null` when
 off), `corruption`, `reversal_adapter` (a short label
 of the spec, e.g. `rotation_z_deg=20`, or the loaded file's name; `null` when
 off), `corruption_matrix` and `reversal_adapter_matrix` (the 3×3 `M` and 7×7 `F`
@@ -425,7 +497,18 @@ identity (`init_state_id`, `env_seed`, `policy_seed`, `operator_seed`,
 `input_noise_seed`, `pair_id`, `initial_state_hash` — the hash fingerprints the
 settled simulator positions, velocities and actuator state), and the mode's
 steering statistics (`guided_steps`, or `n_reversal_steps`, `steered_chunks` and
-`reconstruction_error_mean`).
+`reconstruction_error_mean`). In a scene with obstacles or a shared environment
+the reset identity also holds `layout_seed` and `assignment` (each when the
+trial has one: a drawn schedule has no `assignment`), and the record
+what the trial did there: `violation` (an obstacle was touched), `joint`
+(`success` without a touch), `first_contact` (the control `step`, the `obstacle`,
+what touched it (`with`: `robot` or the object), the touching `geom` and `link`,
+whether the moved object was `grasped`, the `finger_positions`), `picked`
+(objects picked up, in order), `max_lift_m`, `goals_met` (the tasks of the
+scene whose goal held at the end), `obstacles` (where each stood), `on_the_way`
+(the obstacle on the route to this trial's goal) and `image_hash` (the two
+views at reset: arms that met the same scene agree on it). With
+`--record-demos`, `demonstration` names the file a kept trial went to.
 
 `trial_XXX.npz` arrays, one row per control step:
 
@@ -471,20 +554,6 @@ person's. The executing policy still only sees the arm's prompt. Trials start
 without waiting for the button and the 20 Hz pacing is dropped, so a block
 runs unattended.
 
-`policy_operator.intent: target` gives the operator a person's pointing in
-place of the policy's plan (`PolicyOperator.target_push`, from the simulator's
-positions of the gripper, the task's object and its destination): it pushes
-straight at the object until the gripper is over it (within 6 cm sideways and
-10 cm above), then stops and leaves the grasp to the policy; once the object
-has moved 3 cm and is with the gripper it pushes toward a point 15 cm above
-the destination (level with the gripper for an object pushed along the table)
-and stops when the object is within 6 cm of the destination sideways, leaving
-the release to the policy; a dropped object is approached again, and a button
-has no destination. The push has unit length and shrinks inside 12 cm of its
-point. It handles goals of one `on`, `in` or `turnon` predicate; rotation and
-gripper are the policy's, so it is for the steering arms, not teleop. The
-timing and the let-go rule below apply to it as to the plan.
-
 By default the operator is queried at every chunk boundary and delivers
 immediately — the _immediate oracle_: task-aware, precise, no reaction delay.
 `policy_operator` slows it down to something closer to a person on a
@@ -498,8 +567,9 @@ policy_operator:
 ```
 
 It holds the preceding command until delivery, starts idle with the gripper
-open, and resets its queue every trial. With `let_go_cosine` (the study files
-set 0.5) it watches what the robot executes: when the robot's mean executed
+open, and resets its queue every trial. With `let_go_cosine` (the obstacle
+study sets 0.5; the user study's operator always pushes) it watches what the
+robot executes: when the robot's mean executed
 translation since its last update heads with its new intent at that cosine or
 more, it lets go for the next update (zero translation and rotation, its
 gripper kept), as a person stops pushing while the robot does the right thing.
@@ -519,80 +589,70 @@ what the operator computed versus what the policy actually consumed
 
 ### User study
 
-The study of the MARS user module on LIBERO-Goal
-([design](../../../../docs/superpowers/specs/2026-11-14-mars-libero-user-study-design.md)),
-round 1 since 2026-11-20: the prompt-dropout checkpoint
-(`examples/pi05/mars/checkpoints/policies/libero_generic_prompt/checkpoints/006000/pretrained_model`) is
-told "do something", the synthetic operator's command says which goal is meant,
-and three users corrupt it (the study dropped a fourth, a six-key pad, on 2026-11-25). LIBERO-Goal's other four
-tasks (0, 2, 3, 9) are not played: an earlier synthetic-operator sweep scored them about 0 for every method (a
-translation command cannot express them), so they serve the user modules' calibration instead.
+The study of the MARS user module on LIBERO-Goal, as the paper reports it
+([`experiments/user_study.sh`](experiments/user_study.sh); the rounds before it
+are in the
+[design](../../../../docs/superpowers/specs/2026-11-14-mars-libero-user-study-design.md)
+and the repository's history). The released `lerobot/pi05_libero_finetuned` is
+told "do something", the synthetic operator's command says which goal is meant
+(the policy told the task, its plan read at every chunk, always pushing), and
+three users corrupt that command, read at translation noise 0.063. The study
+plays LIBERO-Goal's six tasks a translation command can express (1, 4, 5, 6, 7,
+8); the other four (0, 2, 3, 9) serve the user modules' calibration.
 
-| Condition file             | User                                                                   |
-| -------------------------- | ---------------------------------------------------------------------- |
-| `study_goal.yaml`          | clean readout (the reference)                                          |
-| `study_goal_rotation.yaml` | decoding error: one random 3-D rotation of 60°, drawn from seed 0      |
-| `study_goal_lowdof.yaml`   | low-DOF control: the vertical component dropped (`{scale: [1, 1, 0]}`) |
-| `study_goal_lag.yaml`      | misperception and delay: a lag-and-turn field (`{curl: 2, tau: 0.5}`)  |
-
-They run LIBERO-Goal's six tasks a translation command can express (1, 4, 5,
-6, 7, 8; `study_object*.yaml` are the same users on LIBERO-Object). Every file
-runs the immediate synthetic operator (a new intent at every chunk, consumed at
-once), which lets go under a steering arm while the robot heads where it means
-(`policy_operator.let_go_cosine: 0.5`), 5 trials per task in task order: the
-development split. A test split takes the next states with
-`--set experiment.first_occurrence=5`.
+| Study file                  | User (`configs/users/`)                                                |
+| --------------------------- | ---------------------------------------------------------------------- |
+| `study_users.yaml`          | the cell itself, no corruption                                         |
+| `study_users_rotation.yaml` | decoding error: one random 3-D rotation of 60°, drawn from seed 0      |
+| `study_users_lowdof.yaml`   | low-DOF control: the vertical component dropped (`{scale: [1, 1, 0]}`) |
+| `study_users_lag.yaml`      | misperception and delay: a lag-and-turn field (`{curl: 2, tau: 0.5}`)  |
 
 ```bash
 U=./examples/pi05/mars/libero/experiments/user_study.sh
-P="--set policy.path=$PWD/examples/pi05/mars/checkpoints/policies/libero_generic_prompt/checkpoints/006000/pretrained_model"
-N="SUITES=goal TRANSLATION_NOISE=0.2 ROTATION_NOISE=0.016 GRIPPER_NOISE=0.4"
-env $N OUT=examples/pi05/mars/results/libero_sim/round1/gain "$U" gain $P      # FC's gain, once: 1.5, 3, 5, 8, 12 at tau 10 and 50, clean readout
-env $N SPLIT=1 ARMS="fc frs teleop floor ceiling" FC_GAIN=3 OUT=examples/pi05/mars/results/libero_sim/round1/stage1 "$U" 1 $P   # the baselines and anchors
-env $N MODULES=examples/pi05/mars/results/libero_sim/round1/modules "$U" modules $P   # one user module per user, calibrated by watching the policy
-env $N "$U" 2 $P --dry-run                  # validate a stage's runs without loading a policy
+"$U" --dry-run                         # every job's settings and trials, nothing run
+"$U"                                   # everything, unattended: modules, tuning, picks, test
+USERS=rotation GPUS=1 WORKERS=3 "$U"   # one user on the second GPU, three runs at a time
+./examples/pi05/mars/libero/run.sh python examples/pi05/mars/libero/experiments/user_study_report.py
 ```
 
-`ARMS` picks the arms of stage 1, `USERS` the users, `SPLIT=1` gives every
-knob value its own run, and any extra flag reaches every run.
+Per user the launcher trains two user modules (`train/train_user_module.py`,
+below: one calibration of 20 watched rollouts on tasks 0, 2, 3, 9 through the
+user's readout, a module for reversal depth 1 and one for depth 2 on the same
+states), tunes every method on each task's first 5 start states (30 trials a
+run), and tests at the tuned settings on each task's 11th to 20th (60 trials an
+arm). The picks ([`user_study_pick.py`](experiments/user_study_pick.py)) and
+the bar were stated before any run: a baseline's knob takes the larger value on
+a tie, MARS the shallower depth and then the shorter prefix; MARS is to lead
+both tuned baselines by 15 points or more pooled, each with a paired p below
+0.05. [`user_study_report.py`](experiments/user_study_report.py) prints each
+user's modules (their open-loop check), tuning runs, picks, test and paired
+comparisons (exact McNemar on the shared resets).
 
-Stage 2 trains one user module per user (`modules`: `train_user_module.py` in
-the LIBERO-Goal scene on the four tasks outside Goal-6 (0, 2, 3, 9), five start
-states each, into `MODULES/<user>/`), so a module has seen the scene but none of
-the six evaluation tasks. Its calibration watches the policy under "do
-something" for 20 episodes, unsteered, while the synthetic operator pushes where
-the robot heads wrong and rests where it heads right (the let-go rule), so a
-pushed state is one where the command matters and a rest teaches the module to
-leave the policy alone. The noise, at the study's level, is drawn once per state.
-MARS then runs with the module on the development split over
-the reversal depth and the pinned prefix, as on the cursor grid.
+The baselines are their papers' methods, each with its one knob tuned per user,
+as on the cursor. FRS (Tang et al.) keeps the full reversal and tunes the pinned
+prefix (`control.pinned_steps` over 5, 10, 25, 50). FC (Kao et al.) writes the
+initial condition only (`lambda` 1) with rotation set to 0 in the steered steps
+(`control.zeroed_dims: [rotation]`, their LIBERO recipe) at gain 1.5 (their
+LIBERO value) and tunes `tau` (5 to 50). MARS runs FRS with the user's module
+over depth 1, 2 and the same prefixes; FRS without a module at MARS's tuned
+depth and prefix is the ablation. What differs from the papers' own LIBERO
+runs: the checkpoint (lerobot's conversion, fine-tuned, with 50-step chunks and
+mean/std action statistics, against openpi's 10-step chunks and quantiles),
+rotation and gripper handed back to the policy in FRS, the command's own length
+written in FC (theirs is a unit direction), and a policy that knows the tasks
+but is not told which.
 
-The baselines are their papers' methods, each with its one knob tuned per user
-on the development split, as on the cursor. FRS (Tang et al.) keeps the full
-reversal and tunes the pinned prefix (`control.pinned_steps` over 5, 10, 25,
-50). FC (Kao et al.) writes the initial condition only (`lambda` 1) with
-rotation set to 0 in the steered steps (`control.zeroed_dims: [rotation]`, their
-LIBERO recipe) and tunes `tau` (5 to 50); its gain is chosen once on the clean
-readout, as the cursor's was. Teleop, as on the cursor, is the operator alone
-(`control.mode: teleop`): its translation through the user's readout, its
-rotation and gripper, and no policy. A user's corruption acts on the
-translation; its noise reaches every part of the command at every read, at 0.2
-on the translation, 0.016 on the rotation and 0.4 on the gripper. What differs
-from the papers' own LIBERO runs: the checkpoint (lerobot's conversion,
-fine-tuned, with 50-step chunks and mean/std action statistics, against
-openpi's 10-step chunks and quantiles), rotation and gripper handed back to
-the policy in FRS, the command's own length written in FC (theirs is a unit
-direction), and a policy that knows the tasks but is not told which.
-
-The launcher runs several experiments at a time across the GPUs (a worker
-takes the next run as it finishes one). Results go to `OUT` (default
-`examples/pi05/mars/results/libero_sim/stage<N>/`); each launch keeps its runs' logs
-and the code state (`HEAD` and the working-tree diff) under `logs/<launch
-time>/`, and a dry run writes nothing there.
+The launcher runs several experiments at a time (`GPUS`, default `"0 1"`;
+`WORKERS` a GPU, default 4; a worker takes the next run as it finishes one, and
+three workers a GPU take the trainers first). Results go to `ROOT` (default
+`examples/pi05/mars/results/libero_sim/replication/users/<user>/{tune,test}/`),
+the modules to `MODULES` (default
+`examples/pi05/mars/checkpoints/adapters/libero_sim/<user>/d<depth>/`), and each
+launch's logs and code state to `ROOT/logs/`.
 
 ### Training a MARS user module
 
-`train_user_module.py` calibrates a learned user module for one operator readout,
+`train/train_user_module.py` calibrates a learned user module for one operator readout,
 the cursor project's recipe ported to pi0.5. It collects states at chunk
 boundaries and labels each with the operator's chunk `L` under the real task,
 the push that chunk implies (the `PolicyOperator` rule) through the arm's
@@ -633,7 +693,7 @@ without a shorter `len_user`; one that only weakens the steering raises
 `on_user` alone.
 
 ```bash
-python examples/pi05/mars/libero/train_user_module.py \
+python examples/pi05/mars/libero/train/train_user_module.py \
     --config configs/base.yaml --set 'control.corruption={rotation_z_deg: 20}' \
     --out examples/pi05/mars/checkpoints/adapters/libero_sim/<user>/d<k> --episodes 20 --steps 3000      # ~45 min on one GPU
 $R experiment --config base.yaml --set 'control.corruption={rotation_z_deg: 20}' \
@@ -670,7 +730,7 @@ defaults), and every place that loads a user module for steering
 rebuilds it from that config: there is nothing to set at run time.
 
 The checkpoint carries its kind (`user`), config and meta (corruption, policy,
-prompt). A task module (`kind: task`) is trained by `train_task_module.py`, from the
+prompt). A task module (`kind: task`) is trained by `train/train_task_module.py`, from the
 executing policy's own camera tokens (the next section).
 
 **A note on partial reversals.** With `n_reversal_steps` < 10 this example runs
@@ -683,104 +743,123 @@ transfer between the two schedules.
 
 The study of the MARS task module on LIBERO. The bowl of LIBERO-Goal goes on the
 stove (task 1) or on the plate (task 8), with a utensil holder on one straight
-route from the bowl and a pepper mill on the other
-([`obstacle_scene.py`](obstacle_scene.py)). The operator knows the destination.
-The executing policy is told "put the bowl somewhere, avoiding any obstacles",
-so the command alone says where the bowl goes and only the cameras say what
-stands in the way. A trial counts when the bowl is placed where it was asked
-and neither the robot nor the bowl touched an obstacle on the way, a contact
-that comes and goes within one control step included (`joint` in the records).
+route from the bowl and a pepper mill on the other. The scene is a spec in the
+study file ([`configs/study_obstacles.yaml`](configs/study_obstacles.yaml), see
+[Scenes](#scenes)): both tasks run on task 1's environment, so the two
+destinations meet the same scene. The operator knows the destination. The
+executing policy is told "put the bowl somewhere, avoiding any obstacles", so
+the command alone says where the bowl goes and only the cameras say what stands
+in the way. A trial counts when the bowl is placed where it was asked and
+neither the robot nor the bowl touched an obstacle on the way, a contact that
+comes and goes within one control step included (`joint` in the records).
 
 Two models are trained on the same demonstrations and steered by the same
 operator:
 
 - **MARS-T**, a task module on the frozen policy
-  ([`train_task_module.py`](train_task_module.py)). It reads the policy's own
-  tokens of the two camera views after the language model has read images and
-  instruction together (`token_source: pi05_cameras`, `camera_stage: post`,
-  from the prefix pass the action expert attends to), and gives a 3×3 matrix
-  and a bias per chunk step for the policy's translation velocity. 227,212
-  parameters. Load it with `control.reversal_adapter: {task: <task.pt>}`.
+  ([`train/train_task_module.py`](train/train_task_module.py)). It reads the
+  policy's own tokens of the two camera views after the language model has read
+  images and instruction together (`token_source: pi05_cameras`,
+  `camera_stage: post`, from the prefix pass the action expert attends to), and
+  gives a 3×3 matrix and a bias per chunk step for the policy's translation
+  velocity. 227,212 parameters. Load it with
+  `control.reversal_adapter: {task: <task.pt>}`.
 - **The fine-tuned action expert**
-  ([`finetune_expert.py`](finetune_expert.py)): pi0.5's action transformer and
-  its projections, 430,098,464 parameters, the vision-language backbone frozen.
-  Run it with `policy.action_expert: <expert.pt>`; the synthetic operator keeps
-  the checkpoint as loaded, so a fine-tuned arm is steered by the same operator
-  as the others.
+  ([`train/finetune_expert.py`](train/finetune_expert.py)): pi0.5's action
+  transformer and its projections (`PI05Policy.action_expert_parameters`),
+  430,098,464 parameters, the vision-language backbone frozen. Run it with
+  `policy.action_expert: <expert.pt>`; the synthetic operator keeps the
+  checkpoint as loaded, so a fine-tuned arm is steered by the same operator as
+  the others.
 
 Both train on 50-step chunks under the instruction that names the destination
 ("put the bowl on the stove, avoiding any obstacles"), on the same examples at
 every update: one replan from each (goal, rescue) group of the demonstrations.
 The task module is fitted by flow matching on the demonstrated translations
-with a pull toward the identity map, the expert with pi0.5's own loss.
+with a pull toward the identity map (`LearnedTaskModule.field_loss`), the
+expert with pi0.5's own loss.
 
-**The demonstrations** are kept as data, in
+**The demonstrations** are trials kept as data, in
 `examples/pi05/mars/results/libero_sim/obstacles/demos/`: one `<trial>.npz` per
-trial and a `dataset.json` naming them ([`obstacle_demos.py`](obstacle_demos.py)
-has the format). They are trials that placed the bowl without a contact, on
-initial states the evaluation does not use: the collecting controller's own,
-and ones where it touched an obstacle, replayed with the translation of one
-ten-step prefix changed until the trial went through (`rescue`). Collecting
-them belonged to the pilots (the notes below) and is not in this folder.
-`--budget N --draw K` trains on N of them, a quarter from each (goal, rescue)
-group; `--dataset FILE` on the ones a file names.
+trial and a `dataset.json` naming them ([`demos.py`](demos.py) has the format).
+`experiment.py --record-demos DIR` keeps every trial of a run that placed the
+bowl without a touch, whatever arm drove it, under the study file's
+`experiment.demo_prompt`; the driver's `demos` stage records the frozen policy
+under FRS, steered by the operator, on the scene's first initial states. The
+evaluation's states start at the 31st, so at most 60 such trials exist (30
+scenes, both destinations each), and the study file's `held_out` refuses a
+schedule that reaches further. A dataset row names its trial and the arm that
+drove it, and the same trial of the same arm is not kept twice. The paper's
+files also hold `rescue` demonstrations, trials that touched an obstacle and
+were replayed with the translation of one ten-step prefix changed until they
+went through; that search belonged to the pilots (the notes below) and is not
+rebuilt. `--budget N --draw K` trains on N of a folder's demonstrations, the
+same number from each (goal, rescue) group (a recorded set has two groups, the
+paper's four, so an update holds two examples where the paper's held four, and
+a budget needs N/2 kept trials per destination); `--dataset FILE` trains on
+the ones a file names.
 
 ```bash
 O=./examples/pi05/mars/libero/experiments/obstacle_study.sh
+"$O" demos                                  # record demonstrations (N trials, default 40)
 "$O" train                                  # per budget (8, 16, 32, 48): task.pt and expert.pt, 62.5 updates per demonstration
 "$O" evaluate                               # MARS-T under FRS, the fine-tuned expert under FRS and under FC: 64 trials each
 BUDGETS="32" DRAWS="0 1 2 3" "$O" report    # each run's summary, and the four draws pooled
 "$O" modules                                # one user module per user (rotation, lowdof, lag) at noise 0.2
 BUDGETS="16" "$O" users                     # the arms, MARS-U and MARS through each user's readout
+BUDGETS="8" ARMS=frs "$O" evaluate --dry-run   # print an arm's trials and settings, run nothing
 ```
 
 A run is one draw of a budget, `n<budget>_s<draw>`. The script takes one GPU
 (`GPU=1`), runs a stage's steps one after the other and keeps what is already
-there, so a stopped stage continues; `BUDGETS`, `DRAWS`, `USERS` and `ARMS` pick
-its steps.
+there: a model that exists is not trained again, and an arm with its 64 records
+is not run again (one stopped short is set aside under `incomplete/` and starts
+over). `BUDGETS`, `DRAWS`, `USERS` and `ARMS` pick its steps.
 
-**The evaluation** ([`obstacle_study.py`](obstacle_study.py)) is 64 trials: 16
-initial states of the scene that no demonstration starts from, each with two
-layouts of the obstacles (the holder and the mill swap routes between them),
-each layout for both destinations. Every arm and user meets the same 64
-scenes, image for image, and two trials of opposite destinations share one.
-The operator is the synthetic one of the user study. An arm is a study file
-(`study_obstacles.yaml`, or a user's `study_obstacles_<user>.yaml`: FRS at
-depth 4 over a pinned prefix of 10) plus a few settings:
+**The evaluation** is 64 trials, listed in
+[`configs/trials/obstacles.json`](configs/trials/obstacles.json): 16 initial
+states of the scene that no demonstration starts from, each with two layouts of
+the obstacles (the holder and the mill swap places between them), each layout
+for both destinations. Every arm and user meets the same 64 scenes, image for
+image, and two trials of opposite destinations share one. The operator is the
+synthetic one of the user study, here letting go while the robot heads where it
+means. An arm is a study file (`study_obstacles.yaml`, or a user's
+`study_obstacles_<user>.yaml`: FRS at depth 4 over a pinned prefix of 10) plus
+a few settings under the arm's name (`experiment.py --name <arm> --set ...`,
+the driver's `arm_sets`):
 
-| Arm           | Settings over the study file                                                            |
-| ------------- | --------------------------------------------------------------------------------------- |
-| `frs`         | none: the frozen policy under FRS                                                       |
-| `mars_t`      | `control.reversal_adapter={task: <run>/task.pt}`                                        |
-| `ft_frs`      | `policy.action_expert=<run>/expert.pt`                                                  |
-| `ft_fc`       | the same under FC as the user study runs it (gain 3 sigma, `tau` 10, rotation set to 0) |
-| `mars_u`      | `control.reversal_adapter={user: <user>/user.pt}`                                       |
-| `mars`        | `control.reversal_adapter={user: <user>/user.pt, task: <run>/task.pt}`                  |
-| `mars_t_told` | `mars_t` with nobody steering: the policy is told the destination                       |
-| `ft_told`     | `ft_frs` with nobody steering: the policy is told the destination                       |
+| Arm           | Settings over the study file                                                                     |
+| ------------- | ------------------------------------------------------------------------------------------------ |
+| `frs`         | none: the frozen policy under FRS                                                                |
+| `mars_t`      | `control.reversal_adapter={task: <run>/task.pt}`                                                 |
+| `ft_frs`      | `policy.action_expert=<run>/expert.pt`                                                           |
+| `ft_fc`       | the same under FC as the user study runs it (gain 1.5 sigma, `tau` 10, rotation set to 0)        |
+| `mars_u`      | `control.reversal_adapter={user: <user>/user.pt}`                                                |
+| `mars`        | `control.reversal_adapter={user: <user>/user.pt, task: <run>/task.pt}`                           |
+| `mars_t_told` | `mars_t` with nobody steering (`control.mode=policy`, `prompt="{task}, avoiding any obstacles"`) |
+| `ft_told`     | `ft_frs` with nobody steering: the policy is told the destination the same way                   |
 
-The users are the user study's three, each at translation noise 0.2, and
-`clean`, the command read without corruption or noise. A user's module is
-calibrated as the user study's are, at this study's noise and prefix.
+The users are the user study's three, each at translation noise 0.2; `evaluate`
+reads the command without corruption at noise 0 (its folder is
+`no_corruption`). A user's module is calibrated as the user study's are (other
+tasks, no obstacles, "do something"), at this study's noise and prefix.
 
-| Where (under `examples/pi05/mars/`)                    | What                                                                                 |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------ |
-| `checkpoints/adapters/libero_obstacles/<run>/`         | `task.pt`, `train_log.json`                                                          |
-| `checkpoints/policies/libero_obstacles/<run>/`         | `expert.pt`, `train_log.json`                                                        |
-| `checkpoints/adapters/libero_obstacles/users/<user>/`  | `user.pt` and the trainer's log                                                      |
-| `results/libero_sim/obstacles/<run>/<user>/<arm>/`     | `config.yaml` (the arm's settings, its checkpoints by hash), `<case>.json` per trial |
-| `results/libero_sim/obstacles/<run>/summary.{json,md}` | `report`: counts per arm, and paired differences over the same trials                |
+| Where (under `examples/pi05/mars/`)                            | What                                                                          |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `results/libero_sim/obstacles/demos/`                          | the demonstrations (`<trial>.npz`, `dataset.json`)                            |
+| `checkpoints/adapters/libero_obstacles/<run>/`                 | `task.pt`, `train_log.json`                                                   |
+| `checkpoints/policies/libero_obstacles/<run>/`                 | `expert.pt`, `train_log.json`                                                 |
+| `checkpoints/adapters/libero_obstacles/users/<user>/`          | `user.pt` and the trainer's log                                               |
+| `results/libero_sim/obstacles/<run>/<user>/<timestamp>_<arm>/` | the arm's run, as every run of `experiment.py` ([above](#what-gets-recorded)) |
+| `results/libero_sim/obstacles/<run>/<user>/summary.{json,md}`  | `report`: counts per arm, and paired differences over the same trials         |
 
 `train_log.json` holds the demonstrations used, the parameter count, and the
-loss and the seconds elapsed every 100 updates. A trial's record holds
-`success` (placed where asked), `violation` (an obstacle touched), `joint`,
-`first_contact` (the step, the obstacle, whether the robot or the bowl touched
-it and whether the bowl was held), `picked` and `max_lift_m` (what was lifted),
-`bowl_final_on`, `steps`, `replan_ms`, the steering statistics, and the trial's
-identity: its seeds, `layout_seed`, `route` (the destination whose route the
-holder stands on) and the hashes of the settled scene and of its two views.
-A paired difference comes with a 95% interval from resampling the 16 initial
-states, since the trials of one are not independent.
+loss and the seconds elapsed every 100 updates. The report
+(`notebooks/analyze.py report <run folders> --compare mars_t:ft_frs ...`) counts
+per arm the trials placed, those that touched, `joint`, `joint` per destination
+and per obstacle on the way, and the scenes in which both destinations were
+reached; a paired difference comes with a 95% interval from resampling the 16
+initial states, since the trials of one are not independent.
 
 **Research notes: the pilots (2026-11-26 to 2026-12-07).** This study is the
 last of a line of pilots whose scripts are in the repository's history (commit
@@ -831,6 +910,15 @@ operator:
   on the same data: optimistic for every method alike);
   `plot_best_vs_best(selected, ax, metric)` draws any metric on them as a bar
   per method with a significance-starred bracket per pair.
+- `build_report(run_dirs, metric, comparisons)` / `report_markdown`, and from
+  the shell `analyze.py report RUN_FOLDER... [--metric joint] [--compare A:B ...]
+[--out PATH]` — the report of a study whose trials carry a scene's outcome
+  (the obstacle study's): per arm (a run's `arm`; several run folders of one arm
+  are pooled) the trials, successes, touches and the metric, per task and per
+  obstacle on the way, and the scenes in which every task's trial met it; per
+  comparison the trials gained and lost, the difference in points and its 95%
+  interval from resampling the initial states. Trials pair within a parent
+  folder, on `pair_id`, and must agree on the scene's hashes.
 - `task_targets` / `task_goals` — which scene element each task is about (what
   the ceiling anchor's successes move most) and where it ends up.
 - `wrong_target(trials, targets=None)` — per trial, whether what moved most was
@@ -852,7 +940,7 @@ operator:
   coordinate of `a` on the segment from `p` to `r`, `⟨a − p, r − p⟩ / ‖r − p‖²`
   clipped to [0, 1]; policy authority is its complement (swapping `p` and `r`
   gives exactly `1 −` it). 0 whenever the operator is idle or the policy runs
-  alone, 1 under teleop or override. `chunk_authority` takes it per action
+  alone, 1 under teleop. `chunk_authority` takes it per action
   chunk over the steps where the operator pushed, and `trial_metrics` reports
   the mean over a trial's pushing chunks as `user_authority` — what the
   readout delivered while in use (`user_authority_all_steps` is the per-step

@@ -330,7 +330,9 @@ def _camera_module(camera_stage="pre"):
     )
 
 
-def test_the_pi05_field_loss_fits_noise_minus_action_on_the_valid_steps_of_the_modules_dims():
+def test_the_task_loss_masks_padded_steps_and_fits_the_modules_dims_from_either_end():
+    """`LearnedTaskModule.field_loss` from `start` to `end` (pi0.5 trains from the action, t = 0, to noise) on
+    the module's dims, over the `valid` steps alone; without a mask, over every step."""
     actions, noise = torch.randn(2, H, 32), torch.randn(2, H, 32)
     times = torch.tensor([0.0, 1.0])
     valid = torch.tensor([[True, True, False, False], [True, True, True, True]])
@@ -342,8 +344,12 @@ def test_the_pi05_field_loss_fits_noise_minus_action_on_the_valid_steps_of_the_m
         torch.testing.assert_close(t, times)
         return v * 1
 
-    task, cameras = _camera_module(), torch.randn(2, 8, 12)
-    loss = lambda mask=valid: task.pi05_field_loss(velocity, cameras, actions, noise, times, mask, 0.01)  # noqa: E731
+    task = _camera_module()
+    bound = task.bind({"scene": {"pi05_cameras": torch.randn(2, 8, 12)}})
+
+    def loss(mask=valid):
+        return LearnedTaskModule.field_loss(bound, velocity, actions, noise, times, 0.01, 3, valid=mask)[0]
+
     assert loss().item() == 0  # a fresh module is the identity, and this field is already the target
     with torch.no_grad():
         v[~valid] += 10  # a padded step
@@ -355,6 +361,9 @@ def test_the_pi05_field_loss_fits_noise_minus_action_on_the_valid_steps_of_the_m
     torch.testing.assert_close(loss(), torch.tensor(1 / 3))
     loss().backward()
     assert v.grad is None and task.out.weight.grad.abs().sum() > 0  # the policy's field is not trained
+    unmasked, parts = LearnedTaskModule.field_loss(bound, velocity, actions, noise, times, 0.01, 3)
+    torch.testing.assert_close(unmasked, loss(torch.ones_like(valid)))
+    assert set(parts) == {"fm", "identity"}
 
 
 @pytest.mark.parametrize("camera_stage", ["pre", "post"])

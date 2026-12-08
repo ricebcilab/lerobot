@@ -1,0 +1,15 @@
+# The LIBERO user study's cell (README, "User study"; experiments/user_study.sh): the six LIBERO-Goal tasks a
+# translation command can express, the policy told "do something", and a synthetic operator, the policy told the
+# task, whose plan is the command at every chunk (it always pushes). A user's file adds its readout (users/); the
+# launcher adds the noise (0.063 at every read), the arm and its knobs.
+extends: base.yaml
+experiment:
+  seed: 0
+  task_order: sequential
+  output_dir: examples/pi05/mars/results/libero_sim/replication/users
+scene:
+  suite: libero_goal
+  task_ids: [1, 4, 5, 6, 7, 8]
+operator: policy
+server:
+  headless: true              # nobody watches a study run: no live view, no browser tab (videos are still saved)
