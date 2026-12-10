@@ -1,0 +1,7 @@
+# The goal-free redo's five tasks (docs/superpowers/specs/2026-12-08-cursor-goal-free-redo-design.md, 3.3), as the
+# obstacle a goal-free arm (condition_goal_free.yaml) takes: one per target, or about the start, never about the goal.
+T1: null
+T2: {kind: disc, radius: 0.05, along: 0.5, offset: [0.008, 0.015]}
+T3: {kind: clutter, count: 12, radius: 0.035, within: 0.45}
+T4: {kind: ring, around: target, ring_radius: 0.10, radius: 0.015, gap: 0.12, gap_angle: [15, 30]}
+T5: {kind: ring, around: start}

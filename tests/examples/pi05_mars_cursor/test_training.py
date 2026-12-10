@@ -464,3 +464,83 @@ def test_the_parser_refuses_what_makes_no_sense(argv, outcome, tmp_path):
     else:
         args = _args(*argv, *COMMON)
         assert {k: getattr(args, k) for k in outcome} == outcome
+
+
+def test_a_picture_only_base_trains_on_coloured_goal_free_layouts_and_reloads(tmp_path, monkeypatch):
+    """train_policy.py --picture: no target tokens, the picture's full-width tokens and the colour prompts; the saved
+    policy reloads with its prompts and samples a chunk; --picture refuses a task module's view."""
+    from _view_stub import TokenStub
+    from cursor_sa.policy import load_policy
+    from cursor_sa.steering import observation
+    from train import train_policy
+    from lerobot.envs.cursor import render_layouts
+
+    class Encoder(TokenStub):  # pi0.5 stand-in: picture tokens, and a word-embedding table
+        def word_embeddings(self, texts):
+            g = np.random.default_rng(0)
+            return g.standard_normal((len(texts), 5, 2048)).astype(np.float16), np.ones((len(texts), 5), bool)
+
+    monkeypatch.setattr(train_policy, "policy_path", lambda name: tmp_path / name)
+    monkeypatch.setattr(train_policy, "SceneEncoder", Encoder)
+    picture = ["--picture", "--goal_free", "--palette", "6", "--targets", "4", "4", "--reach", "0.3", "0.55",
+               "--min_target_sep", "0.25"]
+    train_policy.main(["--name", "base", *picture, "--n_demos", "16", "--val_demos", "8", "--steps", "3", "--batch", "8",
+                       "--log_every", "3", "--d_model", "16", "--layers", "1", "--heads", "2", "--goal_readout",
+                       "--curriculum", "1", "--goal_dropout", "0.25"])
+    policy = load_policy(tmp_path / "base")
+    assert (policy.config.target_tokens, policy.config.prompt_tokens, len(policy.config.prompts)) == (False, 5, 7)
+    assert policy.config.goal_readout is True
+    # the curriculum: every sample shows the goal for the first --curriculum steps, then the dropout ramps up as long again
+    assert [train_policy.dropout_at(s, 0.25, 4) for s in (1, 4, 6, 8, 40)] == [0.0, 0.0, 0.125, 0.25, 0.25]
+    assert train_policy.dropout_at(1, 0.25, 0) == 0.25
+    task = TaskConfig(goal_free=True, palette=6, min_target_sep=0.25, min_reach=0.3, max_reach=0.55)
+    lay = sample_layouts(np.random.default_rng(1), 1, 4, task)
+    lay.scene = {"vlm_image": Encoder().image_tokens(render_layouts(lay))}
+    obs = observation(lay, lay.start, np.zeros((1, 4, 2)), goal_given=True)
+    assert torch.isfinite(policy.model.sample(obs)).all()
+    with pytest.raises(SystemExit):
+        train_policy.main(["--name", "x", *picture, "--token_source", "vlm_image", "--scene_from", "m"])
+
+
+def test_a_post_fusion_base_encodes_each_demonstration_with_its_prompt_and_reloads(tmp_path, monkeypatch):
+    """train_policy.py --picture --fusion post: pi0.5's prefix states of each demonstration's picture behind its own
+    prompt (the goal's colour where shown, the generic prompt else, drawn per demonstration), no prompt tokens; the saved
+    policy carries the prompts and samples a chunk from free-prompt tokens; the goal readout is refused with it."""
+    from _view_stub import TokenStub
+    from cursor_sa.policy import load_policy
+    from cursor_sa.steering import observation
+    from train import train_policy
+    from lerobot.envs.cursor import TARGET_COLORS, render_layouts
+    from lerobot.policies.cursor_flow.modeling_cursor_flow import PROMPT_FREE, layout_prompts, prompt_texts
+
+    seen = []
+
+    class Encoder(TokenStub):
+        def prefix_tokens(self, images, batch=64, prompts=None):
+            seen.append(list(prompts))
+            return super().prefix_tokens(images, batch, prompts)
+
+    monkeypatch.setattr(train_policy, "policy_path", lambda name: tmp_path / name)
+    monkeypatch.setattr(train_policy, "SceneEncoder", Encoder)
+    post = ["--picture", "--fusion", "post", "--goal_free", "--palette", "6", "--targets", "4", "4", "--reach", "0.3",
+            "0.55", "--min_target_sep", "0.25"]
+    train_policy.main(["--name", "post", *post, "--goal_dropout", "0.25", "--n_demos", "40", "--val_demos", "8",
+                       "--steps", "3", "--batch", "8", "--log_every", "3", "--d_model", "16", "--layers", "1", "--heads", "2"])
+    texts = prompt_texts([name for name, _ in TARGET_COLORS])
+    policy = load_policy(tmp_path / "post")
+    assert (policy.config.scene_source, policy.config.target_tokens, policy.config.prompt_tokens) == ("vlm_prefix", False, 0)
+    assert policy.config.prompts == texts
+    train, val = seen[:2]  # one prompt per demonstration of each split
+    assert len(train) == 40 and len(val) == 8 and set(train) <= set(texts)
+    assert PROMPT_FREE in train and 0.5 <= np.mean([p != PROMPT_FREE for p in train]) <= 0.95
+    task = TaskConfig(goal_free=True, palette=6, min_target_sep=0.25, min_reach=0.3, max_reach=0.55)
+    lay = sample_layouts(np.random.default_rng(1), 5, 4, task)
+    shown = np.array([1, 0, 1, 1, 0], bool)
+    assert layout_prompts(texts, lay.colors, lay.goal, shown) == [
+        texts[lay.colors[b, lay.goal[b]]] if shown[b] else texts[-1] for b in range(5)]
+    assert layout_prompts(texts, lay.colors, lay.goal) == [texts[lay.colors[b, lay.goal[b]]] for b in range(5)]
+    lay.scene = {"vlm_prefix": Encoder().prefix_tokens(render_layouts(lay), prompts=[PROMPT_FREE] * 5)}
+    obs = observation(lay, lay.start, np.zeros((5, 4, 2)))
+    assert torch.isfinite(policy.model.sample(obs)).all()
+    with pytest.raises(SystemExit):
+        train_policy.main(["--name", "x", *post, "--goal_readout"])

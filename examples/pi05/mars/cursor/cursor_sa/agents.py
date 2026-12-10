@@ -150,8 +150,8 @@ class ExpertAgent(StepAgent):
 
 class ExpertChunkAgent:
     """Means the controller's own policy chunk, goal given: at every replan it plans
-    with the goal flag set and pushes that chunk step by step, at the controller's
-    pace (its gain mode). This is the BCI model of the learned-adapter study: what
+    with the goal flag set and pushes that chunk step by step, one step per control
+    step. This is the BCI model of the learned-adapter study: what
     the operator intends is a policy chunk, the readout corrupts each of its steps,
     and the served chunk is the controller's reference.
     """
@@ -175,9 +175,8 @@ class ExpertChunkAgent:
         if new:  # a replan: plan the chunk, and let the readout corrupt every step of it at once
             self.raw = self.plan(ctl, layouts)
             self.served = self.readout(self.raw)
-        parts = ctl.steps_of(0 if new else ctl.t)  # the step(s) the controller plays now, at the gain's pace
-        play = lambda chunk: sum((share / ctl.gain) * chunk[:, i] for i, share in parts)
-        return play(self.raw), play(self.served), self.served if new else None
+        k = 0 if new else ctl.t  # the planned step the controller plays now
+        return self.raw[:, k], self.served[:, k], self.served if new else None
 
     def params(self):
         return {}

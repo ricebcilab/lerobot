@@ -44,6 +44,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -55,6 +56,24 @@ from lerobot.policies.utils import batched_trial
 from lerobot.utils.constants import OBS_PREFIX
 
 from .configuration_cursor_flow import CursorFlowConfig
+
+PROMPT_GOAL = "go to the {color} target"  # the prompt when the goal is shown: its colour named
+PROMPT_FREE = "go to a target"  # the prompt when it is hidden (every arm at test)
+
+
+def prompt_texts(names):
+    """A picture-only policy's prompts: one naming each colour, in `names`' order, then the generic one, last."""
+    return [PROMPT_GOAL.format(color=name) for name in names] + [PROMPT_FREE]
+
+
+def layout_prompts(texts, colors, goal, shown=None):
+    """The prompt of each layout among `texts` (`prompt_texts`): the one naming its goal's colour (`colors` [B, N]
+    colour indices, `goal` [B] the goal's index) where `shown` [B] is set (None: everywhere), the generic one (last)
+    elsewhere."""
+    colors, goal = np.asarray(colors), np.asarray(goal)
+    named = colors[np.arange(len(goal)), goal]
+    shown = np.ones(len(goal), bool) if shown is None else np.asarray(shown, bool)
+    return [texts[int(c)] if s else texts[-1] for c, s in zip(named, shown, strict=True)]
 
 
 def time_embedding(t, dim):
@@ -118,6 +137,20 @@ class FlowPolicy(nn.Module):
     ``scene_geometry="relative"`` gives each patch the task module's relative token geometry instead
     (``LearnedTaskModule``, ``token_geometry="relative"``): its centre's offset from the cursor, its half width and the
     offset's length, in units of ``scene_scale`` screen units (the module's ``scale``), and no absolute centre.
+
+    ``target_tokens=False`` (with a ``scene_source``) reads no target tokens: the targets are in the picture only. With
+    ``prompt_tokens`` = L the policy reads a language prompt, ``prompts`` (P texts, the generic one last) as pi0.5's word
+    embeddings (``prompt_embed`` [P, L, prompt_dim] and ``prompt_mask`` [P, L], buffers set by ``set_prompts``), one
+    token per word through a linear layer and a learned position: the row naming the goal's colour where the goal is
+    shown (``prompt_rows``: the goal flag and ``obs["colors"]`` [B, N], each target's colour index), the generic row
+    where it is hidden. ``prompts`` without ``prompt_tokens`` only records them (saved in the config): a policy whose
+    scene source carries the prompt itself (``vlm_prefix``, pi0.5's language model run over the picture behind the
+    prompt) names the texts its scenes are encoded behind, the generic one last.
+
+    ``goal_readout`` adds one context token, last, whose final state regresses the goal's offset from the cursor in
+    units of ``scene_scale`` (``forward(..., readout=True)``); ``loss`` adds that regression on the rows where the goal
+    is shown, an auxiliary that asks the context to locate the goal the prompt names. The action tokens read the token
+    like any other context token.
     """
 
     def __init__(
@@ -138,9 +171,18 @@ class FlowPolicy(nn.Module):
         image_size=224,
         scene_geometry=None,
         scene_scale=0.2,
+        target_tokens=True,
+        prompt_tokens=0,
+        prompt_dim=2048,
+        prompts=None,
+        goal_readout=False,
     ):
         super().__init__()
         assert mode in ("flow", "regress")
+        if not target_tokens and scene_source is None:
+            raise ValueError("a policy without target tokens must read the scene (scene_source)")
+        if prompt_tokens and (prompts is None or len(prompts) < 2):
+            raise ValueError("prompt_tokens needs prompts: one per colour, then the generic prompt, last")
         if scene_geometry not in (None, "relative"):
             raise ValueError(f"scene_geometry must be None or 'relative', got {scene_geometry!r}")
         self.config = dict(
@@ -161,14 +203,26 @@ class FlowPolicy(nn.Module):
             )
             if scene_geometry is not None:  # only then, so a policy without it saves the config it always did
                 self.config |= dict(scene_geometry=scene_geometry, scene_scale=scene_scale)
+        if not target_tokens:  # only then, so a policy with them saves the config it always did
+            self.config["target_tokens"] = False
+        if prompt_tokens:  # likewise
+            self.config |= dict(prompt_tokens=prompt_tokens, prompt_dim=prompt_dim, prompts=list(prompts))
+        elif prompts is not None:  # the texts a scene source that carries the prompt was encoded behind
+            self.config["prompts"] = list(prompts)
+        if goal_readout:  # likewise
+            self.config["goal_readout"] = True
         self.horizon, self.hist, self.mode, self.obstacle_tokens = horizon, hist, mode, obstacle_tokens
+        self.target_tokens, self.prompt_tokens, self.prompt_dim = target_tokens, prompt_tokens, prompt_dim
+        self.prompts = None if prompts is None else list(prompts)
+        self.goal_readout = goal_readout
         self.scene_source, self.scene_dim, self.scene_rank = scene_source, scene_dim, scene_rank
         self.scene_tokens, self.image_size = scene_tokens, image_size
         self.scene_geometry, self.scene_scale = scene_geometry, scene_scale
         self.register_buffer("action_scale", torch.tensor(float(action_scale)))
         d = d_model
         self.cursor_in = mlp(2 + 2 * hist, d)
-        self.target_in = mlp(5, d)
+        if target_tokens:
+            self.target_in = mlp(5, d)
         self.type_emb = nn.Parameter(0.02 * torch.randn(3, d))  # cursor, target, action
         self.step_emb = nn.Parameter(0.02 * torch.randn(horizon, d))
         self.action_in = nn.Linear(2, d)
@@ -192,6 +246,47 @@ class FlowPolicy(nn.Module):
             if scene_rank is not None:  # zeros until set_reduction; persistent, so a checkpoint carries them
                 self.register_buffer("scene_mean", torch.zeros(scene_dim))
                 self.register_buffer("scene_basis", torch.zeros(scene_dim, scene_rank))
+        if prompt_tokens:  # after everything above, so the other weights do not depend on it
+            self.prompt_in = nn.Linear(prompt_dim, d)
+            self.prompt_pos = nn.Parameter(0.02 * torch.randn(prompt_tokens, d))
+            self.prompt_emb = nn.Parameter(0.02 * torch.randn(d))
+            # zeros until set_prompts; persistent, so a checkpoint carries them
+            self.register_buffer(
+                "prompt_embed", torch.zeros(len(prompts), prompt_tokens, prompt_dim, dtype=torch.float16)
+            )
+            self.register_buffer("prompt_mask", torch.zeros(len(prompts), prompt_tokens, dtype=torch.bool))
+        if goal_readout:  # likewise
+            self.readout_query = nn.Parameter(0.02 * torch.randn(d))
+            self.readout_out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 2))
+
+    def set_prompts(self, embed, mask):
+        """Set the prompts' word embeddings ``embed`` [P, L, prompt_dim] and their mask ``mask`` [P, L]
+        (``SceneEncoder.word_embeddings`` of ``self.prompts``)."""
+        if not self.prompt_tokens:
+            raise ValueError("set_prompts needs a policy built with prompt_tokens")
+        embed, mask = torch.as_tensor(embed), torch.as_tensor(mask, dtype=torch.bool)
+        if embed.shape != self.prompt_embed.shape or mask.shape != self.prompt_mask.shape:
+            raise ValueError(
+                f"prompts of shape {tuple(self.prompt_embed.shape)} and {tuple(self.prompt_mask.shape)} expected, got "
+                f"{tuple(embed.shape)} and {tuple(mask.shape)}"
+            )
+        with torch.no_grad():
+            self.prompt_embed.copy_(embed.to(self.prompt_embed.dtype))
+            self.prompt_mask.copy_(mask)
+
+    def prompt_rows(self, obs):
+        """[B] the prompt each row reads: where a goal flag is set, the row of that target's colour
+        (``obs["colors"]``), elsewhere the generic prompt (the last row)."""
+        colors = obs.get("colors")
+        if colors is None:
+            raise ValueError("a policy with prompts needs obs['colors'], each target's colour index")
+        goal = obs["goal"]
+        shown = goal.any(1)
+        color = colors.gather(1, goal.float().argmax(1, keepdim=True)).squeeze(1).long()
+        generic = len(self.prompt_embed) - 1
+        if bool((shown & ((color < 0) | (color >= generic))).any()):
+            raise ValueError(f"a goal flag on a target without one of the {generic} prompted colours")
+        return torch.where(shown, color, torch.full_like(color, generic))
 
     def set_reduction(self, mean, basis):
         """Set the fixed linear token reduction, ``mean`` (scene_dim,) and ``basis`` (scene_dim, scene_rank): the task
@@ -232,13 +327,14 @@ class FlowPolicy(nn.Module):
         targets, then the obstacles or the scene."""
         pos = 2 * obs["pos"] - 1
         cursor = self.cursor_in(torch.cat([pos, (obs["hist"] / self.action_scale).flatten(1)], -1))
-        tgt = 2 * obs["targets"] - 1
-        feats = torch.cat([tgt, tgt - pos[:, None], obs["goal"][..., None].float()], -1)
-        targets = self.target_in(feats)
-
         B = len(pos)
         ones = torch.ones(B, 1, dtype=torch.bool, device=pos.device)
-        context, keys = [cursor[:, None] + self.type_emb[0], targets + self.type_emb[1]], [ones, obs["mask"]]
+        context, keys = [cursor[:, None] + self.type_emb[0]], [ones]
+        if self.target_tokens:
+            tgt = 2 * obs["targets"] - 1
+            feats = torch.cat([tgt, tgt - pos[:, None], obs["goal"][..., None].float()], -1)
+            context.append(self.target_in(feats) + self.type_emb[1])
+            keys.append(obs["mask"])
         obstacles = obs.get("obstacles") if self.obstacle_tokens else None
         if obstacles is not None and obstacles.shape[1]:  # centers and radii in the targets' units
             c = 2 * obstacles[..., :2] - 1
@@ -251,6 +347,15 @@ class FlowPolicy(nn.Module):
             scene = self.scene_context(obs, pos)
             context.append(scene)
             keys.append(torch.ones(B, scene.shape[1], dtype=torch.bool, device=pos.device))
+        if self.prompt_tokens:
+            rows = self.prompt_rows(obs)
+            context.append(
+                self.prompt_in(self.prompt_embed[rows].float()) + self.prompt_pos + self.prompt_emb
+            )
+            keys.append(self.prompt_mask[rows])
+        if self.goal_readout:
+            context.append(self.readout_query.expand(B, 1, -1))
+            keys.append(ones)
         return pos, torch.cat(context, 1), torch.cat(keys, 1)
 
     def action_tokens(self, x, t, batch, device):
@@ -264,10 +369,13 @@ class FlowPolicy(nn.Module):
             act = torch.zeros(batch, self.horizon, self.step_emb.shape[1], device=device)
         return act + self.step_emb + self.type_emb[2]
 
-    def forward(self, obs, x=None, t=None, context=None):
+    def forward(self, obs, x=None, t=None, context=None, readout=False):
         """Flow mode: velocity v_theta(x_t, t | obs) for a normalized chunk x at
         flow time t [B]. Regress mode: the normalized chunk (x and t unused). ``context`` (``self.context(obs)``) runs
-        only the action tokens against the context's keys and values: the same velocity."""
+        only the action tokens against the context's keys and values: the same velocity. ``readout`` (a policy with
+        ``goal_readout``, without ``context``) also gives the readout token's goal offset [B, 2]."""
+        if readout and (not self.goal_readout or context is not None):
+            raise ValueError("readout needs a policy built with goal_readout, and no cached context")
         if context is not None:
             B, H = len(x), self.horizon
             keys = torch.cat([context["keys"], torch.ones(B, H, dtype=torch.bool, device=x.device)], 1)
@@ -287,7 +395,8 @@ class FlowPolicy(nn.Module):
         allow[:, :, :n_ctx, n_ctx:] = False
         for block in self.blocks:
             tokens = block(tokens, allow)
-        return self.out(tokens[:, n_ctx:])
+        out = self.out(tokens[:, n_ctx:])
+        return (out, self.readout_out(tokens[:, n_ctx - 1])) if readout else out
 
     @torch.no_grad()
     def context(self, obs):
@@ -303,14 +412,26 @@ class FlowPolicy(nn.Module):
             kv.append(pair)
         return dict(keys=keys, kv=kv)
 
-    def loss(self, obs, chunk):
+    def loss(self, obs, chunk, readout_weight=1.0):
+        """The flow-matching (or regression) loss of a batch; with ``goal_readout`` and ``readout_weight`` > 0, plus
+        that weight times the readout's squared error on the goal's offset, averaged over the rows where the goal is
+        shown (none shown: no term)."""
         a = chunk / self.action_scale
+        readout = self.goal_readout and readout_weight > 0
         if self.mode == "regress":
-            return F.mse_loss(self(obs), a)
-        z = torch.randn_like(a)
-        t = torch.rand(len(a), device=a.device)
-        x = (1 - t[:, None, None]) * z + t[:, None, None] * a
-        return F.mse_loss(self(obs, x, t), a - z)
+            out, target = self(obs, readout=readout), a
+        else:
+            z = torch.randn_like(a)
+            t = torch.rand(len(a), device=a.device)
+            x = (1 - t[:, None, None]) * z + t[:, None, None] * a
+            out, target = self(obs, x, t, readout=readout), a - z
+        if not readout:
+            return F.mse_loss(out, target)
+        out, offset = out
+        shown = obs["goal"].any(1)
+        goal = (obs["targets"] * obs["goal"][..., None].float()).sum(1)
+        err = ((offset.float() - (goal - obs["pos"]) / self.scene_scale) ** 2).mean(-1)
+        return F.mse_loss(out, target) + readout_weight * (err * shown).sum() / shown.sum().clamp(min=1)
 
     @torch.no_grad()
     def integrate(self, obs, x, t0=0.0, t1=1.0, steps=10):
@@ -409,6 +530,11 @@ class CursorFlowPolicy(PreTrainedPolicy):
                 image_size=config.image_size,
                 scene_geometry=config.scene_geometry,
                 scene_scale=config.scene_scale,
+                target_tokens=config.target_tokens,
+                prompt_tokens=config.prompt_tokens,
+                prompt_dim=config.prompt_dim,
+                prompts=config.prompts,
+                goal_readout=config.goal_readout,
             )
         self.model = model
         self._action_queue: deque = deque()
@@ -435,6 +561,11 @@ class CursorFlowPolicy(PreTrainedPolicy):
             image_size=model.image_size,
             scene_geometry=model.scene_geometry,
             scene_scale=model.scene_scale,
+            target_tokens=model.target_tokens,
+            prompt_tokens=model.prompt_tokens,
+            prompt_dim=model.prompt_dim,
+            prompts=model.prompts,
+            goal_readout=model.goal_readout,
             device=str(model.action_scale.device),
         )
         return cls(config, model=model)

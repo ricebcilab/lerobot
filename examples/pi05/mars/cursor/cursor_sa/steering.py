@@ -71,8 +71,7 @@ from .policy import as_policy
 from lerobot.teleoperators.readout import DEADBAND, Readout, is_active
 
 MODES = ("policy", "teleop", "flow_control", "frs")
-GAIN_MODES = ("step", "time")  # how speed_gain slows the cursor: smaller steps, or each planned step over more control steps
-MAX_SPEED = 1.2  # screens/s at full deflection, about the demos' peak reach speed
+MAX_SPEED = 0.6  # screens/s at full deflection, about the demonstrations' peak reach speed (the study's speed)
 
 
 def method_name(mode, has_adapter=False):
@@ -107,7 +106,8 @@ def _f32(a, device):
 
 def static_arrays(layouts, device="cpu", sources=None):
     """What every observation of `layouts` repeats, on `device`: the targets, the mask, the goal flags given and hidden
-    (`goal`: {True: ..., False: ...}), the obstacles and their mask, and `scene`, the layouts' scene arrays of `sources`
+    (`goal`: {True: ..., False: ...}), the targets' colours (`colors`, None when the layouts have none), the obstacles
+    and their mask, and `scene`, the layouts' scene arrays of `sources`
     (None: all of them; the arrays keep their dtype, uint8 render or float16 tokens), None when the layouts have no
     scene or `sources` keeps none of it."""
     scene = None if layouts.scene is None else {k: torch.as_tensor(v, device=device) for k, v in layouts.scene.items()
@@ -115,6 +115,7 @@ def static_arrays(layouts, device="cpu", sources=None):
     return dict(targets=_f32(layouts.targets, device), mask=torch.as_tensor(layouts.mask, device=device),
                 goal={False: torch.as_tensor(np.zeros(layouts.mask.shape, dtype=bool), device=device),
                       True: torch.as_tensor(layouts.goal_mask(), device=device)},
+                colors=None if layouts.colors is None else torch.as_tensor(layouts.colors, device=device),
                 obstacles=_f32(layouts.obstacles, device),
                 obstacle_mask=torch.as_tensor(layouts.obstacle_mask, device=device),
                 scene=None if sources is not None and not scene else scene)
@@ -131,6 +132,8 @@ def observation(layouts, pos, hist, device="cpu", goal_given=False, scene=None, 
     static = static_arrays(layouts, device) if static is None else static
     obs = dict(pos=_f32(pos, device), hist=_f32(hist, device), targets=static["targets"], mask=static["mask"],
                goal=static["goal"][bool(goal_given)], obstacles=static["obstacles"], obstacle_mask=static["obstacle_mask"])
+    if static.get("colors") is not None:  # a picture-only policy's prompt names the goal's colour (`prompt_rows`)
+        obs["colors"] = static["colors"]
     if static["scene"] is not None or scene is not None:
         obs["scene"] = {**(static["scene"] or {}), **{k: torch.as_tensor(v, device=device) for k, v in (scene or {}).items()}}
     return obs
@@ -244,17 +247,8 @@ class SharedController:
     `record(displacement)` feeds back how far the cursor actually moved (the
     policy's velocity history). The policy is never told the goal.
 
-    `speed_gain` scales the cursor's speed in every mode (policy, steered, and
-    teleop), so 0.5 halves it on screen; `gain_mode` says how. "step" scales
-    every executed step by the gain and gives the policy's history the
-    displacement divided by it, so the policy plans as if it moved at its normal
-    speed while its position advances at the gain's (the study's controller; on
-    a curved route the two disagree and the policy loses the route). "time"
-    plays every planned step over 1/gain control steps, so the cursor follows
-    the planned path at the gain's speed and the history holds one entry per
-    planned step, the motion the policy was trained on (chunks then come 1/gain
-    times less often per second; with 1/gain not an integer a chunk's last
-    control step is shorter). At gain 1 the two are the same. `adapter` is the
+    One control step plays one planned step of the chunk: the demonstrations were recorded at the speed the
+    cursor plays, so the policy's history holds its own steps. `adapter` is the
     reversal adapter (see `as_adapter`), or None; its task module shapes every
     chunk, its user module the reversals of frs. `ic_gain` is flow_control's
     scale of the command in the noise prior, `lam` the Euler steps it is written at,
@@ -272,12 +266,10 @@ class SharedController:
     """
 
     def __init__(self, policy, layouts, mode, tau=5, n_reverse_steps=None, steps=10, execute=8,
-                 dt=0.02, max_speed=MAX_SPEED, speed_gain=1.0, adapter=None, device="cpu", gain_mode="step",
-                 ic_gain=1.0, lam=1, pinned_steps=None, scene_fn=None):
+                 dt=0.02, max_speed=MAX_SPEED, adapter=None, device="cpu", ic_gain=1.0, lam=1, pinned_steps=None,
+                 scene_fn=None):
         assert mode in MODES, mode
-        assert speed_gain > 0, speed_gain
-        assert gain_mode in GAIN_MODES, gain_mode
-        self.gain, self.gain_mode, self.adapter = speed_gain, gain_mode, as_adapter(adapter, device)
+        self.adapter = as_adapter(adapter, device)
         self.policy, self.mode = as_policy(policy, num_inference_steps=steps, n_action_steps=execute), mode
         self.execute, self.dt, self.max_speed, self.device = execute, dt, max_speed, device
         self.layouts = layouts
@@ -293,11 +285,9 @@ class SharedController:
         self.pos = layouts.start.copy()
         self.hist = np.zeros((len(layouts), policy.hist, 2))
         self.chunk = None
-        # control steps per chunk, and the count of them; == cycle means a new chunk at the next act
-        self.cycle = execute if gain_mode == "step" else int(np.ceil(execute / speed_gain - 1e-9))
+        # control steps per chunk (one per planned step), and the count of them; == cycle means a new chunk at the next act
+        self.cycle = execute
         self.t = self.cycle
-        self.parts = []                       # the planned steps the last control step played, as (index, share)
-        self.moved, self.played = {}, {}      # per planned step under way: the displacement so far, the share so far
         self.chunks = 0
         self.steered_chunks = np.zeros(len(layouts), dtype=int)
         self.steering, self.postprocessor = _steering(
@@ -319,17 +309,6 @@ class SharedController:
         return SteeringConfig(mode="none" if mode in ("policy", "teleop") else mode, tau=tau, lam=lam, ic_gain=ic_gain,
                               n_reversal_steps=n_reverse_steps, pinned_steps=pinned_steps, deadband=DEADBAND,
                               n_dims=2, max_speed=max_speed, dt=dt, device=str(device))
-
-    def steps_of(self, t):
-        """The planned steps control step t of a chunk plays, as (index, share of the step) pairs: in mode
-        "step" planned step t scaled by the gain, in mode "time" the chunk's span [t, t + 1) x gain."""
-        if t >= self.cycle:
-            return []
-        if self.gain_mode == "step":
-            return [(t, self.gain)]
-        a, b = t * self.gain, min((t + 1) * self.gain, self.execute)
-        shares = [(i, min(b, i + 1) - max(a, i)) for i in range(int(a + 1e-9), int(np.ceil(b - 1e-9)))]
-        return [(i, s) for i, s in shares if s > 1e-9]
 
     def observation(self, goal_given=False):
         """The policy's observation of the current state (`observation`, the static arrays uploaded once in
@@ -368,27 +347,18 @@ class SharedController:
                     # the trials steering: the command outside the deadband, or any step of the reference chunk
                     active = is_active(np.asarray(command if reference is None else reference))
                     self.steered_chunks += active if reference is None else active.any(-1)
-        self.parts = self.steps_of(self.t)
         self.t += 1
         if self.mode == "teleop":
-            return command * (self.max_speed * self.dt * self.gain)
-        return sum(share * self.chunk[:, i] for i, share in self.parts)
+            return command * (self.max_speed * self.dt)
+        return self.chunk[:, self.t - 1]
 
     def record(self, displacement):
-        """How far the cursor moved this control step: the position, and the policy's history, one entry per
-        planned step (the displacement attributed to it, scaled to the whole step) once the step is over."""
+        """How far the cursor moved this control step: the position, and the policy's history (one entry per step)."""
         self.pos = self.pos + displacement
-        total = sum(share for _, share in self.parts)
-        for i, share in self.parts:
-            self.moved[i] = self.moved.get(i, 0) + displacement * (share / total)
-            self.played[i] = self.played.get(i, 0) + share
-        ongoing = {i for i, _ in self.steps_of(self.t)}  # the next control step continues these
-        for i in sorted(set(self.moved) - ongoing):
-            self.hist = np.concatenate([self.hist[:, 1:], (self.moved.pop(i) / self.played.pop(i))[:, None]], 1)
+        self.hist = np.concatenate([self.hist[:, 1:], displacement[:, None]], 1)
 
     def planned(self):
         """Rest of the current chunk [B, n, 2] as positions, for display (empty in teleop)."""
         if self.chunk is None or self.mode == "teleop" or self.t >= self.cycle:
             return np.zeros((len(self.pos), 0, 2))
-        moves = [sum(share * self.chunk[:, i] for i, share in self.steps_of(t)) for t in range(self.t, self.cycle)]
-        return self.pos[:, None] + np.cumsum(np.stack(moves, 1), 1)
+        return self.pos[:, None] + np.cumsum(self.chunk[:, self.t : self.cycle], 1)

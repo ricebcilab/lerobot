@@ -291,3 +291,52 @@ def test_the_token_reduction_is_the_one_it_was():
         new = SceneEncoder.fit_reduction(iter(x.split(500)), 3, center=center)
         old = _fit_reduction_before(iter(x.split(500)), 3, center=center)
         assert torch.equal(new[0], old[0]) and torch.equal(new[1], old[1]) and new[2] == old[2]
+
+
+def test_prefix_tokens_take_a_prompt_per_picture(monkeypatch):
+    """``prefix_tokens(images, prompts=...)`` runs the language model behind each picture with its own prompt,
+    tokenized as the fixed prompt is; ``render_scene_array`` passes the prompts through for the prefix source only."""
+    import transformers
+
+    from lerobot.policies.steering.processor_steering import SCENE_PROMPT
+
+    vocab: dict[str, int] = {}
+
+    class Tokenizer:  # words to ids; padded to max_length when asked, else to the longest text
+        def __call__(self, texts, **kw):
+            texts = [texts] if isinstance(texts, str) else list(texts)
+            rows = [[vocab.setdefault(w, len(vocab) + 1) for w in t.split()] for t in texts]
+            n = kw["max_length"] if kw.get("padding") == "max_length" else max(map(len, rows))
+            ids = torch.tensor([(r + [0] * n)[:n] for r in rows])
+            return {"input_ids": ids, "attention_mask": (ids > 0).long()}
+
+    seen = []
+
+    def encode_prefix(images, img_masks, tokens, masks):
+        seen.append(tokens.clone())
+        hidden = torch.zeros(len(tokens), 256 + tokens.shape[1], 2048)
+        hidden[:, :256, 0] = (
+            (tokens * masks).sum(1, keepdim=True).float()
+        )  # the prompt, at every image position
+        hidden[:, :256, 1] = images[0].mean((1, 2, 3))[:, None]  # and the picture
+        return hidden, None, None
+
+    stub = SimpleNamespace(
+        config=SimpleNamespace(image_resolution=(224, 224), tokenizer_max_length=12),
+        model=SimpleNamespace(encode_prefix=encode_prefix),
+    )
+    monkeypatch.setattr(SceneEncoder, "_load", lambda self: stub)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda name: Tokenizer())
+    enc = SceneEncoder(device="cpu")
+    images = np.full((2, 3, 224, 224), 255, np.uint8)
+    images[1] = 0
+    per = enc.prefix_tokens(images, prompts=["go left", "go right now"])
+    assert per.shape == (2, 256, 2048) and per.dtype == np.float16 and per[0, 0, 0] != per[1, 0, 0]
+    assert seen[-1].shape[1] == 12  # padded to pi0.5's prompt length, as the fixed prompt is
+    assert np.array_equal(enc.prefix_tokens(images), enc.prefix_tokens(images, prompts=[SCENE_PROMPT] * 2))
+    with pytest.raises(ValueError, match="one per picture"):
+        enc.prefix_tokens(images, prompts=["one"])
+    arr = render_scene_array(_layouts(2), "vlm_prefix", SCENE_SIZE, enc, prompts=["a", "b"])
+    assert arr.shape == (2, 256, 2048) and arr[0, 0, 0] != arr[1, 0, 0]
+    with pytest.raises(ValueError, match="vlm_prefix"):
+        render_scene_array(_layouts(2), "vlm_image", SCENE_SIZE, enc, prompts=["a", "b"])

@@ -53,7 +53,7 @@ from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PR
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # cursor_sa sits one folder up
 from cursor_sa.paths import CHECKPOINTS  # noqa: E402
-from cursor_sa.steering import cursor_steering_pre_post_processors  # noqa: E402
+from cursor_sa.steering import MAX_SPEED, cursor_steering_pre_post_processors  # noqa: E402
 
 
 def _same_weights(a, b):
@@ -236,7 +236,7 @@ def convert_adapter_to_policy(path, base_policy_path=None):
     kind = adapter.kind
     slot = {"adapter_user": str(path)} if kind == "user" else {"adapter_task": str(path)}
     config = SteeringConfig(mode="frs", **slot, base_policy_path=None if base_policy_path is None else str(base_policy_path),
-                            device="cpu")
+                            max_speed=MAX_SPEED, device="cpu")  # FRS's reference at the cursor's full-deflection speed
     policy = SteeringPolicy(config)
     tmp = Path(tempfile.mkdtemp(prefix=".convert-", dir=path.parent))
     try:

@@ -54,6 +54,13 @@ class CursorFlowConfig(PreTrainedConfig):
         scene_geometry: None (each patch's centre, offset from the cursor and half width) or ``"relative"`` (the
             task module's relative token geometry: offset, half width and distance, in units of ``scene_scale``).
         scene_scale: With ``scene_geometry="relative"``, the screen units those features are measured in.
+        target_tokens: Whether the policy reads one token per target (False: the targets are in the picture only;
+            needs a ``scene_source``).
+        prompt_tokens: The length of the language prompt the policy reads (0: none), pi0.5's word embeddings.
+        prompt_dim: Their width.
+        prompts: The prompts' texts, one naming each target colour, then the generic one, last: read as tokens with
+            prompt_tokens; without, the texts a ``vlm_prefix`` scene source is encoded behind (only recorded).
+        goal_readout: Whether the policy has the goal readout token (an auxiliary of its training, `FlowPolicy`).
         num_inference_steps: Euler steps of a chunk's flow (10, as the cursor example samples).
         n_action_steps: The chunk steps ``select_action`` serves before it plans the next chunk.
         noise_time: The flow time of pure noise: 0.0, the cursor's convention (t = 1 is the action).
@@ -76,6 +83,11 @@ class CursorFlowConfig(PreTrainedConfig):
     image_size: int = 224
     scene_geometry: str | None = None
     scene_scale: float = 0.2
+    target_tokens: bool = True
+    prompt_tokens: int = 0
+    prompt_dim: int = 2048
+    prompts: list[str] | None = None
+    goal_readout: bool = False
     num_inference_steps: int = 10
     n_action_steps: int = 8
     noise_time: float = 0.0
@@ -85,6 +97,10 @@ class CursorFlowConfig(PreTrainedConfig):
         super().__post_init__()
         if self.mode not in ("flow", "regress"):
             raise ValueError(f"mode must be 'flow' or 'regress', got {self.mode!r}")
+        if not self.target_tokens and self.scene_source is None:
+            raise ValueError("a policy without target tokens must read the scene (scene_source)")
+        if self.prompt_tokens and (self.prompts is None or len(self.prompts) < 2):
+            raise ValueError("prompt_tokens needs prompts: one per colour, then the generic prompt, last")
 
     @property
     def chunk_size(self) -> int:

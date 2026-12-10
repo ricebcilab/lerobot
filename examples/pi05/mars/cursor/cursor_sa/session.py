@@ -107,7 +107,8 @@ def arm_task(arm):
     """The arm's task: its geometry and timing (seconds in the arm, steps in the env)."""
     task = TaskConfig(target_radius=arm["target_radius"], min_target_sep=arm["min_target_sep"],
                       min_reach=arm["reach"][0], max_reach=arm["reach"][1],
-                      velocity_tau=arm["velocity_tau"], curl=arm["curl"], obstacle=arm["obstacle"])
+                      velocity_tau=arm["velocity_tau"], curl=arm["curl"], obstacle=arm["obstacle"],
+                      goal_free=arm["goal_free"], palette=arm["palette"])
     task.dwell_steps, task.max_steps = round(arm["dwell_s"] / task.dt), round(arm["time_limit_s"] / task.dt)
     return task
 
@@ -208,8 +209,7 @@ def run_trials(arm, layouts, agent, readout, policy, adapters, device, renderer=
     env = CursorEnv(layouts, task)
     ctl = Playback(playback, slow, layouts.start) if playback is not None else SharedController(
         policy, layouts, arm["mode"], arm["tau"], arm["n_reverse_steps"], arm["flow_steps"], arm["execute"], task.dt,
-        speed_gain=arm["speed_gain"], adapter=adapter, device=device, gain_mode=arm["gain_mode"], ic_gain=arm["ic_gain"],
-        lam=arm["lambda"], pinned_steps=arm["pinned_steps"], scene_fn=scene_fn)
+        adapter=adapter, device=device, ic_gain=arm["ic_gain"], lam=arm["lambda"], pinned_steps=arm["pinned_steps"], scene_fn=scene_fn)
     readout.reset(B)
     agent.reset(B, readout)
     ctx = dict(env=env, ctl=ctl, layouts=layouts, task=task, agent=agent, served=np.zeros((B, 2)), hud=hud or {})

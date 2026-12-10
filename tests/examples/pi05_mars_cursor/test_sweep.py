@@ -47,7 +47,7 @@ def test_constant_reference_equals_the_command(mode):
     assert not torch.allclose(steered_chunk(model, obs, command, mode, reference=other), plain)
 
 
-def test_the_expert_chunk_agent_plans_goal_given_chunks_and_holds_each_planned_step():
+def test_the_expert_chunk_agent_plans_goal_given_chunks_and_plays_one_step_per_control_step():
     arm = config.load_arm("base.yaml", {"mode": "teleop"})
     policies, adapters = load_checkpoints({arm["name"]: arm}, "cpu")
     policy = policies[arm["model"]]
@@ -56,24 +56,21 @@ def test_the_expert_chunk_agent_plans_goal_given_chunks_and_holds_each_planned_s
     assert all(r["outcome"] == "hit" and np.isfinite(r["raw_commands"]).all() and abs(np.array(r["raw_commands"])).max() < 4 for r in recs)
     recs = run_trials(config.load_arm("base.yaml", {"mode": "frs"}), layouts, ExpertChunkAgent(), Readout(None, 0.0), policy, adapters, "cpu")
     assert all(r["outcome"] in ("hit", "wrong_target", "timeout") and r["steered_chunks"] > 0 for r in recs)
-    # gain 0.5 by time: each planned step pushed for two control steps, the reference given only when a chunk starts,
-    # the controller's history receiving the planned steps whole
-    ctl = SharedController(policy, layouts[:2], "teleop", execute=2, speed_gain=0.5, gain_mode="time")
+    # one planned step per control step: the reference given only when a chunk starts, the history the steps played
+    ctl = SharedController(policy, layouts[:2], "teleop", execute=2)
     agent = ExpertChunkAgent()
     agent.reset(2, Readout(None, 0.0))
     raws, refs, moves = [], [], []
-    for _ in range(5):
+    for _ in range(4):
         raw, served, ref = agent.step(ctl.pos, layouts[:2], ctl)
         moves.append(ctl.act(served, ref))
         ctl.record(moves[-1])
         raws.append(raw)
         refs.append(ref)
-    np.testing.assert_allclose(raws[0], raws[1])
-    np.testing.assert_allclose(raws[2], raws[3])
-    assert not np.allclose(raws[1], raws[2]) and refs[0] is not None and refs[1] is None and refs[4] is not None
-    np.testing.assert_allclose(moves[0], 0.5 * raws[0] * ctl.max_speed * ctl.dt)
-    np.testing.assert_allclose(ctl.hist[:, -2], raws[0] * ctl.max_speed * ctl.dt, rtol=1e-6)
-    np.testing.assert_allclose(ctl.hist[:, -1], raws[2] * ctl.max_speed * ctl.dt, rtol=1e-6)
+    assert refs[0] is not None and refs[1] is None and refs[2] is not None and refs[3] is None
+    np.testing.assert_allclose(raws[1], refs[0][:, 1])  # the second control step plays the plan's second step
+    np.testing.assert_allclose(moves[0], raws[0] * ctl.max_speed * ctl.dt)
+    np.testing.assert_allclose(ctl.hist[:, -1], moves[-1])
 
 
 def test_every_shipped_sweep_resolves_every_method():

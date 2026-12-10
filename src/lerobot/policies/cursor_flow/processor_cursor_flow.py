@@ -19,6 +19,7 @@ scenes as pictures: ``CursorSceneRenderProcessorStep``, the trials' layouts rend
 scene-tokens step, and ``render_scene_array``, a layout batch's scene array for a task module's source."""
 
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,21 +59,25 @@ def render_scene_array(
     size: int = SCENE_SIZE,
     encoder: SceneEncoder | None = None,
     batch: int | None = None,
+    prompts: Sequence[str] | None = None,
 ) -> np.ndarray:
     """The per-layout scene array for ``source``, ``[B, ...]``: ``cnn`` the render (uint8 ``[B, 3, size,
     size]``), ``vlm_image`` / ``vlm_prefix`` the encoder's ``image_tokens`` / ``prefix_tokens`` of it
     (``SceneEncoder._encode``). ``encoder`` is anything with those two methods, typically one ``SceneEncoder`` built
-    once by the caller; ``batch`` (None: the encoder's default) goes to them. ``discs`` reads the layouts' obstacles
-    directly and has no scene array."""
+    once by the caller; ``batch`` (None: the encoder's default) goes to them, and so do ``prompts`` (one per layout,
+    ``vlm_prefix`` only: each picture behind its own prompt). ``discs`` reads the layouts' obstacles directly and has
+    no scene array."""
     if source == "discs":  # nosec B105
         raise ValueError("source 'discs' reads the layouts' obstacles; it has no scene array")
+    if prompts is not None and source != "vlm_prefix":  # nosec B105
+        raise ValueError(f"prompts are read behind the picture by vlm_prefix only, not {source!r}")
     LearnedTaskModule.spec(source, size)  # the source and size checks
     images = render_layouts(layouts, size)
     if source == "cnn":  # nosec B105
         return images
     if encoder is None:
         raise ValueError(f"source {source!r} needs an encoder (e.g. a SceneEncoder)")
-    return SceneEncoder._encode(encoder, source, images, batch)
+    return SceneEncoder._encode(encoder, source, images, batch, prompts)
 
 
 @ProcessorStepRegistry.register(name="cursor_scene_render_processor_step")
@@ -94,9 +99,18 @@ class CursorSceneRenderProcessorStep(ProcessorStep):
 
     @staticmethod
     def _digest(layouts: Layouts) -> str:
-        """A sha256 over what a render of ``layouts`` is drawn from (start, targets, mask, obstacles, their mask)."""
+        """A sha256 over what a render of ``layouts`` is drawn from (start, targets, mask, obstacles, their mask, and
+        the targets' colours when the layouts have them: a layout without keeps its digest)."""
         h = hashlib.sha256()
-        for a in (layouts.start, layouts.targets, layouts.mask, layouts.obstacles, layouts.obstacle_mask):
+        colors = () if layouts.colors is None else (layouts.colors,)
+        for a in (
+            layouts.start,
+            layouts.targets,
+            layouts.mask,
+            layouts.obstacles,
+            layouts.obstacle_mask,
+            *colors,
+        ):
             a = np.ascontiguousarray(a)
             h.update(f"{a.dtype.str}{a.shape}".encode() + a.tobytes())
         return h.hexdigest()

@@ -161,7 +161,18 @@ def _chunks(s, mode, kwargs, adapter, reference=None):
     for fn, a in ((ref.steered_chunk, old_adapter), (steering.steered_chunk, new_adapter)):
         torch.manual_seed(0)
         out.append(
-            fn(s["policy"], s["obs"], s["command"], mode, tau=4, adapter=a, reference=reference, **kwargs)
+            # one full-deflection speed for both (the frozen reference keeps the old default)
+            fn(
+                s["policy"],
+                s["obs"],
+                s["command"],
+                mode,
+                tau=4,
+                adapter=a,
+                reference=reference,
+                max_speed=steering.MAX_SPEED,
+                **kwargs,
+            )
         )
     return out
 

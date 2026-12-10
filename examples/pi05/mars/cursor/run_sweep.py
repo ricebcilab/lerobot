@@ -93,6 +93,7 @@ from cursor_sa.paths import RESULTS
 from cursor_sa.dataset import array_head, render_spec
 from cursor_sa.records import atomic_write_json, atomic_write_text, logged, summarize
 from cursor_sa.session import arm_task, readout_for, load_checkpoints, run_trials
+from cursor_sa.steering import MAX_SPEED
 
 from lerobot.policies.cursor_flow.processor_cursor_flow import render_scene_array
 from lerobot.policies.steering.processor_steering import SCENE_PROMPT, SCENE_VLM_PATH, SceneEncoder
@@ -783,6 +784,16 @@ def fig_showcase(sweep, test, key, out):
     plt.close(fig)
 
 
+def check_controller(saved_args, where):
+    """Refuse to join results from another controller: a run saved with another full-deflection speed, or none (before
+    the one-speed change of 2026-12-09, when a speed gain slowed policies trained at full speed)."""
+    speed = saved_args.get("max_speed")
+    if speed != MAX_SPEED:
+        raise ValueError(f"{where}: ran under another controller (full deflection "
+                         f"{'by a speed gain' if speed is None else f'{speed} screens/s'}, now {MAX_SPEED}); results "
+                         "of two controllers do not mix")
+
+
 def scene_sources(adapters, policies=None):
     """The scene arrays the loaded task modules and policies read: source -> image size (discs-only modules need none,
     and nor do vlm_views modules, whose tokens are made at every observation, see `run_trials`; a policy reads one
@@ -800,40 +811,63 @@ def scene_sources(adapters, policies=None):
     return sources
 
 
-def scene_digest(layouts, source, size, vlm=SCENE_VLM_PATH):
+def scene_prompt(policies):
+    """The prompt a sweep's vlm_prefix scenes are encoded behind: the generic prompt (its prompts' last) of a policy
+    that reads the prompt through its scene (`FlowPolicy` with scene source vlm_prefix and prompts, a post-fusion
+    base), since every arm plays the goal hidden; None (the encoder's fixed prompt) without one."""
+    found = set()
+    for policy in (policies or {}).values():
+        model = getattr(policy, "model", policy)
+        if getattr(model, "scene_source", None) == "vlm_prefix" and getattr(model, "prompts", None):
+            found.add(model.prompts[-1])
+    if len(found) > 1:
+        raise ValueError(f"the policies' vlm_prefix scenes need different prompts: {sorted(found)}")
+    return found.pop() if found else None
+
+
+def scene_digest(layouts, source, size, vlm=SCENE_VLM_PATH, prompts=None):
     """The first 12 hex digits of a sha256 over what a scene array is made of: the layouts' start, targets, mask,
-    obstacles and obstacle mask (not the goal, which is not rendered), the render spec `render_layouts` uses, and
-    for a vlm_* source the encoder's path and prompt. The module seed is not in it."""
+    obstacles and obstacle mask (not the goal, which is not rendered), the targets' colours when the layouts have
+    them (a layout without keeps its digest), the render spec `render_layouts` uses, and for a vlm_* source the
+    encoder's path and prompt (vlm_prefix: `prompts`, one for all or one per layout, in place of the fixed one when
+    given). The module seed is not in it."""
     h = hashlib.sha256()
-    for a in (layouts.start, layouts.targets, layouts.mask, layouts.obstacles, layouts.obstacle_mask):
+    colors = () if layouts.colors is None else (layouts.colors,)
+    for a in (layouts.start, layouts.targets, layouts.mask, layouts.obstacles, layouts.obstacle_mask, *colors):
         a = np.ascontiguousarray(a)
         h.update(array_head(a) + a.tobytes())
     spec = dict(source=source, **render_spec(size))
     if source.startswith("vlm_"):
         spec.update(vlm=vlm, prompt=SCENE_PROMPT)
+        if source == "vlm_prefix" and prompts is not None:
+            spec["prompt"] = prompts if isinstance(prompts, str) else list(prompts)
     h.update(json.dumps(spec, sort_keys=True).encode())
     return h.hexdigest()[:12]
 
 
-def attach_scene(layouts, sources, cache_dir, key, encoder_factory, vlm=SCENE_VLM_PATH):
+def attach_scene(layouts, sources, cache_dir, key, encoder_factory, vlm=SCENE_VLM_PATH, prompts=None):
     """Set layouts.scene to the arrays of `sources` (source -> size), loaded from or saved to the cache.
 
     A file is `{key}_{source}_{size}_{digest}.npy`, the digest of the layouts drawn, the render spec and (vlm_*)
     the encoder `vlm` (see `scene_digest`), so a changed draw or render never reads an old array. encoder_factory()
     makes the pi0.5 scene encoder, only for a vlm_* source that is not cached (the caller keeps the encoder, so
-    it is made once; it should read `vlm`). Files are written to a temporary name and renamed."""
+    it is made once; it should read `vlm`). `prompts` (one for all, e.g. `scene_prompt`'s, or one per layout) is what
+    vlm_prefix pictures are encoded behind (None: the encoder's fixed prompt). Files are written to a temporary name
+    and renamed."""
     if not sources:
         return
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     scene = {}
     for source, size in sources.items():
-        file = cache_dir / f"{key}_{source}_{size}_{scene_digest(layouts, source, size, vlm)}.npy"
+        said = prompts if source == "vlm_prefix" else None
+        file = cache_dir / f"{key}_{source}_{size}_{scene_digest(layouts, source, size, vlm, said)}.npy"
         if file.exists():
             scene[source] = np.load(file)
         else:
             encoder = encoder_factory() if source.startswith("vlm_") else None
-            scene[source] = render_scene_array(layouts, source, size, encoder)
+            per = [said] * len(layouts) if isinstance(said, str) else said
+            scene[source] = render_scene_array(layouts, source, size, encoder, prompts=per)
             tmp = file.with_name(f"{file.name}.{os.getpid()}.tmp")
             with open(tmp, "wb") as f:
                 np.save(f, scene[source])
@@ -990,9 +1024,10 @@ def run(args, sweep, out, encoder_factory=None):
     sources = scene_sources(adapters, policies)
     base = sweep["name"].removesuffix(f"_s{args.module_seed}") if args.module_seed is not None else sweep["name"]
     cache_dir = Path(args.scene_cache) if args.scene_cache else cursor_paths.CHECKPOINTS / "scene" / base  # not per seed
-    scene_of = lambda layouts, key: attach_scene(layouts, sources, cache_dir, key, encoder_factory, args.vlm)  # noqa: E731
+    prompt = scene_prompt(policies)
+    scene_of = lambda layouts, key: attach_scene(layouts, sources, cache_dir, key, encoder_factory, args.vlm, prompt)  # noqa: E731
     run_args = dict(sweep=sweep, tune_trials=sweep["trials"]["tune"], test_trials=sweep["trials"]["test"],
-                    seed=sweep["seed"], agent=sweep["agent"], device=device)
+                    seed=sweep["seed"], agent=sweep["agent"], device=device, max_speed=MAX_SPEED)
 
     fixed = None
     if args.fixed_settings and not args.merge:  # every cell to run, with a setting for every tuned method
@@ -1013,6 +1048,7 @@ def run(args, sweep, out, encoder_factory=None):
         if not rerun <= set(methods):
             raise ValueError(f"--rerun {sorted(rerun - set(methods))}: not methods of {sweep['name']} ({methods})")
         src = Path(args.results) / "cursor_sim" / "sweeps" / args.rerun_from
+        check_controller(json.loads((src / "test.json").read_text())["args"], f"--rerun-from {args.rerun_from}")
         old_test = json.loads((src / "test.json").read_text())["test"]
         old_tuning = json.loads((src / "tuning.json").read_text())["tuning"]
         absent = [cell_key(level, s, axes) for level, axes in run for s in noises if cell_key(level, s, axes) not in old_test]
@@ -1026,6 +1062,7 @@ def run(args, sweep, out, encoder_factory=None):
         for part in args.merge:
             src = Path(args.results) / "cursor_sim" / "sweeps" / part
             saved = json.loads((src / "test.json").read_text())
+            check_controller(saved["args"], f"--merge {part}")
             test.update(saved["test"])
             skipped.update(saved.get("skipped", {}))
             tuning.update(json.loads((src / "tuning.json").read_text())["tuning"])
@@ -1035,6 +1072,7 @@ def run(args, sweep, out, encoder_factory=None):
         print(f"merging {len(args.merge)} parts: {len(test)} cells, {len(skipped)} skipped", flush=True)
     elif args.resume and not args.precompute_scene and (out / "test.json").exists():
         saved = json.loads((out / "test.json").read_text())
+        check_controller(saved["args"], f"--resume {out}")
         test, skipped = saved["test"], saved.get("skipped", {})
         tuning = {k: v for k, v in json.loads((out / "tuning.json").read_text())["tuning"].items() if k in test}
         print(f"resuming: {len(test)} cells done, {len(skipped)} skipped", flush=True)
@@ -1154,7 +1192,7 @@ def run(args, sweep, out, encoder_factory=None):
 
     if args.precompute_scene:
         if sweep["traces"]:
-            attach_scene(center_out(), sources, cache_dir / "showcase", "showcase", encoder_factory, args.vlm)
+            attach_scene(center_out(), sources, cache_dir / "showcase", "showcase", encoder_factory, args.vlm, prompt)
         return
     if not test:
         print("no cell could be run" + (f"; skipped: {skipped}" if skipped else ""))
@@ -1179,7 +1217,8 @@ def run(args, sweep, out, encoder_factory=None):
         fig_showcase(sweep, test, show, out / "figs")
     if sweep["traces"]:
         fig_traces(sweep, test, agent, policies, adapters, device, out / "figs",
-                   lambda layouts: attach_scene(layouts, sources, cache_dir / "showcase", "showcase", encoder_factory, args.vlm))
+                   lambda layouts: attach_scene(layouts, sources, cache_dir / "showcase", "showcase", encoder_factory, args.vlm,
+                                                prompt))
 
     print(f"\n{sweep['name']}: test trials, tuned settings ({time.time() - tic:.0f}s). {focus} lead over the "
           f"best of {against}: points [95% CI]" + (f"; {len(skipped)} cells skipped" if skipped else ""))

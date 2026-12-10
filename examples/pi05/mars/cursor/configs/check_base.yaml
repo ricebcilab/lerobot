@@ -1,0 +1,34 @@
+# The goal-free redo's check of a base, goal hidden (docs/superpowers/specs/2026-12-08-cursor-goal-free-redo-design.md, 4.4):
+# FRS with the expert through each grid user at noise 1.0 on goal-free T1 layouts, the base's pinned prefix tuned as the
+# grid tunes FRS, teleop beside it; tools/check_base.py measures the goal-shown half.
+#   python run_sweep.py --sweep check_base --results ../results/cursor_goal_free --out check_base_round2
+# Round 1 (results/cursor_goal_free/cursor_sim/sweeps/check_base_reference, check_base_new) measured today's base
+# (flow_goaldrop) and the first picture-only bases (pre fusion, goal_free/base_picture and base_picture_never); its
+# base_picture ignored the colour prompt and was deleted. Round 2: the post-fusion base (pi0.5's language model over
+# the picture behind the prompt) and the pre-fusion base with the goal readout and the curriculum.
+name: check_base
+agent: expert
+arm: condition_goal_free.yaml
+methods:
+  teleop: {mode: teleop}
+  frs_post:
+    mode: frs
+    model: goal_free/base_post
+  frs_aux:
+    mode: frs
+    model: goal_free/base_aux
+tune:
+  frs: {pinned_steps: [2, 4, 8, 16]}
+grid:
+  users:
+    U1: {corruption: {scale: [1.0, 0.25]}}
+    U2: {corruption: {scale: [0.25, 1.0]}}
+    U3: {corruption: {rotation_deg: 60}}
+    U4: {corruption: {curl: 20, tau: 0.1}}
+  tasks:
+    T1: {obstacle: null, time_limit_s: 5.0}
+  noises: [1.0]
+trials: {tune: 200, test: 500}
+focus: frs_post
+against: [teleop]
+seed: 820

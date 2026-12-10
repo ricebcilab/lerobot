@@ -31,16 +31,16 @@ CURVE_SLOWDOWN = 0.15  # a demonstration around obstacles takes this fraction lo
 
 @dataclass
 class DemoConfig:
-    fitts_a: float = 0.3            # s
-    fitts_b: float = 0.2            # s per bit
+    fitts_a: float = 0.6            # s; every duration is twice the old demonstrations': the study's speed, the one
+    fitts_b: float = 0.4            # s per bit  the cursor plays at (MAX_SPEED)
     speed_sd: float = 0.2           # log-normal jitter on movement duration
     max_bow: float = 0.25           # peak sideways deviation, as a fraction of reach distance
     p_correct: float = 0.4          # chance the primary movement misses and is corrected
     err_along: float = 0.08         # sd of the miss along the reach, fraction of distance
     err_across: float = 0.05        # sd of the miss across the reach, fraction of distance
     corr_onset: tuple = (0.6, 0.9)  # correction start, fraction of primary duration
-    corr_a: float = 0.15            # Fitts' constants for the correction (s, s per bit)
-    corr_b: float = 0.1
+    corr_a: float = 0.3             # Fitts' constants for the correction (s, s per bit)
+    corr_b: float = 0.2
 
 
 def min_jerk(x):
@@ -276,6 +276,7 @@ class DemoSampler:
         self.goal = torch.as_tensor(layouts.goal_mask(), device=device)
         self.obstacles = f32(layouts.obstacles)
         self.obstacle_mask = torch.as_tensor(layouts.obstacle_mask, device=device)
+        self.colors = None if layouts.colors is None else torch.as_tensor(layouts.colors, device=device)
         self.store = None
         if store is not None:
             token_store, rows, source = store
@@ -309,6 +310,8 @@ class DemoSampler:
         goal = self.goal[i] & (torch.rand(n, 1, device=i.device) >= goal_dropout)
         obs = dict(pos=self.pos[i, k], hist=seq[:, :self.hist], targets=self.targets[i],
                    mask=self.mask[i], goal=goal, obstacles=self.obstacles[i], obstacle_mask=self.obstacle_mask[i])
+        if self.colors is not None:  # the targets' colours, which a picture-only policy's prompt names
+            obs["colors"] = self.colors[i]
         if self.scene is not None:
             obs["scene"] = {name: self._staged(name, n, v.shape[1:], lambda out, v=v: torch.index_select(v, 0, i.cpu(), out=out))
                             if v.device.type == "cpu" and self.device.type == "cuda" else v[i].to(i.device)

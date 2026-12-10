@@ -329,21 +329,16 @@ every arm from it, with its method's mode and settings and its cell's user and t
 
 | Condition | Used by | What it sets |
 |---|---|---|
-| `condition_study.yaml` | the earlier short protocols (the `study_short_U<k>` T1 sessions in `results/cursor_study/`) and the tests | 4 targets, reach 0.35–0.5, 5 s per trial, speed gain by step |
-| `condition_grid.yaml` | the grid, its sweeps and the study (`study_T<t>_U<k>.yaml`) | noise 1.0 (a sweep's noise replaces it), 4 targets, reach 0.35–0.5, 8 s per trial (T1: 5 s, set by the sweep), speed gain by time |
+| `condition_study.yaml` | the earlier short protocols (the `study_short_U<k>` T1 sessions in `results/cursor_study/`) and the tests | 4 targets, reach 0.35–0.5, 5 s per trial |
+| `condition_grid.yaml` | the grid, its sweeps and the study (`study_T<t>_U<k>.yaml`) | noise 1.0 (a sweep's noise replaces it), 4 targets, reach 0.35–0.5, 8 s per trial (T1: 5 s, set by the sweep) |
+| `condition_goal_free.yaml` | the goal-free grid and its first check (`check_base.yaml`) | as `condition_grid.yaml`, on layouts drawn without the goal: 4 coloured targets at least 0.25 apart, every one 0.3–0.55 from the start |
 
 Main parameters (`control:` and `task:` sections):
 
-- `speed_gain` (default 0.5, half the demos' speed) scales the cursor's speed in every mode, policy
-  and agent alike; `gain_mode` says how. `step` (the default and the study) scales every executed step
-  and gives the policy's velocity history the unscaled displacement, so it keeps planning as if it
-  moved at its normal speed while its position advances at half the rate (feeding it the slowed
-  displacement instead made the policy alone stall: a target selected in 56% of trials against 100%).
-  `time` (the grid) plays every planned step over 1/gain control steps, so the cursor follows the
-  planned path at half speed and the history holds one entry per planned step, the motion the policy
-  was trained on; chunks, and so input reads, then come half as often per second. On the open field the
-  two are alike for the policy alone; on a route around an obstacle only `time` keeps the policy on it
-  (the grid's checks).
+- One speed: the demonstrator records at the speed the cursor plays (`DemoConfig`, the study's speed, half the
+  first demonstrations'), a control step plays one planned step, and a full push moves `MAX_SPEED` (0.6
+  screens/s). The earlier `speed_gain` / `gain_mode` (a half-speed cursor driven by policies trained at full
+  speed) are gone with the goal-free redo; the results recorded under them keep their own records.
 - `tau` and `ic_gain` are flow control's knobs: `tau` chunk steps (of 16) take the command, at `ic_gain`
   sigma for a full push, as their initial condition (Kao et al.: 8 steps; their gain put the median
   command near 0.5 sigma). `ic_gain` is 2.0, chosen once on the study condition like Kao et al.'s gain

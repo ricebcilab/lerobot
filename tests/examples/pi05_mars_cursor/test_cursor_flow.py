@@ -217,67 +217,16 @@ def test_study_statistics_from_trial_records():
     assert summarize(trials[2:])["time_s"] is None
 
 
-def test_gain_scales_the_cursor_by_step_or_by_time():
-    """Mode "step" scales every displacement but not the policy's history; mode "time" follows the planned chunk at
-    the gain's speed, the history holding the planned steps, the next chunk after `execute` planned steps; at gain 1
-    the two modes coincide."""
-    layouts = sample_layouts(np.random.default_rng(5), 4, 3, CFG)
-    z = np.zeros((4, 2))
-    teleop = SharedController(FlowPolicy(), layouts, "teleop", speed_gain=0.5)
-    np.testing.assert_allclose(teleop.act(np.array([[1.0, 0.0]])), [[0.5 * MAX_SPEED * CFG.dt, 0.0]])
-    torch.manual_seed(0)
-    full = SharedController(FlowPolicy().eval(), layouts, "policy", execute=2)
-    steps = []
-    for _ in range(2):
-        steps.append(full.act(z))
-        full.record(steps[-1])
-    pos2, hist2 = full.pos.copy(), full.hist.copy()
-    third = full.act(z)
-    torch.manual_seed(0)
-    ctl = SharedController(FlowPolicy().eval(), layouts, "policy", speed_gain=0.5)
-    half = ctl.act(z)
-    np.testing.assert_allclose(half, 0.5 * steps[0], rtol=1e-6)
-    ctl.record(half)
-    np.testing.assert_allclose(ctl.hist[:, -1], steps[0], rtol=1e-6)
-    torch.manual_seed(0)
-    slow = SharedController(FlowPolicy().eval(), layouts, "policy", execute=2, speed_gain=0.5, gain_mode="time")
-    assert slow.cycle == 4
-    moves = []
-    for k in range(4):
-        moves.append(slow.act(z))
-        slow.record(moves[-1])
-        if k == 0:  # the rest of the chunk, played at half speed, ends where the full-speed cursor ends
-            plan = slow.planned()
-            assert plan.shape == (4, 3, 2)
-            np.testing.assert_allclose(plan[:, -1], layouts.start + steps[0] + steps[1], rtol=1e-6)
-    for k, step in ((0, steps[0]), (1, steps[0]), (2, steps[1]), (3, steps[1])):
-        np.testing.assert_allclose(moves[k], 0.5 * step, rtol=1e-6)
-    np.testing.assert_allclose(slow.pos, pos2, rtol=1e-6)
-    np.testing.assert_allclose(slow.hist, hist2, rtol=1e-6)  # one history entry per planned step, the whole step
-    assert slow.chunks == 1 and full.chunks == 2 and slow.planned().shape == (4, 0, 2)
-    np.testing.assert_allclose(slow.act(z), 0.5 * third, rtol=1e-6)  # the same next chunk, from the same state
-    assert slow.chunks == 2
-    same = SharedController(FlowPolicy(), layouts, "policy", execute=2, speed_gain=1.0, gain_mode="time")
-    assert same.cycle == 2 and [same.steps_of(t) for t in range(3)] == [[(0, 1.0)], [(1, 1.0)], []]
-    odd = SharedController(FlowPolicy(), layouts, "policy", execute=2, speed_gain=0.3, gain_mode="time")
-    assert odd.cycle == 7
-    played = {}
-    for t in range(7):
-        for i, share in odd.steps_of(t):
-            played[i] = played.get(i, 0) + share
-    assert played.keys() == {0, 1} and all(abs(s - 1) < 1e-9 for s in played.values())
-    np.testing.assert_allclose([s for _, s in odd.steps_of(3)], [0.1, 0.2])  # a control step across two planned steps
-
-
 def test_shipped_configs_load_and_overrides_win():
     arms = {p.name: config.load_arm(p) for p in config.CONFIG_DIR.glob("*.yaml")
-            if not p.name.startswith(("study_", "grid"))}  # the other files of configs/ are protocols and sweeps
-    assert {"base.yaml", "condition_study.yaml", "condition_grid.yaml"} == set(arms)  # the default arm and the sweeps' two bases
+            if not p.name.startswith(("study_", "grid", "check_", "goal_free_"))}  # the others: protocols, sweeps, task lists
+    # the default arm, the sweeps' two bases and the goal-free grid's base
+    assert {"base.yaml", "condition_study.yaml", "condition_grid.yaml", "condition_goal_free.yaml"} == set(arms)
     study = arms["condition_study.yaml"]  # the short study's task alone: its sweep sets the user and the noise
     assert (study["targets"], study["reach"], study["corruption"], study["input_noise"]) == ([4, 4], [0.35, 0.5], None, 0.0)
-    cfg = config.load_arm("base.yaml", {"mode": "frs", "speed_gain": 0.3, "corruption": {"scale": [1.0, 0.5]},
+    cfg = config.load_arm("base.yaml", {"mode": "frs", "input_noise": 0.3, "corruption": {"scale": [1.0, 0.5]},
                                         "reversal_adapter": {"translation": "corruption"}})  # MARS with F = M
-    assert cfg["speed_gain"] == 0.3 and cfg["mode"] == "frs" and cfg["method"] == "mars"
+    assert cfg["input_noise"] == 0.3 and cfg["mode"] == "frs" and cfg["method"] == "mars"
     np.testing.assert_allclose(cfg["adapter_matrix"], cfg["corruption_matrix"])
     assert study["corruption_matrix"] is None
     assert config.load_arm("base.yaml", {"mode": "teleop"})["method"] == "teleop" and config.load_arm("base.yaml", {"mode": "frs"})["method"] == "frs"
@@ -288,10 +237,6 @@ def test_shipped_configs_load_and_overrides_win():
     for bad in ({"tau": 17}, {"lambda": 11}, {"ic_gain": 0.0}):
         with pytest.raises(ValueError, match="control"):
             config.load_arm("base.yaml", bad)
-    from cursor_sa.records import arm_fields
-    assert base_fc["gain_mode"] == "step" and arm_fields(config.load_arm("condition_grid.yaml"))["gain_mode"] == "time"
-    with pytest.raises(ValueError, match="gain_mode"):
-        config.load_arm("base.yaml", {"gain_mode": "slow"})
 
 
 def test_arm_task_parameters_reach_the_env_and_the_records():

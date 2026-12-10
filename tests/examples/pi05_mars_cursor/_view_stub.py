@@ -1,5 +1,8 @@
 """A stand-in for lerobot's SceneEncoder in the cursor tests (imported by bare name: `from _view_stub import ViewStub`)."""
 
+import zlib
+
+import numpy as np
 import torch
 
 from lerobot.policies.steering import SceneEncoder
@@ -43,8 +46,14 @@ class TokenStub(SceneEncoder):
         pooled = torch.nn.functional.adaptive_avg_pool2d(x, 16).flatten(2).transpose(1, 2)  # [B, 256, 3]
         return torch.tanh(3 * pooled @ self.weight).to(torch.float16).numpy()
 
-    def prefix_tokens(self, images):
-        return -self.image_tokens(images)
+    def prefix_tokens(self, images, batch=64, prompts=None):
+        tokens = -self.image_tokens(images)
+        if prompts is not None:  # the prompt behind each picture moves its tokens
+            if len(prompts) != len(images):
+                raise ValueError(f"prompts must be one per picture, got {len(prompts)} for {len(images)}")
+            shift = np.array([zlib.crc32(p.encode()) % 97 / 97 for p in prompts], np.float16)
+            tokens = tokens + shift[:, None, None]
+        return tokens
 
     def close(self):
         pass

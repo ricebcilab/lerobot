@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 from cursor_sa.policy import FlowPolicy
-from cursor_sa.steering import observation, steered_chunk
+from cursor_sa.steering import MAX_SPEED, observation, steered_chunk
 from train import train_adapter
 
 from lerobot.envs.cursor import TaskConfig, obstacle_spec, sample_layouts
@@ -98,7 +98,9 @@ def test_predict_action_chunk_is_the_examples_steered_chunk(setup, mode, adapter
         reference=reference if per_step else None,
         **knobs,
     )
-    config = SteeringConfig(mode=mode, **spec, device="cpu")
+    config = SteeringConfig(
+        mode=mode, **spec, max_speed=MAX_SPEED, device="cpu"
+    )  # the cursor's full deflection
     if per_step:
         config.tau, config.n_reversal_steps, config.lam, config.ic_gain, config.pinned_steps = (
             4,

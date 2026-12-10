@@ -138,10 +138,11 @@ def attach_scenes(run, cache_dir, encoder_factory=None):
     (`run_sweep.scene_sources`: a picture of the scene or its vision tokens), from the cache or made and cached
     (`run_sweep.attach_scene`, keyed by participant, visit and task). The run's checkpoints must be loaded;
     `encoder_factory()` makes the pi0.5 scene encoder, called only for vision tokens the cache lacks."""
-    from run_sweep import attach_scene, scene_sources
-    sources = scene_sources(run.adapters, run.policies)
+    from run_sweep import attach_scene, scene_prompt, scene_sources
+    sources, prompt = scene_sources(run.adapters, run.policies), scene_prompt(run.policies)
     for layouts, split in ((run.layouts, "trials"), (run.practice, "practice")):
-        attach_scene(layouts, sources, cache_dir, f"{run.participant}_s{run.session}_{run.task or 'run'}_{split}", encoder_factory)
+        attach_scene(layouts, sources, cache_dir, f"{run.participant}_s{run.session}_{run.task or 'run'}_{split}", encoder_factory,
+                     prompts=prompt)
 
 
 def scene_encoders(device):

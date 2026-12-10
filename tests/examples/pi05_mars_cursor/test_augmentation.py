@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 from cursor_sa import demos
-from cursor_sa.demos import DemoSampler, augment_demos, demo_positions, make_demos, replay
+from cursor_sa.demos import DemoConfig, DemoSampler, augment_demos, demo_positions, make_demos, replay
 from cursor_sa.policy import FlowPolicy
 from diag_layouts import main as diag_main, moved_layouts, rebuild_layouts
 from test_sweep import _image_adapter
@@ -253,7 +253,12 @@ def test_jitter_zero_draws_nothing():
 
 
 def test_jitter_displaces_the_position_and_the_chunk_returns_to_the_path():
-    lay, actions, lengths = _demos(FREE)
+    # reaches at the old demonstrations' pace, so some end at rest on the goal before the hold selects it (at the
+    # study's pace the hold completes while the cursor still glides in): the hold-step check below needs them
+    rng = np.random.default_rng(0)
+    lay = sample_layouts(rng, 6, 4, FREE)
+    fast = DemoConfig(fitts_a=0.3, fitts_b=0.2, corr_a=0.15, corr_b=0.1)
+    actions, lengths = make_demos(rng, lay, FREE, fast)
     for horizon in (8, 2):  # a chunk shorter than jitter_steps corrects over what there is
         s = DemoSampler(lay, actions, lengths, horizon, 2, "cpu", jitter=0.02, jitter_steps=4)
         torch.manual_seed(0)

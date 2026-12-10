@@ -15,11 +15,11 @@ from pathlib import Path
 import yaml
 
 from lerobot.teleoperators.readout import corruption_spec
-from lerobot.envs.cursor import obstacle_spec
+from lerobot.envs.cursor import TARGET_COLORS, obstacle_spec
 from lerobot.policies.cursor_flow import CursorFlowConfig
 from lerobot.policies.steering import FlowControlSteering, FlowReversalSteering, SteeringConfig
 from .paths import CONFIGS as CONFIG_DIR
-from .steering import GAIN_MODES, MODES, method_name
+from .steering import MODES, method_name
 
 ARM_KEYS = {  # dotted YAML key -> parameter name
     "policy.model": "model",
@@ -31,8 +31,6 @@ ARM_KEYS = {  # dotted YAML key -> parameter name
     "control.ic_gain": "ic_gain",
     "control.n_reverse_steps": "n_reverse_steps",
     "control.pinned_steps": "pinned_steps",
-    "control.speed_gain": "speed_gain",
-    "control.gain_mode": "gain_mode",
     "control.input_noise": "input_noise",
     "control.corruption": "corruption",
     "control.reversal_adapter": "reversal_adapter",
@@ -45,8 +43,10 @@ ARM_KEYS = {  # dotted YAML key -> parameter name
     "task.obstacle": "obstacle",
     "task.velocity_tau": "velocity_tau",
     "task.curl": "curl",
+    "task.goal_free": "goal_free",
+    "task.palette": "palette",
 }
-LAYOUT_KEYS = ("targets", "target_radius", "min_target_sep", "reach", "obstacle")  # the task parameters the layouts depend on
+LAYOUT_KEYS = ("targets", "target_radius", "min_target_sep", "reach", "obstacle", "goal_free", "palette")  # the task parameters the layouts depend on
 MODE_ALIASES = {"shared_flow_control": "flow_control", "shared_flow_reversal_steering": "frs"}  # LeRobot's names
 CHUNK_STEPS = CursorFlowConfig.horizon  # the cursor policy's chunk length: flow_control's tau counts chunk steps
 PROTOCOL_DEFAULTS = {
@@ -120,10 +120,6 @@ def validate_arm(params, where="arm"):
                                      "Euler steps", optional=True)
     FlowReversalSteering.check_steps(f"{where}: control.pinned_steps", params["pinned_steps"], 1, CHUNK_STEPS,
                                      "chunk steps", optional=True)
-    if params["speed_gain"] <= 0:
-        raise ValueError(f"{where}: control.speed_gain must be positive")
-    if params["gain_mode"] not in GAIN_MODES:
-        raise ValueError(f"{where}: control.gain_mode must be one of {GAIN_MODES}, got {params['gain_mode']!r}")
     if params["curl"] and not params["velocity_tau"]:
         raise ValueError(f"{where}: task.curl needs task.velocity_tau > 0 (a force needs inertia to act on)")
     if not (isinstance(params["targets"], (list, tuple)) and len(params["targets"]) == 2):
@@ -135,7 +131,14 @@ def validate_arm(params, where="arm"):
     for key in ("target_radius", "min_target_sep", "dwell_s", "time_limit_s"):
         if not params[key] > 0:
             raise ValueError(f"{where}: task.{key} must be positive, got {params[key]!r}")
-    params["obstacle"] = obstacle_spec(params["obstacle"], f"{where}: task.obstacle")
+    if not isinstance(params["goal_free"], bool):
+        raise ValueError(f"{where}: task.goal_free must be true or false, got {params['goal_free']!r}")
+    palette = params["palette"]
+    if not (isinstance(palette, int) and not isinstance(palette, bool) and 0 <= palette <= len(TARGET_COLORS)):
+        raise ValueError(f"{where}: task.palette must be an integer from 0 to {len(TARGET_COLORS)}, got {palette!r}")
+    if palette and palette < params["targets"][1]:
+        raise ValueError(f"{where}: task.palette ({palette}) must colour every target ({params['targets'][1]} at most)")
+    params["obstacle"] = obstacle_spec(params["obstacle"], f"{where}: task.obstacle", goal_free=params["goal_free"])
     return params
 
 

@@ -21,7 +21,7 @@ MARS task module; ``SteeringCommandProcessorStep``, the operator's command), and
 (``observation.scene_images``): drawing them is the environment's (the cursor's render step is ``cursor_flow``'s)."""
 
 import hashlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -124,28 +124,49 @@ class SceneEncoder:
     def _load(self):
         if self._policy is None:
             self._check_weights()
-            from transformers import AutoTokenizer
-
             from lerobot.policies.pi05.modeling_pi05 import PI05Policy
 
             policy = PI05Policy.from_pretrained(self.path)
             policy.to(self.device).eval().requires_grad_(False)
-            tokenizer = AutoTokenizer.from_pretrained(PI05_TOKENIZER)
-            text = self.prompt.strip().replace("_", " ").replace("\n", " ")
-            ids = tokenizer(
-                f"Task: {text};\nAction: ",
-                max_length=policy.config.tokenizer_max_length,
-                truncation=True,
-                padding="max_length",
-                padding_side="right",
-                return_tensors="pt",
-            )
-            self._prompt_ids = (
-                ids["input_ids"].to(self.device),
-                ids["attention_mask"].to(device=self.device, dtype=torch.bool),
-            )
             self._policy = policy
         return self._policy
+
+    def _tokenize(self, texts: Sequence[str]) -> tuple[torch.Tensor, torch.Tensor]:
+        """pi0.5's prompt tokens of each text as its processor tokenizes a task (``Task: {text};\nAction: ``, no state
+        tokens), padded on the right to the policy's ``tokenizer_max_length``: ids and bool mask ``[n, L]`` on the
+        device."""
+        from transformers import AutoTokenizer
+
+        policy = self._load()
+        tokenizer = AutoTokenizer.from_pretrained(PI05_TOKENIZER)
+        ids = tokenizer(
+            [f"Task: {t.strip().replace('_', ' ').replace(chr(10), ' ')};\nAction: " for t in texts],
+            max_length=policy.config.tokenizer_max_length,
+            truncation=True,
+            padding="max_length",
+            padding_side="right",
+            return_tensors="pt",
+        )
+        return ids["input_ids"].to(self.device), ids["attention_mask"].to(
+            device=self.device, dtype=torch.bool
+        )
+
+    @torch.no_grad()
+    def word_embeddings(self, texts: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+        """pi0.5's input embeddings of each text as its language model receives a prompt: tokenized as `_tokenize`
+        tokenizes a prompt (``Task: {text};\nAction: ``, pi0.5's tokenizer), padded on the right to the
+        longest text, and embedded by ``embed_language_tokens``, which is what ``embed_prefix`` hands the language
+        model; no language model runs. Returns float16 ``[P, L, 2048]`` on the CPU and the bool mask ``[P, L]`` of
+        the real tokens."""
+        policy = self._load()
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(PI05_TOKENIZER)
+        prompts = [f"Task: {t.strip().replace('_', ' ').replace(chr(10), ' ')};\nAction: " for t in texts]
+        ids = tokenizer(prompts, padding="longest", padding_side="right", return_tensors="pt")
+        tokens = ids["input_ids"].to(self.device)
+        embed = policy.model.paligemma_with_expert.embed_language_tokens(tokens)
+        return embed.to(torch.float16).cpu().numpy(), ids["attention_mask"].bool().cpu().numpy()
 
     def _pixels(self, images: np.ndarray, resolution: tuple[int, int]) -> torch.Tensor:
         """uint8 ``[B, 3, S, S]`` as pi0.5's ``_preprocess_images`` feeds SigLIP: float32 ``[B, 3, H, W]`` in
@@ -179,23 +200,40 @@ class SceneEncoder:
         return torch.cat(out).numpy() if out else np.zeros((0, VLM_SCENE_TOKENS, VLM_SCENE_DIM), np.float16)
 
     @torch.no_grad()
-    def prefix_tokens(self, images: np.ndarray, batch: int = 64) -> np.ndarray:
+    def prefix_tokens(
+        self, images: np.ndarray, batch: int = 64, prompts: Sequence[str] | None = None
+    ) -> np.ndarray:
         """The image positions of the language model's last hidden state on the prefix (the image, then the
-        fixed prompt), as ``PI05Pytorch.encode_prefix`` encodes it: float16 ``[B, 256, 2048]``."""
+        fixed prompt), as ``PI05Pytorch.encode_prefix`` encodes it: float16 ``[B, 256, 2048]``. ``prompts`` (one
+        per picture) runs each picture behind its own prompt in place of the fixed one, so the image positions can
+        carry what the prompt names (pi0.5's own fusion of picture and language)."""
         policy = self._load()
         model = policy.model
-        tokens, masks = self._prompt_ids
+        if prompts is None:
+            if self._prompt_ids is None:
+                self._prompt_ids = self._tokenize([self.prompt])
+            tokens, masks = self._prompt_ids
+            rows = None
+        else:
+            if len(prompts) != len(images):
+                raise ValueError(
+                    f"prompts must be one per picture, got {len(prompts)} for {len(images)} pictures"
+                )
+            distinct = sorted(set(prompts))
+            tokens, masks = self._tokenize(distinct)
+            rows = torch.as_tensor([distinct.index(p) for p in prompts], device=self.device)
         out = []
         for i in range(0, len(images), batch):
             pixels = self._pixels(images[i : i + batch], policy.config.image_resolution)
             b = len(pixels)
+            if rows is None:
+                t, m = tokens.expand(b, -1), masks.expand(b, -1)
+            else:
+                t, m = tokens[rows[i : i + batch]], masks[rows[i : i + batch]]
             hidden, _, _ = model.encode_prefix(
-                [pixels],
-                [torch.ones(b, dtype=torch.bool, device=self.device)],
-                tokens.expand(b, -1),
-                masks.expand(b, -1),
+                [pixels], [torch.ones(b, dtype=torch.bool, device=self.device)], t, m
             )
-            n_image = hidden.shape[1] - tokens.shape[1]
+            n_image = hidden.shape[1] - t.shape[1]
             out.append(hidden[:, :n_image].to(torch.float16).cpu())
         return torch.cat(out).numpy() if out else np.zeros((0, VLM_SCENE_TOKENS, VLM_SCENE_DIM), np.float16)
 
@@ -206,12 +244,23 @@ class SceneEncoder:
             torch.cuda.empty_cache()
 
     @staticmethod
-    def _encode(encoder, source: str, images: np.ndarray, batch: int | None = None) -> np.ndarray:
+    def _encode(
+        encoder,
+        source: str,
+        images: np.ndarray,
+        batch: int | None = None,
+        prompts: Sequence[str] | None = None,
+    ) -> np.ndarray:
         """The tokens of uint8 ``[B, 3, S, S]`` pictures for a stored source: the encoder's ``image_tokens``
-        (``vlm_image``) or ``prefix_tokens`` (``vlm_prefix``), ``batch`` pictures at a time (None: its default),
-        float16 ``[B, 256, 2048]`` whatever the encoder returns."""
+        (``vlm_image``) or ``prefix_tokens`` (``vlm_prefix``, behind ``prompts``, one per picture, when given),
+        ``batch`` pictures at a time (None: its default), float16 ``[B, 256, 2048]`` whatever the encoder returns."""
+        if prompts is not None and source != "vlm_prefix":  # nosec B105
+            raise ValueError(f"prompts are read behind the picture by vlm_prefix only, not {source!r}")
         encode = encoder.image_tokens if source == "vlm_image" else encoder.prefix_tokens  # nosec B105
-        return np.asarray(encode(images) if batch is None else encode(images, batch), dtype=np.float16)
+        kw = {} if prompts is None else {"prompts": list(prompts)}
+        return np.asarray(
+            encode(images, **kw) if batch is None else encode(images, batch, **kw), dtype=np.float16
+        )
 
     @staticmethod
     def view_tokens(images: np.ndarray, encoder, batch: int = 256) -> torch.Tensor:

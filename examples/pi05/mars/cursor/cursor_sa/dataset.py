@@ -59,11 +59,13 @@ def array_head(a, rows: bool = False) -> bytes:
 
 
 def layout_digests(layouts, size: int) -> list[str]:
-    """Every layout's digest: the first 16 hex digits of a sha256 over its start, targets, mask, goal, obstacles and
-    obstacle mask (each row's dtype, shape and bytes) and the render spec (`render_layouts` at `size`)."""
+    """Every layout's digest: the first 16 hex digits of a sha256 over its start, targets, mask, goal, obstacles,
+    obstacle mask and, when it has them, its targets' colours (each row's dtype, shape and bytes) and the render spec
+    (`render_layouts` at `size`); a layout without colours keeps the digest it always had."""
     spec = json.dumps(render_spec(int(size)), sort_keys=True).encode()
+    colors = () if layouts.colors is None else (layouts.colors,)
     arrays = [np.ascontiguousarray(a) for a in (layouts.start, layouts.targets, layouts.mask, layouts.goal,
-                                                 layouts.obstacles, layouts.obstacle_mask)]
+                                                 layouts.obstacles, layouts.obstacle_mask, *colors)]
     heads = [array_head(a, rows=True) for a in arrays]
     out = []
     for b in range(len(layouts)):

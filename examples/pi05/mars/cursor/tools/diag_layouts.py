@@ -36,7 +36,7 @@ from cursor_sa.agents import make_agent  # noqa: E402
 from cursor_sa.records import summarize  # noqa: E402
 from lerobot.envs.cursor import TaskConfig, layouts_on_screen, move_layouts, obstacle_spec  # noqa: E402
 from cursor_sa.session import load_checkpoints  # noqa: E402
-from run_sweep import attach_scene, load_sweep, method_arm, run_cell_batch, scene_sources  # noqa: E402
+from run_sweep import attach_scene, load_sweep, method_arm, run_cell_batch, scene_prompt, scene_sources  # noqa: E402
 from train import train_adapter  # noqa: E402
 
 from lerobot.policies.steering.processor_steering import SCENE_VLM_PATH, SceneEncoder
@@ -161,7 +161,8 @@ def main(argv=None):
     results = {}
     try:
         for name, layouts in sets.items():
-            attach_scene(layouts, sources, cache_dir, f"{args.context}_{name}", encoder_factory, args.vlm)
+            attach_scene(layouts, sources, cache_dir, f"{args.context}_{name}", encoder_factory, args.vlm,
+                         scene_prompt(policies))
             results[name] = {}
             for m, arm in arms.items():
                 (records,) = run_cell_batch(sweep, arm, m, layouts, [0.0], agent, policies[arm["model"]], adapters, device,

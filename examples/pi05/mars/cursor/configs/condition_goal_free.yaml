@@ -1,0 +1,10 @@
+# The goal-free grid's base (docs/superpowers/specs/2026-12-08-cursor-goal-free-redo-design.md): the grid's controller
+# and noise, on layouts drawn without the goal. 4 targets at least 0.25 apart, every one 0.3-0.55 from the start,
+# coloured from a palette of 6, the goal drawn after the layout; a cell's task sets its obstacle (configs/goal_free_tasks.yaml).
+extends: condition_grid.yaml
+task:
+  goal_free: true
+  palette: 6
+  targets: [4, 4]
+  min_target_sep: 0.25
+  reach: [0.3, 0.55]

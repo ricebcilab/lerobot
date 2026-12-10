@@ -76,8 +76,8 @@ one-entry case.
 
 TEACHER: `--teacher NAME` (task) swaps the scripted expert for a parametric task module's demonstrations: that
 module's `oracle_task` rollouts (the gate's arm with a clean readout and the expert-chunk agent) on random layouts of
-the task, their hits only. The rollout runs at half speed, two control steps per planned step, so its path is resampled
-to the planned steps (`planned_steps`), the policy's own step rate, which is the rate a module trained on them acts at.
+the task, their hits only. The rollout plays one planned step per control step, so its path's steps are the planned
+steps (`planned_steps`), the policy's own step rate, which is the rate a module trained on them acts at.
 The student learns what the teacher's composed field does, with the teacher's own mistakes (non-hits) left out.
 The kept set's obstacle-free share drifts a point or two above `--p-free` (free layouts hit more often, and the last
 chunk is truncated from its tail, where `layouts_for` puts them).
@@ -155,8 +155,11 @@ from lerobot.policies.steering.processor_steering import SCENE_VLM_PATH, STORED_
 
 
 def layouts_for(args, obstacle, rng, n, p_free=0.0):
-    """n layouts of the task (a share p_free of them without its obstacle)."""
-    task = TaskConfig(min_reach=args.reach[0], max_reach=args.reach[1], obstacle=obstacle)
+    """n layouts of the task (a share p_free of them without its obstacle); a goal-free task (`args.goal_free`,
+    `args.palette`, `args.min_target_sep`, train_policy.py's flags; today's values when absent) draws them goal-free."""
+    task = TaskConfig(min_reach=args.reach[0], max_reach=args.reach[1], obstacle=obstacle,
+                      goal_free=getattr(args, "goal_free", False), palette=getattr(args, "palette", 0),
+                      min_target_sep=getattr(args, "min_target_sep", TaskConfig.min_target_sep))
     n_free = int(round(p_free * n)) if obstacle is not None else 0
     parts = [sample_layouts(rng, n - n_free, tuple(args.targets), task)] if n - n_free else []
     if n_free:
@@ -165,10 +168,8 @@ def layouts_for(args, obstacle, rng, n, p_free=0.0):
 
 
 def planned_steps(path):
-    """The planned steps a `gain_mode: time, speed_gain: 0.5` rollout executed from its path (a position per control
-    step): the gate's arm plays each planned step over two control steps, so every second position is a planned
-    one. An odd final control step is half a planned step inside the hold and is dropped."""
-    return np.diff(np.asarray(path)[::2], axis=0)
+    """The planned steps a rollout executed, from its path (a position per control step, one planned step each)."""
+    return np.diff(np.asarray(path), axis=0)
 
 
 def teacher_demos(args, obstacle, policy, device, rng, n, p_free=0.0):
@@ -188,9 +189,7 @@ def teacher_demos(args, obstacle, policy, device, rng, n, p_free=0.0):
     arm = config.load_arm("condition_grid.yaml", dict(
         model=args.model or config.load_arm("base.yaml")["model"], mode="teleop", reversal_adapter={"user": None, "task": args.teacher},
         obstacle=obstacle, corruption=None, targets=list(args.targets), reach=list(args.reach)))
-    assert (arm["mode"], arm["gain_mode"], arm["speed_gain"], arm["execute"]) == ("teleop", "time", 0.5, 2), (
-        "the teacher's rollout must play each planned step over two control steps (teleop, gain_mode time, speed_gain 0.5, "
-        f"execute 2): `planned_steps` resamples by that pacing; got {arm['mode']}, {arm['gain_mode']}, {arm['speed_gain']}, {arm['execute']}")
+    assert arm["mode"] == "teleop", f"the teacher's rollout plays its own chunks under teleop; got {arm['mode']}"
     assert arm_task(arm).obstacle == TaskConfig(obstacle=obstacle).obstacle, "the rollouts must run on the trainer's task"
     tic, parts, records, drawn, outcomes = time.time(), [], [], 0, {}
     while len(records) < n:

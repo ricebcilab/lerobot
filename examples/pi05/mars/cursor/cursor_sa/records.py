@@ -38,13 +38,16 @@ def outcome_of(env, b):
 
 
 def arm_fields(arm):
-    """The settings of an arm that every trial record repeats."""
-    keys = ("mode", "tau", "lambda", "ic_gain", "n_reverse_steps", "pinned_steps", "reversal_adapter", "speed_gain",
-            "gain_mode", "flow_steps", "execute", "corruption", "input_noise", "target_radius", "min_target_sep", "reach",
+    """The settings of an arm that every trial record repeats, and the controller they ran under (`max_speed`)."""
+    from .steering import MAX_SPEED  # here, so the reports that read records do not import torch
+
+    keys = ("mode", "tau", "lambda", "ic_gain", "n_reverse_steps", "pinned_steps", "reversal_adapter",
+            "flow_steps", "execute", "corruption", "input_noise", "target_radius", "min_target_sep", "reach",
             "dwell_s", "time_limit_s", "obstacle", "velocity_tau", "curl", "model")
     out = {k: arm[k] for k in keys}  # the study's records predate lambda and pinned_steps
     out["targets_range"] = list(arm["targets"])
     out["method"] = arm["method"]
+    out["max_speed"] = MAX_SPEED  # the controller: one speed, a full push this many screens/s (none before 2026-12-09)
     out["corruption_matrix"] = rounded(arm["corruption_matrix"])
     out["adapter_matrix"] = rounded(arm["adapter_matrix"]) if arm["mode"] == "frs" else None
     return out

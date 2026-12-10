@@ -145,9 +145,7 @@ def test_shipped_study_protocols_resolve():
             assert (sweep["grid"]["users"], sweep["grid"]["tasks"]) == ([u], [t])
             arms, user, task = run_experiment.protocol_arms(protocol)
             assert (user, task, list(arms)) == (u, t, ["teleop", "flow_control", "frs", "mars"])
-            assert {arm["input_noise"] for arm in arms.values()} == {1.0} and {
-                arm["gain_mode"] for arm in arms.values()
-            } == {"time"}
+            assert {arm["input_noise"] for arm in arms.values()} == {1.0}
             assert (
                 arms["flow_control"]["lambda"] == 1 and arms["frs"]["n_reverse_steps"] is None
             )  # as their papers define them
@@ -155,9 +153,13 @@ def test_shipped_study_protocols_resolve():
             assert (arms["frs"]["model"] == "flow_goaldrop") == (t == "T1") and arms["mars"][
                 "model"
             ] == "flow_goaldrop"
-            if ic_gain is None:  # a full push, in action units
+            if (
+                ic_gain is None
+            ):  # a full push, in action units, at the speed the recorded protocols were tuned at
                 policy = session.load_checkpoints({"a": arms["teleop"]}, "cpu")[0]["flow_goaldrop"]
-                ic_gain = float(to_action(1.0, policy))
+                ic_gain = float(
+                    to_action(1.0, policy, max_speed=1.2)
+                )  # retuned on the goal-free base in part 2
             assert arms["flow_control"]["ic_gain"] == pytest.approx(ic_gain, abs=1e-4)
             files[t, u] = yaml.safe_load((config.CONFIG_DIR / f"{name}.yaml").read_text())
 

@@ -418,6 +418,11 @@ def test_render_step_writes_pictures_and_digest():
     moved = rendered(other)
     assert np.array_equal(moved[OBS_SCENE_IMAGES], render_layouts(other, 32))
     assert moved[OBS_SCENE_DIGEST] == "3f6e3b1ec6d8ca8e34fbac3b6c87dbead8cde9267a4f5d4ad0f9afa71ecff9d6"
+    coloured = lay[np.arange(3)]
+    coloured.colors = np.tile(np.arange(4), (3, 1))
+    recoloured = rendered(coloured)  # the same places, coloured: a new picture under a new key
+    assert recoloured[OBS_SCENE_DIGEST] != obs[OBS_SCENE_DIGEST]
+    assert np.array_equal(recoloured[OBS_SCENE_IMAGES], render_layouts(coloured, 32))
     with pytest.raises(ValueError, match="observation.layouts"):
         step({TransitionKey.OBSERVATION: {"observation.pos": torch.zeros(1, 2)}})
     assert CursorSceneRenderProcessorStep(**step.get_config()).render_size == 32
@@ -498,3 +503,161 @@ def _crash_on_first_replace(monkeypatch):
         return real(src, dst)
 
     monkeypatch.setattr(os, "replace", replace)
+
+
+def test_word_embeddings_are_the_language_models_input_rows(monkeypatch):
+    import types
+
+    import transformers
+
+    from lerobot.policies.cursor_flow.modeling_cursor_flow import prompt_texts
+    from lerobot.policies.steering import SceneEncoder
+
+    vocab: dict[str, int] = {}
+
+    class Tokenizer:  # words to ids, padded on the right to the longest text
+        def __call__(self, texts, padding, padding_side, return_tensors):
+            assert (padding, padding_side, return_tensors) == ("longest", "right", "pt")
+            rows = [[vocab.setdefault(w, len(vocab) + 1) for w in t.split()] for t in texts]
+            n = max(len(r) for r in rows)
+            ids = torch.tensor([r + [0] * (n - len(r)) for r in rows])
+            return {"input_ids": ids, "attention_mask": (ids > 0).long()}
+
+    table = torch.nn.Embedding(64, 8)
+    stub = types.SimpleNamespace(
+        model=types.SimpleNamespace(paligemma_with_expert=types.SimpleNamespace(embed_language_tokens=table))
+    )
+    monkeypatch.setattr(SceneEncoder, "_load", lambda self: stub)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda name: Tokenizer())
+    texts = prompt_texts(["red", "blue"])
+    assert texts == ["go to the red target", "go to the blue target", "go to a target"]
+    embed, mask = SceneEncoder(device="cpu").word_embeddings(texts)
+    words = [f"Task: {t};\nAction: ".split() for t in texts]
+    assert embed.shape == (3, max(map(len, words)), 8) and embed.dtype == np.float16
+    assert mask.sum(1).tolist() == [len(w) for w in words]
+    ids = torch.tensor([vocab[w] for w in words[0]])
+    np.testing.assert_allclose(embed[0, : len(ids)], table(ids).detach().half().numpy())
+
+
+def _picture_only(prompts=("a", "b", "free")):
+    torch.manual_seed(0)
+    model = FlowPolicy(
+        target_tokens=False,
+        scene_source="vlm_image",
+        scene_dim=8,
+        scene_tokens=4,
+        image_size=32,
+        scene_geometry="relative",
+        prompt_tokens=3,
+        prompt_dim=6,
+        prompts=list(prompts),
+    ).eval()
+    model.set_prompts(torch.randn(len(prompts), 3, 6).half(), torch.ones(len(prompts), 3, dtype=torch.bool))
+    return model
+
+
+def _obs4():
+    g = torch.Generator().manual_seed(1)
+    goal = torch.zeros(4, 4, dtype=torch.bool)
+    goal[:2, 1] = True  # shown on target 1 in rows 0-1, hidden in rows 2-3
+    return {
+        "pos": torch.rand(4, 2, generator=g),
+        "hist": 0.01 * torch.randn(4, 4, 2, generator=g),
+        "targets": torch.rand(4, 4, 2, generator=g),
+        "mask": torch.ones(4, 4, dtype=torch.bool),
+        "goal": goal,
+        "colors": torch.tensor([[0, 1, 0, 1], [1, 0, 1, 0], [0, 1, 0, 1], [1, 0, 1, 0]]),
+        "scene": {"vlm_image": torch.randn(4, 4, 8, generator=g)},
+    }
+
+
+def test_a_picture_only_policy_reads_the_prompt_not_the_targets():
+    model, obs = _picture_only(), _obs4()
+    assert model.prompt_rows(obs).tolist() == [
+        1,
+        0,
+        2,
+        2,
+    ]  # target 1's colour where shown, the generic row else
+    x, t = torch.randn(4, 16, 2), torch.rand(4)
+    v = model(obs, x, t)
+    moved = {**obs, "targets": torch.rand_like(obs["targets"])}
+    assert torch.allclose(model(moved, x, t), v)  # target positions are not read
+    recoloured = {**obs, "colors": obs["colors"].flip(-1)}
+    out = model(recoloured, x, t)
+    assert torch.allclose(out[2:], v[2:]) and not torch.allclose(
+        out[:2], v[:2]
+    )  # hidden rows ignore the colours
+    with pytest.raises(ValueError, match="colors"):
+        model.prompt_rows({k: v for k, v in obs.items() if k != "colors"})
+
+
+def test_prompts_survive_save_and_load_and_old_policies_ignore_colours(tmp_path):
+    policy = CursorFlowPolicy.wrapping(_picture_only())
+    policy.save_pretrained(tmp_path / "new")
+    loaded = CursorFlowPolicy.from_pretrained(tmp_path / "new", strict=True)
+    assert (loaded.config.target_tokens, loaded.config.prompt_tokens, loaded.config.prompts) == (
+        False,
+        3,
+        ["a", "b", "free"],
+    )
+    assert torch.equal(loaded.model.prompt_embed, policy.model.prompt_embed)
+    assert torch.equal(loaded.model.prompt_mask, policy.model.prompt_mask)
+    torch.manual_seed(0)
+    old = FlowPolicy().eval()
+    obs = _obs4()
+    x, t = torch.randn(4, 16, 2), torch.rand(4)
+    plain = {k: v for k, v in obs.items() if k not in ("colors", "scene")}
+    assert torch.equal(old(obs, x, t), old(plain, x, t))
+    CursorFlowPolicy.wrapping(old).save_pretrained(tmp_path / "old")
+    saved = json.loads((tmp_path / "old" / "config.json").read_text())
+    assert saved["target_tokens"] is True and saved["prompt_tokens"] == 0 and saved["prompts"] is None
+    assert (
+        "target_tokens" not in old.config and "prompts" not in old.config
+    )  # the model's own config as it always was
+
+
+def test_a_goal_readout_regresses_the_goal_on_shown_rows_only(tmp_path):
+    """``goal_readout``: one more context token whose final state regresses the goal's offset from the cursor (in
+    units of ``scene_scale``), a term ``loss`` adds on the rows where the goal is shown; saved and reloaded."""
+    torch.manual_seed(0)
+    model = FlowPolicy(
+        target_tokens=False,
+        scene_source="vlm_image",
+        scene_dim=8,
+        scene_tokens=4,
+        image_size=32,
+        scene_geometry="relative",
+        prompt_tokens=3,
+        prompt_dim=6,
+        prompts=["a", "b", "free"],
+        goal_readout=True,
+    ).eval()
+    model.set_prompts(torch.randn(3, 3, 6).half(), torch.ones(3, 3, dtype=torch.bool))
+    obs = _obs4()  # the goal shown on target 1 in rows 0-1, hidden in rows 2-3
+    x, t = torch.randn(4, 16, 2), torch.rand(4)
+    v, g = model(obs, x, t, readout=True)
+    assert torch.allclose(v, model(obs, x, t)) and g.shape == (4, 2)
+    chunk = 0.01 * torch.randn(4, 16, 2)
+    losses = {}
+    hide = {**obs, "goal": torch.zeros_like(obs["goal"])}
+    for name, o, w in (
+        ("both", obs, 1.0),
+        ("flow", obs, 0.0),
+        ("hidden", hide, 1.0),
+        ("hidden_flow", hide, 0.0),
+    ):
+        torch.manual_seed(1)
+        losses[name] = model.loss(o, chunk, readout_weight=w)
+    goal = (
+        obs["targets"][:2, 1] - obs["pos"][:2]
+    ) / model.scene_scale  # the goal's offset, as the patches are placed
+    assert torch.isclose(
+        losses["both"] - losses["flow"], torch.nn.functional.mse_loss(g[:2], goal), atol=1e-6
+    )
+    assert torch.isclose(losses["hidden"], losses["hidden_flow"])  # no shown row, no readout term
+    policy = CursorFlowPolicy.wrapping(model)
+    policy.save_pretrained(tmp_path / "r")
+    loaded = CursorFlowPolicy.from_pretrained(tmp_path / "r", strict=True)
+    assert loaded.config.goal_readout is True and torch.allclose(loaded.model(obs, x, t), v)
+    assert "goal_readout" not in FlowPolicy().config  # a policy without one saves the config it always did

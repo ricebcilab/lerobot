@@ -38,13 +38,15 @@ the demonstrations follow the expert.
 """
 
 import heapq
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
 from lerobot.teleoperators import readout
 
-OBSTACLE_KINDS = ("disc", "wall", "ring")
+OBSTACLE_KINDS = ("disc", "wall", "ring", "clutter")
 TARGET_CLEARANCE, START_CLEARANCE = 0.01, 0.03  # an obstacle keeps this far from a target's edge / the start
 LANE = 0.1  # a disc leaves a lane this wide between itself and the screen edge on at least one side
 SCREEN_EDGE = 0.01  # routes keep this far from the screen edge
@@ -53,6 +55,24 @@ AVOID_CLEARANCE = (
     0.01  # routes keep this far from the edge of a distractor target (crossing one briefly selects nothing)
 )
 RING_PATIENCE = 300  # starts a set of targets may refuse a ring before the targets are drawn again
+GAP_PATIENCE = (
+    200  # gap angles a start may refuse (a goal-free ring round the start) before the start is refused
+)
+CLUTTER_SPACING = 0.02  # clutter discs keep this far apart, edge to edge
+CLUTTER_EDGE = 0.02  # clutter centres stay inside [CLUTTER_EDGE, 1 - CLUTTER_EDGE]^2
+CLUTTER_DRAWS = 20_000  # draws to place one layout's clutter before its start is refused
+GOAL_FREE_CLEARANCES = (0.05, 0.03, 0.015)  # a goal-free layout needs a route to every target at one of these
+START_BATCH = 1024  # a goal-free layout's candidate starts are drawn this many at a time
+TARGET_COLORS: tuple[
+    tuple[str, tuple[int, int, int]], ...
+] = (  # a goal-free task's target colours: name, RGB
+    ("red", (220, 40, 40)),
+    ("blue", (40, 90, 220)),
+    ("green", (40, 170, 70)),
+    ("yellow", (235, 200, 20)),
+    ("purple", (150, 60, 190)),
+    ("cyan", (20, 190, 210)),
+)
 
 
 @dataclass
@@ -69,6 +89,12 @@ class TaskConfig:
     velocity_tau: float = 0.0  # s; > 0 gives the cursor inertia (velocity follows the command)
     curl: float = 0.0  # 1/s; curl force field strength, + = clockwise (needs velocity_tau > 0)
     obstacle: dict | None = None  # a normalized obstacle spec (see obstacle_spec), or None
+    goal_free: bool = (
+        False  # the layout is drawn without the goal, every rule over every target (`goal_free_layout`)
+    )
+    palette: int = (
+        0  # > 0: the targets get distinct colours, indices into TARGET_COLORS[:palette], drawn per trial
+    )
 
 
 @dataclass
@@ -83,6 +109,9 @@ class Layouts:
     obstacles: np.ndarray | None = None  # [B, K, 3] disc center x, y and radius
     obstacle_mask: np.ndarray | None = None  # [B, K] True for real discs
     scene: dict[str, np.ndarray] | None = None  # per-layout scene arrays, each [B, ...]; None when absent
+    colors: np.ndarray | None = (
+        None  # [B, N] int, each target's index into TARGET_COLORS (-1 on padding); None: plain
+    )
 
     def __post_init__(self):
         if self.obstacles is None:
@@ -102,6 +131,7 @@ class Layouts:
             self.obstacles[idx],
             self.obstacle_mask[idx],
             None if self.scene is None else {k: v[idx] for k, v in self.scene.items()},
+            None if self.colors is None else self.colors[idx],
         )
 
     @property
@@ -134,6 +164,7 @@ class Layouts:
             None
             if self.scene is None
             else {key: np.tile(v, (k,) + (1,) * (v.ndim - 1)) for key, v in self.scene.items()},
+            None if self.colors is None else np.tile(self.colors, (k, 1)),
         )
 
     @staticmethod
@@ -151,6 +182,13 @@ class Layouts:
             if any(sc is None for sc in scenes) or any(set(sc) != set(scenes[0]) for sc in scenes):
                 raise ValueError("scene: some parts carry one and some do not")
             scene = {key: np.concatenate([sc[key] for sc in scenes]) for key in scenes[0]}
+        colors: np.ndarray | None = None
+        if any(p.colors is not None for p in parts):
+            if any(p.colors is None for p in parts):
+                raise ValueError("colors: some parts carry them and some do not")
+            colors = np.concatenate(
+                [np.pad(p.colors, ((0, 0), (0, n - p.colors.shape[1])), constant_values=-1) for p in parts]
+            )
         return Layouts(
             np.concatenate([p.start for p in parts]),
             np.concatenate([pad(p.targets, n) for p in parts]),
@@ -159,6 +197,7 @@ class Layouts:
             np.concatenate([pad(p.obstacles, k) for p in parts]),
             np.concatenate([pad(p.obstacle_mask, k) for p in parts]),
             scene,
+            colors,
         )
 
 
@@ -175,7 +214,7 @@ def move_layouts(layouts: Layouts, angle: np.ndarray, shift: np.ndarray, mirror:
     """Every point p of each layout becomes R(angle) (M(p) - c) + c + shift, with c the screen centre,
     M the mirror x -> 1 - x where `mirror` is set and R the counter-clockwise rotation: the start, the
     targets (padding rows too) and the disc centres move; radii, masks and the goal index are copied
-    and the scene (which no longer matches) is dropped. angle [B], shift [B, 2], mirror [B] bool."""
+    and the scene (which no longer matches) is dropped; the colours are kept. angle [B], shift [B, 2], mirror [B] bool."""
     centre = np.array([0.5, 0.5])
     rot = _rotations(np.asarray(angle, float))
     flip = np.where(np.asarray(mirror, bool), -1.0, 1.0)
@@ -197,6 +236,7 @@ def move_layouts(layouts: Layouts, angle: np.ndarray, shift: np.ndarray, mirror:
         layouts.goal.copy(),
         obstacles,
         layouts.obstacle_mask.copy(),
+        colors=None if layouts.colors is None else layouts.colors.copy(),
     )
 
 
@@ -230,7 +270,7 @@ def layouts_on_screen(layouts: Layouts, edge: float = SCREEN_EDGE, margin: float
 # ---------------------------------------------------------------- obstacles
 
 
-def obstacle_spec(spec, where="task.obstacle"):
+def obstacle_spec(spec: Any, where: str = "task.obstacle", goal_free: bool = False) -> dict[str, Any] | None:
     """A normalized obstacle spec, or None. Obstacles are placed relative to the reach (the line from the
     start to the goal): `along` is the fraction of the reach, `offset` the distance across it, `side`
     whether the side is drawn per trial (random) or always the left of the reach (fixed).
@@ -251,12 +291,22 @@ def obstacle_spec(spec, where="task.obstacle"):
     non-goal target drawn per trial (`_layout`), so the obstacle no longer points at the goal; `decoy: any` places
     it on the reach to a target drawn uniformly over all of them, the goal among them, so its position carries no
     cue about the goal at all (training data for a module that must learn avoidance, not the goal's direction).
-    Whether the layout is passable, and everything else, is still about the goal."""
+    Whether the layout is passable, and everything else, is still about the goal.
+
+    `goal_free` (a `TaskConfig.goal_free` task, `goal_free_layout`): nothing may be placed about the goal, which is
+    drawn after the layout. A disc is then placed on every target's reach, a ring `around: target` round every target
+    (its gap facing away from the start, turned by `gap_angle`), a ring `around: start` with its gap at a random angle
+    (redrawn while any target's straight line from the start leaves through it; `gap_angle` must be 0), and a new kind,
+
+        {kind: clutter, count: n, radius: r, within: w}
+
+    n discs of radius r scattered uniformly within w of the start. A wall, `around: goal` and `decoy` are refused under
+    `goal_free`; `clutter` and `around: target` without it."""
     if spec is None:
         return None
     if not isinstance(spec, dict) or spec.get("kind") not in OBSTACLE_KINDS:
         raise ValueError(f"{where}: kind must be one of {OBSTACLE_KINDS}, got {spec!r}")
-    defaults = {
+    table: dict[str, dict[str, Any]] = {  # each kind's keys and their defaults (None: required)
         "disc": {"radius": None, "along": None, "offset": 0.0, "side": "random", "decoy": False},
         "wall": {
             "along": None,
@@ -276,7 +326,9 @@ def obstacle_spec(spec, where="task.obstacle"):
             "side": "random",
             "decoy": False,
         },
-    }[spec["kind"]]
+        "clutter": {"count": None, "radius": None, "within": None},
+    }
+    defaults = table[spec["kind"]]
     unknown = set(spec) - set(defaults) - {"kind"}
     if unknown:
         raise ValueError(f"{where}: unknown keys {sorted(unknown)} for kind {spec['kind']}")
@@ -284,15 +336,30 @@ def obstacle_spec(spec, where="task.obstacle"):
     for key, value in out.items():
         if value is None:
             raise ValueError(f"{where}: {key} is required for kind {spec['kind']}")
-    if out["decoy"] != "any" and not isinstance(out["decoy"], bool):
+    if "decoy" in out and out["decoy"] != "any" and not isinstance(out["decoy"], bool):
         raise ValueError(f"{where}: decoy must be true, false or any, got {out['decoy']!r}")
-    if out["side"] not in ("random", "fixed"):
+    if "side" in out and out["side"] not in ("random", "fixed"):
         raise ValueError(f"{where}: side must be random or fixed, got {out['side']!r}")
-    if "around" in out and out["around"] not in ("goal", "start"):
-        raise ValueError(f"{where}: around must be goal or start, got {out['around']!r}")
+    if "around" in out and out["around"] not in ("goal", "start", "target"):
+        raise ValueError(f"{where}: around must be goal, start or target, got {out['around']!r}")
+    if goal_free:
+        if out["kind"] == "wall" or out.get("around") == "goal" or out.get("decoy", False) is not False:
+            raise ValueError(
+                f"{where}: a goal-free task places nothing about the goal (no wall, around goal or decoy)"
+            )
+        if out.get("around") == "start" and out["gap_angle"]:
+            raise ValueError(
+                f"{where}: a goal-free ring round the start draws its gap's angle; gap_angle must be 0"
+            )
+    elif out["kind"] == "clutter" or out.get("around") == "target":
+        raise ValueError(f"{where}: clutter and rings round every target need a goal-free task")
+    if out["kind"] == "clutter" and not (
+        isinstance(out["count"], int) and not isinstance(out["count"], bool) and out["count"] > 0
+    ):
+        raise ValueError(f"{where}: count must be a positive integer, got {out['count']!r}")
     if "along" in out and not 0 < out["along"] < 1:
         raise ValueError(f"{where}: along must be in (0, 1), got {out['along']!r}")
-    for key in ("radius", "gap", "extent", "ring_radius"):
+    for key in ("radius", "gap", "extent", "ring_radius", "within"):
         if key in out and not out[key] > 0:
             raise ValueError(f"{where}: {key} must be positive, got {out[key]!r}")
     for key in ("offset", "gap_angle"):  # a number, or a range [lo, hi] drawn per trial
@@ -307,7 +374,7 @@ def obstacle_spec(spec, where="task.obstacle"):
     if out["kind"] == "ring" and not out["gap"] / 2 + out["radius"] < out["ring_radius"]:
         raise ValueError(f"{where}: a ring's gap/2 + radius must be below its ring_radius, got {out!r}")
     return {
-        k: (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+        k: (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and k != "count" else v)
         for k, v in out.items()
     }
 
@@ -328,14 +395,17 @@ def _ring_angles(spec):
     return np.linspace(edge, 2 * np.pi - edge, n)
 
 
-def obstacle_count(spec):
-    """Rows per layout the spec needs (its discs, dropped ones included)."""
+def obstacle_count(spec: dict[str, Any] | None, n_targets: int = 1) -> int:
+    """Rows per layout the spec needs (its discs, dropped ones included); a spec placed on every target (a disc, a
+    ring round every target: goal-free tasks pass their target count) needs its rows `n_targets` times."""
     if spec is None:
         return 0
+    if spec["kind"] == "clutter":
+        return int(spec["count"])
     if spec["kind"] == "disc":
-        return 1
+        return n_targets
     if spec["kind"] == "ring":
-        return len(_ring_angles(spec))
+        return len(_ring_angles(spec)) * (n_targets if spec["around"] == "target" else 1)
     return 2 * int(np.floor(spec["extent"] / (2 * spec["radius"]) + 1e-9)) + 1
 
 
@@ -428,18 +498,16 @@ def segment_distance(p0, p1, c):
     return np.linalg.norm(c - (p0 + tau[..., None] * d), axis=-1)
 
 
-def plan_route(start, goal, obstacles, clearance=0.03, n_angles=12, hint=None, avoid=None):
-    """Waypoints [W, 2] from the start to the goal around the discs `obstacles` [K, 3], the goal last, or
-    None when there is no way through; the straight line when there are no discs. A visibility graph
-    over the discs inflated by `clearance` (nodes on each inflated circle, laid out from the reach's
-    direction, so a disc centered on the reach gives two mirror-image routes), shortest path by
-    Dijkstra. `hint` (a previous first waypoint) penalizes first legs on the other side of the reach
-    line, so a route does not flip sides between re-plans. `avoid` [M, 3] are further discs (the distractor targets) a route keeps AVOID_CLEARANCE clear
-    of once it has to detour at all. A start (or goal) already inside an inflated disc ignores that disc."""
-    start, goal = np.asarray(start, float), np.asarray(goal, float)
+def _visibility_graph(
+    start: np.ndarray, goal: np.ndarray, obstacles: Any, clearance: float, n_angles: int, avoid: Any
+) -> tuple[np.ndarray, Callable[[int], tuple[np.ndarray, np.ndarray]]] | None:
+    """`plan_route`'s graph: (nodes [N, 2], the start node 0 and the goal node 1 among them, and `edges(i)`, node i's
+    valid neighbours and the distance [N] to every node), or None when there are no discs. Node i's edges are computed
+    when asked for: an edge is valid when it clears every inflated disc, except discs that already contain one of its
+    endpoints."""
     obstacles = np.asarray(obstacles, float).reshape(-1, 3)
     if not len(obstacles):
-        return np.array([goal])
+        return None
     R = obstacles[:, 2] + clearance
     if avoid is not None and len(avoid):
         avoid = np.asarray(avoid, float).reshape(-1, 3)
@@ -451,27 +519,86 @@ def plan_route(start, goal, obstacles, clearance=0.03, n_angles=12, hint=None, a
     ring = c[:, None] + (1.06 * R)[:, None, None] * np.stack([np.cos(angles), np.sin(angles)], -1)[None]
     nodes = np.concatenate([start[None], goal[None], ring.reshape(-1, 2)])
     inside = np.linalg.norm(nodes[:, None] - c[None], axis=-1) < R[None]  # [N, K] node inside inflated disc k
-    keep = np.ones(len(nodes), dtype=bool)
+    keep: np.ndarray = np.ones(len(nodes), dtype=bool)
     keep[2:] = ~inside[2:].any(1) & ((nodes[2:] >= SCREEN_EDGE) & (nodes[2:] <= 1 - SCREEN_EDGE)).all(
         1
     )  # on screen, outside other discs
     nodes, inside = nodes[keep], inside[keep]  # the start and the goal stay nodes 0 and 1
-    # an edge is valid when it clears every inflated disc, except discs that already contain its endpoint
-    p0, d = nodes[:, None], nodes[None] - nodes[:, None]  # [N, 1, 2], [N, N, 2]
-    rel = c[None, None] - p0[..., None, :]  # [N, 1, K, 2]
-    dd = np.maximum((d * d).sum(-1), 1e-12)[..., None]  # [N, N, 1]
-    tau = np.clip((rel * d[..., None, :]).sum(-1) / dd, 0.0, 1.0)  # [N, N, K]
-    dist2 = ((rel - tau[..., None] * d[..., None, :]) ** 2).sum(-1)  # [N, N, K]
-    excused = inside[:, None] | inside[None]  # [N, N, K]
-    valid = ((dist2 >= R**2) | excused).all(-1)
-    np.fill_diagonal(valid, False)
-    weight = np.linalg.norm(d, axis=-1)
+    R2 = R**2
+
+    def edges(i):
+        d = nodes - nodes[i]  # [N, 2]
+        rel = c - nodes[i]  # [K, 2]
+        dd = np.maximum((d * d).sum(-1), 1e-12)[:, None]  # [N, 1]
+        tau = np.clip((rel[None] * d[:, None, :]).sum(-1) / dd, 0.0, 1.0)  # [N, K]
+        dist2 = ((rel[None] - tau[..., None] * d[:, None, :]) ** 2).sum(-1)  # [N, K]
+        valid = ((dist2 >= R2) | (inside[i][None] | inside)).all(-1)
+        valid[i] = False
+        return np.flatnonzero(valid), np.linalg.norm(d, axis=-1)
+
+    return nodes, edges
+
+
+def _reaches(
+    nodes: np.ndarray, edges: Callable[[int], tuple[np.ndarray, np.ndarray]], source: int, target: int
+) -> bool:
+    """Whether node `target` is reachable from node `source` along `edges`, searched best first (nearest to the target
+    first): the same reachability as a shortest-path search over the same edges, usually after far fewer nodes."""
+    seen: np.ndarray = np.zeros(len(nodes), dtype=bool)
+    seen[source], heap = True, [(0.0, source)]
+    while heap:
+        _, i = heapq.heappop(heap)
+        if i == target:
+            return True
+        for j in edges(i)[0]:
+            if not seen[j]:
+                seen[j] = True
+                heapq.heappush(heap, (float(np.linalg.norm(nodes[j] - nodes[target])), int(j)))
+    return False
+
+
+def route_exists(
+    start: Any, goal: Any, obstacles: Any, clearance: float = 0.03, n_angles: int = 12, avoid: Any = None
+) -> bool:
+    """Whether `plan_route` with these arguments finds a route, without finding the shortest: a search from the goal
+    side first (edges taken both ways; when it runs out, as it does fast for a goal in a pocket, there is none), then
+    a best-first search from the start over exactly the planner's edges."""
+    start, goal = np.asarray(start, float), np.asarray(goal, float)
+    graph = _visibility_graph(start, goal, obstacles, clearance, n_angles, avoid)
+    if graph is None:
+        return True
+    nodes, edges = graph
+    return _reaches(nodes, edges, 1, 0) and _reaches(nodes, edges, 0, 1)
+
+
+def plan_route(start, goal, obstacles, clearance=0.03, n_angles=12, hint=None, avoid=None):
+    """Waypoints [W, 2] from the start to the goal around the discs `obstacles` [K, 3], the goal last, or
+    None when there is no way through; the straight line when there are no discs. A visibility graph
+    over the discs inflated by `clearance` (nodes on each inflated circle, laid out from the reach's
+    direction, so a disc centered on the reach gives two mirror-image routes), shortest path by
+    Dijkstra. `hint` (a previous first waypoint) penalizes first legs on the other side of the reach
+    line, so a route does not flip sides between re-plans. `avoid` [M, 3] are further discs (the distractor targets) a route keeps AVOID_CLEARANCE clear
+    of once it has to detour at all. A start (or goal) already inside an inflated disc ignores that disc."""
+    start, goal = np.asarray(start, float), np.asarray(goal, float)
+    graph = _visibility_graph(start, goal, obstacles, clearance, n_angles, avoid)
+    if graph is None:
+        return np.array([goal])
+    nodes, edges = graph
+    u = goal - start
     side = u[0] * (nodes[:, 1] - start[1]) - u[1] * (nodes[:, 0] - start[0])  # > 0: left of the reach
     side = np.where(np.abs(side) > 1e-9, np.sign(side), 0.0)
+    penalty = None
     if hint is not None:
         hint_side = np.sign(u[0] * (hint[1] - start[1]) - u[1] * (hint[0] - start[0]))
         penalty = (side != 0) & (hint_side != 0) & (side != hint_side)
-        weight[0, penalty] += 0.25
+
+    def edges_from(i):
+        """Node i's valid edges and their weights (the first leg's side penalty from the start)."""
+        reachable, weight = edges(i)
+        if i == 0 and penalty is not None:
+            weight[penalty] += 0.25
+        return reachable, weight
+
     best, prev, done = np.full(len(nodes), np.inf), np.full(len(nodes), -1), np.zeros(len(nodes), bool)
     best[0], heap = 0.0, [(0.0, 0)]
     while heap:
@@ -481,9 +608,10 @@ def plan_route(start, goal, obstacles, clearance=0.03, n_angles=12, hint=None, a
         done[i] = True
         if i == 1:
             break
-        for j in np.flatnonzero(valid[i]):
-            if d0 + weight[i, j] < best[j]:
-                best[j], prev[j] = d0 + weight[i, j], i
+        reachable, weight = edges_from(i)
+        for j in reachable:
+            if d0 + weight[j] < best[j]:
+                best[j], prev[j] = d0 + weight[j], i
                 heapq.heappush(heap, (best[j], j))
     if not np.isfinite(best[1]):
         return None
@@ -582,6 +710,159 @@ def _layout(rng, n, goal, cfg, max_tries=20_000, rounds=20):
     raise ValueError(f"cannot place a start {cfg.min_reach}-{cfg.max_reach} from the goal among {n} targets")
 
 
+def _goal_free_targets(rng: np.random.Generator, n: int, cfg: TaskConfig, max_tries: int) -> np.ndarray:
+    """n targets uniformly on the screen (inside `cfg.margin`), at least `cfg.min_target_sep` apart: [n, 2]."""
+    pts = np.empty((0, 2))
+    for _ in range(max_tries):
+        p = rng.uniform(cfg.margin, 1 - cfg.margin, 2)
+        if np.all(np.linalg.norm(pts - p, axis=1) >= cfg.min_target_sep):
+            pts = np.vstack([pts, p])
+            if len(pts) == n:
+                return pts
+    raise ValueError(f"cannot place {n} targets at least {cfg.min_target_sep} apart")
+
+
+def _goal_free_obstacles(
+    rng: np.random.Generator, start: np.ndarray, pts: np.ndarray, cfg: TaskConfig
+) -> np.ndarray | None:
+    """The discs [k, 3] a goal-free task's spec places for this start and these targets, every target alike (see
+    `obstacle_spec`), or None when this start admits none (a ring round it whose gap opens onto some target's
+    straight line at every angle drawn, or clutter that does not fit)."""
+    spec = cfg.obstacle
+    if spec is None:
+        return np.zeros((0, 3))
+    if spec["kind"] == "disc" or (spec["kind"] == "ring" and spec["around"] == "target"):
+        about = (
+            {**spec, "around": "goal"} if spec["kind"] == "ring" else spec
+        )  # the reach-relative geometry, per target
+        parts = []
+        for p in pts:
+            discs, mask, _ = place_obstacles(rng, start, p, about)
+            parts.append(discs[mask])
+        return np.concatenate(parts)
+    if spec["kind"] == "ring":  # round the start, its gap facing a drawn angle
+        for _ in range(GAP_PATIENCE):
+            angle = rng.uniform(0.0, 2 * np.pi)
+            away = np.array([np.cos(angle), np.sin(angle)])
+            discs, mask, _ = place_obstacles(
+                rng, start, start - away, spec
+            )  # the gap faces away from that "goal"
+            discs = discs[mask]
+            if all(bool((segment_distance(start, p, discs[:, :2]) < discs[:, 2]).any()) for p in pts):
+                return discs
+        return None
+    # clutter: uniform in the disc of radius `within` about the start
+    radius, placed = spec["radius"], list[list[float]]()
+    for _ in range(CLUTTER_DRAWS):
+        if len(placed) == spec["count"]:
+            break
+        rho, phi = spec["within"] * np.sqrt(rng.uniform()), rng.uniform(0.0, 2 * np.pi)
+        c = start + rho * np.array([np.cos(phi), np.sin(phi)])
+        if not ((c >= CLUTTER_EDGE) & (c <= 1 - CLUTTER_EDGE)).all():
+            continue
+        if np.linalg.norm(pts - c, axis=1).min() < radius + cfg.target_radius + TARGET_CLEARANCE:
+            continue
+        if np.linalg.norm(start - c) < radius + START_CLEARANCE:
+            continue
+        if (
+            placed
+            and np.linalg.norm(np.array(placed)[:, :2] - c, axis=1).min() < 2 * radius + CLUTTER_SPACING
+        ):
+            continue
+        placed.append([c[0], c[1], radius])
+    return np.array(placed) if len(placed) == spec["count"] else None
+
+
+def _goal_free_valid(start: np.ndarray, pts: np.ndarray, discs: np.ndarray, cfg: TaskConfig) -> bool:
+    """Every disc clear of every target and of the start, and the expert's planner finds a route from the start to
+    every target (at one of GOAL_FREE_CLEARANCES, the other targets avoided): no rule singles out any target."""
+    if len(discs):
+        d_targets = np.linalg.norm(pts[None] - discs[:, None, :2], axis=-1)
+        if not (d_targets >= (discs[:, 2] + cfg.target_radius + TARGET_CLEARANCE)[:, None]).all():
+            return False
+        if not (np.linalg.norm(start - discs[:, :2], axis=-1) >= discs[:, 2] + START_CLEARANCE).all():
+            return False
+    for t in range(len(pts)):
+        others = np.delete(pts, t, 0)
+        avoid = np.concatenate([others, np.full((len(others), 1), cfg.target_radius)], 1)
+        if not any(route_exists(start, pts[t], discs, c, avoid=avoid) for c in GOAL_FREE_CLEARANCES):
+            return False
+    return True
+
+
+def goal_free_layout(
+    rng: np.random.Generator, n: int, cfg: TaskConfig, max_tries: int = 20_000, rounds: int = 20
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """A layout drawn without the goal: n targets at least `min_target_sep` apart, a start with every target
+    `min_reach`-`max_reach` from it (and clear of it), and the task's obstacles placed alike for every target or
+    about the start, kept when `_goal_free_valid`. Rejection sampling: up to `max_tries` starts per set of targets (a
+    ring task redraws the targets after RING_PATIENCE refused starts), the targets redrawn up to `rounds` times.
+    Returns the start [2], the targets [n, 2], the discs [k, 3] and their mask [k] (all True). The goal is drawn by
+    the caller, after this."""
+    hi = np.inf if cfg.max_reach is None else cfg.max_reach
+    ring = cfg.obstacle is not None and cfg.obstacle["kind"] == "ring"
+    for _ in range(rounds):
+        pts = _goal_free_targets(rng, n, cfg, max_tries)
+        refused = 0
+        for _ in range(0, max_tries, START_BATCH):  # candidate starts in batches, taken in the order drawn
+            starts = rng.uniform(cfg.margin, 1 - cfg.margin, (START_BATCH, 2))
+            d = np.linalg.norm(pts[None] - starts[:, None], axis=-1)
+            fits = ((d >= cfg.min_reach) & (d <= hi)).all(1) & (d.min(1) >= 2 * cfg.target_radius)
+            for s in starts[fits]:
+                discs = _goal_free_obstacles(rng, s, pts, cfg)
+                if discs is not None and _goal_free_valid(s, pts, discs, cfg):
+                    return s, pts, discs, np.ones(len(discs), dtype=bool)
+                refused += 1
+                if ring and refused >= RING_PATIENCE:
+                    break
+            if ring and refused >= RING_PATIENCE:
+                break  # these targets hardly ever leave a way: draw new ones
+    raise ValueError(
+        f"cannot draw a goal-free layout of {n} targets {cfg.min_target_sep} apart, {cfg.min_reach}-{cfg.max_reach} "
+        f"from the start, with obstacles {cfg.obstacle}"
+    )
+
+
+def _sample_goal_free(
+    rng: np.random.Generator, n_trials: int, n_targets: int | tuple[int, int], cfg: TaskConfig
+) -> Layouts:
+    """`sample_layouts` for a goal-free task: every trial's layout (`goal_free_layout`, each from its own stream
+    spawned from `rng`), then every trial's colours, then every goal, uniform over the trial's targets, drawn last."""
+    lo, hi = (n_targets, n_targets) if isinstance(n_targets, (int, np.integer)) else n_targets
+    lo, hi = int(lo), int(hi)
+    if cfg.palette and cfg.palette < hi:
+        raise ValueError(f"a palette of {cfg.palette} colours cannot colour {hi} targets apart")
+    counts = rng.integers(lo, hi + 1, n_trials)
+    k = obstacle_count(cfg.obstacle, hi)
+    start, targets = np.zeros((n_trials, 2)), np.zeros((n_trials, hi, 2))
+    mask: np.ndarray = np.zeros((n_trials, hi), dtype=bool)
+    obstacles = np.zeros((n_trials, k, 3))
+    obstacle_mask: np.ndarray = np.zeros((n_trials, k), dtype=bool)
+    for b, stream in enumerate(
+        rng.spawn(n_trials)
+    ):  # a stream per trial: drawn in any order, the same layouts
+        s, pts, discs, real = goal_free_layout(stream, int(counts[b]), cfg)
+        start[b], targets[b, : counts[b]], mask[b, : counts[b]] = s, pts, True
+        obstacles[b, : len(discs)], obstacle_mask[b, : len(discs)] = discs, real
+    colors: np.ndarray | None = None
+    if cfg.palette:
+        colors = np.full((n_trials, hi), -1, dtype=np.int64)
+        for b in range(n_trials):
+            colors[b, : counts[b]] = rng.permutation(cfg.palette)[: counts[b]]
+    goal = rng.integers(0, counts)
+    return Layouts(start, targets, mask, goal, obstacles, obstacle_mask, colors=colors)
+
+
+def straight_blocked(layouts: Layouts) -> np.ndarray:
+    """[B] True where the straight line from the start to the goal comes within a real disc's radius."""
+    assert layouts.obstacles is not None and layouts.obstacle_mask is not None  # set by __post_init__
+    if not layouts.obstacles.shape[1]:
+        return np.zeros(len(layouts), dtype=bool)
+    dist = segment_distance(layouts.start[:, None], layouts.goal_pos[:, None], layouts.obstacles[..., :2])
+    blocked: np.ndarray = ((dist < layouts.obstacles[..., 2]) & layouts.obstacle_mask).any(1)
+    return blocked
+
+
 def center_out(n=8, radius=0.32):
     """n trials: the cursor at the center, n targets on a ring, each one the goal once."""
     angles = np.radians(90 - 360 / n * np.arange(n))
@@ -604,8 +885,11 @@ def curl_steady_state(tau: float, curl: float) -> np.ndarray:
 def sample_layouts(rng, n_trials, n_targets, cfg=TaskConfig()):
     """Random start, targets, goal (and the task's obstacles) for each trial.
 
-    n_targets is an int, or an inclusive (lo, hi) range drawn per trial.
+    n_targets is an int, or an inclusive (lo, hi) range drawn per trial. A goal-free task (`cfg.goal_free`) draws
+    every layout first, without the goal, then the targets' colours (`cfg.palette`), then the goals.
     """
+    if cfg.goal_free:
+        return _sample_goal_free(rng, n_trials, n_targets, cfg)
     lo, hi = (n_targets, n_targets) if np.isscalar(n_targets) else n_targets
     counts = rng.integers(lo, hi + 1, n_trials)
     goal = rng.integers(0, counts)
@@ -675,12 +959,17 @@ def _draw_window(
             outline=RENDER_PALETTE["obstacle_edge"],
             width=supersample,
         )
-    for x, y in layouts.targets[b, layouts.mask[b]]:
+    colors = None if layouts.colors is None else layouts.colors[b, layouts.mask[b]]
+    for j, (x, y) in enumerate(layouts.targets[b, layouts.mask[b]]):
         px, py = (x - ox) * scale, (y - oy) * scale
+        fill, edge = RENDER_PALETTE["target_fill"], RENDER_PALETTE["target_edge"]
+        if colors is not None:  # a goal-free task's colour, outlined in a darker shade of it
+            fill = TARGET_COLORS[int(colors[j])][1]
+            edge = (int(fill[0] * 0.6), int(fill[1] * 0.6), int(fill[2] * 0.6))
         draw.ellipse(
             (px - radius_px, py - radius_px, px + radius_px, py + radius_px),
-            fill=RENDER_PALETTE["target_fill"],
-            outline=RENDER_PALETTE["target_edge"],
+            fill=fill,
+            outline=edge,
             width=2 * supersample,
         )
     # what lies beyond the unit screen is background, as the overhead picture cuts it at the image border
@@ -711,7 +1000,8 @@ def render_layouts(
     supersample: int = RENDER_SUPERSAMPLE,
 ) -> np.ndarray:
     """The layouts as pictures, uint8 [B, 3, size, size]: the unit screen fills the square, x to the right and
-    y downward (as the pygame renderer's `to_px`). Obstacles first, targets on top; no goal mark, no cursor.
+    y downward (as the pygame renderer's `to_px`). Obstacles first, targets on top (in their colours when the layouts
+    have them); no goal mark, no cursor.
     Drawn at `size * supersample` and resized down. Pillow is imported on drawing, so the module needs it only
     when rendering."""
     out = [
