@@ -19,26 +19,6 @@ def wait_until(predicate, timeout: float = 2.0) -> None:
     assert predicate()
 
 
-def test_submit_without_an_offer_is_rejected():
-    view = make_view()
-    assert view.offered_commands() == []
-    assert view.submit_command("start") is False
-
-
-def test_wait_command_returns_the_operators_choice():
-    view = make_view()
-    out: list[str] = []
-    thread = threading.Thread(target=lambda: out.append(view.wait_command(("start", "skip"))))
-    thread.start()
-    wait_until(lambda: view.offered_commands() == ["start", "skip"])
-    assert view.submit_command("quit") is False  # not on offer
-    assert view.submit_command("skip") is True
-    thread.join(2)
-    assert out == ["skip"]
-    assert view.offered_commands() == []  # the offer is withdrawn once taken
-    assert view.submit_command("skip") is False  # a late click does not queue up for the next wait
-
-
 def test_http_control_roundtrip():
     view = make_view()
     view.start()

@@ -228,7 +228,9 @@ def label_commands(states: list[dict], control) -> None:
         state["core"], state["intent"] = core, intent
 
 
-def depth_loss(user, velocity, start, end, t, t_end: float, steps: int, weight=None) -> torch.Tensor:
+def depth_loss(
+    user, velocity, start, end, t, t_end: float, steps: int, weight=None, task=None
+) -> torch.Tensor:
     """The field regression for a partial reversal that ends at flow time `t_end` (d / N, pi0.5's convention): along
     the straight path from `start` (the user's reference a_bci, at t = 0) to `end` (the meant chunk reversed d steps,
     at `t_end`), x_t = start + (t / t_end)(end - start) for t (B,) in [0, t_end],
@@ -236,11 +238,14 @@ def depth_loss(user, velocity, start, end, t, t_end: float, steps: int, weight=N
         U(x_t, t) P(x_t, t) = (end - start) / t_end,   P = velocity(x_t, t) (no grad, in float32),
 
     on the first `steps` chunk steps (the pinned prefix) and the translation dims. `weight` (B,) averages the
-    per-sample errors, as in `LearnedUserModule.field_loss`."""
+    per-sample errors, as in `LearnedUserModule.field_loss`. With a bound task module `task`, P is its A v + b on its
+    own dims (`AdaptedField.adapt`, as steering applies it), and gradients reach the task module."""
     frac = (t / t_end)[:, None, None]
     x = start + frac * (end - start)
     with torch.no_grad():
         v = velocity(x, t).float()
+    if task is not None:
+        v = AdaptedField(None, task_module=task).adapt(x, t, v, backward=False)
     n = user.n_dims
     pred = LearnedUserModule.apply_correction(user, x.float(), t, v[..., :n])
     target = ((end - start) / t_end)[..., :n].float()

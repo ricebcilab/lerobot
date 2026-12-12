@@ -21,6 +21,7 @@ study whose trials carry a scene's outcome (`analyze.py report RUN_FOLDER...`).
 
 import argparse
 import json
+import re
 from collections import Counter
 from itertools import combinations
 from pathlib import Path
@@ -757,7 +758,8 @@ def arm_summary(trials: pd.DataFrame, metric: str = "joint") -> dict:
     keyed = trials.assign(_met=met)
     if "assignment" in trials:
         keyed["assignment"] = trials["assignment"].map(json.dumps)
-    key = ["group", *(k for k in ("init_state_id", "env_seed", "layout_seed", "assignment") if k in trials)]
+    fields = ("demo_draw", "init_state_id", "env_seed", "layout_seed", "assignment")
+    key = ["group", *(k for k in fields if k in trials)]
     touches = trials.get("first_contact", [])
     contacts = Counter(f"{c['obstacle']}/{c['with']}" for c in touches if isinstance(c, dict))
     on_the_way = trials["on_the_way"] if "on_the_way" in trials else pd.Series(None, index=trials.index)
@@ -770,7 +772,31 @@ def arm_summary(trials: pd.DataFrame, metric: str = "joint") -> dict:
         "by_obstacle": {str(name): int(rows.sum()) for name, rows in met.groupby(on_the_way)},
         "every_task": int(keyed.groupby(key, dropna=False)["_met"].all().sum()),
         "first_contacts": dict(contacts),
-    }
+    } | (
+        {"per_draw": {int(k): int(rows.sum()) for k, rows in met.groupby(trials["demo_draw"])}}
+        if "demo_draw" in trials
+        else {}
+    )
+
+
+def _over_draws(frame: pd.DataFrame, metric: str) -> tuple[pd.DataFrame, list[int] | None]:
+    """An arm's trials keyed by (group, pair_id) and its draws (None for an arm run once). A drawn arm's trial is
+    the mean of `metric` over its draws, with the first draw's other fields; each draw must hold the same trials
+    of the same scenes."""
+    if "demo_draw" not in frame:
+        return frame.set_index(["group", "pair_id"]), None
+    draws = sorted(int(k) for k in frame["demo_draw"].unique())
+    held = [frame.loc[frame["demo_draw"] == k, ["group", "pair_id"]] for k in draws]
+    trial_sets = {tuple(sorted(map(tuple, h.to_numpy()))) for h in held}
+    if any(h.duplicated().any() for h in held) or len(trial_sets) > 1:
+        raise ValueError("an arm's draws do not hold the same trials")
+    grouped = frame.sort_values("demo_draw", kind="stable").groupby(["group", "pair_id"], sort=False)
+    for key in SCENE_KEYS:
+        if key in frame and (grouped[key].nunique(dropna=False) > 1).any():
+            raise ValueError(f"an arm's draws did not share their scenes ({key} differs)")
+    trials = grouped.first()
+    trials[metric] = grouped[metric].apply(lambda v: v.astype(float).mean())
+    return trials, draws
 
 
 def paired_difference(
@@ -784,15 +810,18 @@ def paired_difference(
     """`first` minus `second` on `metric` over the same trials: the trials one arm meets and the other does
     not, the difference in points, and its 95% interval from resampling the initial states (the trials of one
     initial state are not independent). Raises `ValueError` unless both hold the same trials of the same
-    scenes."""
-    a, b = (frame.set_index(["group", "pair_id"]) for frame in (first, second))
+    scenes. An arm run over several draws (a `demo_draw` column) enters with each trial's mean over its draws,
+    `gained` and `lost` then counting the signs of the mean difference; two such arms must hold the same draws."""
+    (a, draws_a), (b, draws_b) = (_over_draws(frame, metric) for frame in (first, second))
+    if draws_a is not None and draws_b is not None and draws_a != draws_b:
+        raise ValueError(f"the two arms hold different draws ({draws_a} and {draws_b})")
     if not a.index.is_unique or sorted(a.index) != sorted(b.index):
         raise ValueError("the two arms' records are not of the same trials")
     b = b.loc[a.index]
     for key in SCENE_KEYS:
         if key in a and (a[key] != b[key]).any():
             raise ValueError(f"the two arms' trials did not share their scenes ({key} differs)")
-    diff = a[metric].astype(int).to_numpy() - b[metric].astype(int).to_numpy()
+    diff = a[metric].astype(float).to_numpy() - b[metric].astype(float).to_numpy()
     clusters = a[cluster].to_numpy()
     by_cluster = np.array([diff[clusters == c].mean() for c in pd.unique(clusters)])  # in the trials' order
     picks = np.random.default_rng(seed).integers(len(by_cluster), size=(draws, len(by_cluster)))
@@ -804,21 +833,33 @@ def paired_difference(
     }
 
 
-def build_report(run_dirs: list[Path], metric: str = "joint", comparisons=()) -> dict:
+def build_report(
+    run_dirs: list[Path], metric: str = "joint", comparisons=(), demo_draws: bool = False
+) -> dict:
     """The report of the runs in `run_dirs`: each arm's summary (an arm is a run's recorded `arm`, else its
     folder's name; several run folders of one arm are pooled) and, per `(first, second)` of `comparisons` run
     for both, their paired difference. Trials pair within a parent folder: run folders side by side met the
-    same scenes."""
+    same scenes. With `demo_draws`, an arm named `<arm>_s<k>` is draw k of `<arm>` (its task module or expert
+    trained on the k-th draw of demonstrations): the draws are pooled under `<arm>`, counted per draw
+    (`per_draw`) and paired as each trial's mean over them."""
     frames: dict[str, list[pd.DataFrame]] = {}
     readouts = set()
     for run_dir in sorted(Path(d) for d in run_dirs):
         trials, config = load_run(run_dir)
         trials["group"] = str(run_dir.parent)
-        frames.setdefault(str(config.get("arm") or run_dir.name), []).append(trials)
+        arm = str(config.get("arm") or run_dir.name)
+        drawn = re.fullmatch(r"(.+)_s(\d+)", arm) if demo_draws else None
+        if drawn:
+            arm = drawn.group(1)
+            trials["demo_draw"] = int(drawn.group(2))
+        frames.setdefault(arm, []).append(trials)
         corruption = config.get("corruption")
         label = "no corruption" if corruption is None else json.dumps(corruption, sort_keys=True)
         readouts.add(f"{label}, noise {float(config.get('translation_noise') or 0):g}")
     arms = {arm: pd.concat(parts, ignore_index=True) for arm, parts in frames.items()}
+    for arm, trials in arms.items():
+        if "demo_draw" in trials and trials["demo_draw"].isna().any():
+            raise ValueError(f"arm {arm} pools runs over draws (<arm>_s<k>) with a run of no draw")
     return {
         "runs": [str(d) for d in sorted(Path(d) for d in run_dirs)],
         "metric": metric,
@@ -889,12 +930,17 @@ def main(argv=None) -> None:
         "--compare", nargs="*", default=[], metavar="A:B", help="arm pairs to compare on their shared trials"
     )
     report.add_argument("--out", type=Path, default=None, help="write <out>.json and <out>.md")
+    report.add_argument(
+        "--demo-draws",
+        action="store_true",
+        help="an arm named <arm>_s<k> is draw k of <arm>: pool the draws, pair each trial's mean over them",
+    )
     args = parser.parse_args(argv)
     run_dirs = [run for d in args.runs for run in ([d] if (d / "trials.jsonl").exists() else find_runs(d))]
     if not run_dirs:
         raise SystemExit(f"no run with trials under {', '.join(map(str, args.runs))}")
     comparisons = [tuple(pair.split(":", 1)) for pair in args.compare]
-    summary = build_report(run_dirs, args.metric, comparisons)
+    summary = build_report(run_dirs, args.metric, comparisons, demo_draws=args.demo_draws)
     text = report_markdown(summary)
     print(text)
     if args.out is not None:

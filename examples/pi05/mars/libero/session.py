@@ -19,6 +19,7 @@ from functools import cache
 import numpy as np
 import torch
 from config import MODES, ControlSettings, SessionSettings, gain_that_cannot_clip, matrix_list, spec_label
+from demonstrator import CarryIntent
 from huggingface_hub import snapshot_download
 from live_view import HeadlessView, LiveView
 from reproducibility import TrialSpec
@@ -78,6 +79,14 @@ class _ZeroPolicy:
 
 
 class Session:
+    # The composition study's demonstrator (demonstrator.py), set by experiment.run_block for a block whose study file
+    # has a `demonstrator:` block: in mode `policy` it takes the policy's place and its hook the executed action.
+    demonstrator = None
+    # The synthetic operator's carry around the obstacle (demonstrator.py's `CarryIntent`), for a study file with a
+    # `carry:` block, and the trial's task, whose destination its route heads for (None: the plan throughout).
+    carry: CarryIntent | None = None
+    goal_task: int | None = None
+
     def __init__(self, settings: SessionSettings):
         self.settings = settings
         control = settings.control
@@ -92,6 +101,8 @@ class Session:
         if settings.operator == "policy":
             self.operator = PolicyOperator(settings.n_action_steps, settings.policy_operator)
             self.chain.attach_operator(self.operator)
+            if settings.carry is not None:
+                self.carry = CarryIntent(settings.carry)
         self.adapter = AdapterModules(n_dims=None)  # the 7-D holder: each module on its own dims
         self.view = self.build_view(settings, self.keyboard, self._status_extra)
         self.view.start()
@@ -198,6 +209,12 @@ class Session:
         """lerobot's LiberoEnv behind the 1-env vector env (None for a vector env that shows none)."""
         envs = getattr(self.vec_env, "envs", None)
         return None if not envs else getattr(envs[0], "unwrapped", envs[0])
+
+    @property
+    def libero_scene(self):
+        """The current episode's `LiberoScene` (obstacles, goals, what is picked), None without one."""
+        env = self._env()
+        return None if env is None else env.scene
 
     def _sim(self):
         return self._env()._env.env  # lerobot LiberoEnv -> hf-libero OffScreenRenderEnv -> BDDL domain env
@@ -471,6 +488,10 @@ class Session:
         }
         if self.mode in STEERING_MODES or (self.mode == "policy" and self.adapter.task is not None):
             kwargs["policy"] = self.steering_policy()  # alone, the policy still samples through a task module
+        # the composition study's demonstrator: pi0.5 reaches and places, a script carries
+        if self.mode == "policy" and self.demonstrator is not None:
+            self.demonstrator.policy = kwargs["policy"]
+            kwargs["policy"], kwargs["action_hook"] = self.demonstrator, self.demonstrator.hook
         return kwargs
 
     def steering_policy(self) -> SteeringPolicy:
@@ -577,6 +598,9 @@ class Session:
         policy.reset()
         if self.operator is not None:
             self.operator.reset()
+        if self.carry is not None:
+            self.carry.reset()
+        self.goal_task = None if trial_spec is None else trial_spec.task_id
         self.chain.reset()  # a curl corruption starts from rest
         observation = initial_observation
         if observation is None:
@@ -699,12 +723,18 @@ class Session:
         return np.stack([a.to("cpu").numpy()[0] for a in steps])
 
     def refresh_operator(self, observation, step: int = 0) -> None:
-        """Hand the operator its intent: what the policy, prompted with the scene's real task, would do. It may
-        let go unless it drives the robot alone (teleop): under a steering arm, or watching the policy alone, the
-        robot moves without it."""
+        """Hand the operator its intent: what the policy, prompted with the scene's real task, would do, except
+        while it carries the bowl around an obstacle (`carry`), when it is the push along the route, held over the
+        chunk. It may let go unless it drives the robot alone (teleop): under a steering arm, or watching the policy
+        alone, the robot moves without it."""
         chunk = self.policy_chunk(observation, self.task_description)
         # operator_chunk: normalized, what the operator means, a calibration's label; the operator takes env units
         self.operator_chunk = chunk[0, :, : self.operator_mean.shape[0]].float().cpu().numpy()
+        push = None if self.carry is None else self.carry.intent(self.libero_scene, self.goal_task, step)
+        if push is not None:
+            self.operator_chunk = np.tile(
+                (push - self.operator_mean) / self.operator_std, (len(self.operator_chunk), 1)
+            )
         env_chunk = self.operator_chunk * self.operator_std + self.operator_mean
         self.operator.refresh(env_chunk, step=step, may_rest=self.mode != "teleop")
 

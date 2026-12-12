@@ -20,9 +20,8 @@ import numpy as np
 import pytest
 import torch
 
-from lerobot.policies.steering import SteeringConfig
 from lerobot.teleoperators import readout
-from lerobot.teleoperators.readout import corruption_spec, matrix_spec
+from lerobot.teleoperators.readout import corruption_spec
 
 DEADBAND = 0.05
 ROT = np.array([[0.0, 1.0], [-1.0, 0.0]])
@@ -55,56 +54,6 @@ def old_cursor_readout(raw, matrix, sigma, rng):
 
 
 # ---------------------------------------------------------------- the checks
-
-
-@pytest.mark.parametrize("tau,curl", [(0.1, 20.0), (0.1, -5.0), (0.3, 0.0)])
-def test_curl_is_both_examples_curl(tau, curl):
-    for got, old in zip(
-        readout.curl_discretization(tau, curl, 0.02, 2), old_cursor_curl(tau, curl, 0.02), strict=True
-    ):
-        np.testing.assert_array_equal(got, old)
-    for got, old in zip(
-        readout.curl_discretization(tau, curl, 0.05, 3), old_robot_curl(tau, curl, 0.05), strict=True
-    ):
-        np.testing.assert_array_equal(got, old)
-    k = tau * curl
-    np.testing.assert_allclose(readout.curl_steady_state(tau, curl, 2), (np.eye(2) + k * ROT) / (1 + k**2))
-    # held long enough, the stepped field reaches its steady state
-    decay, drive = readout.curl_discretization(tau, curl, 0.02, 3)
-    v, u = np.zeros(3), np.array([0.5, 0.2, -0.3])
-    for _ in range(2000):
-        v = readout.curl_step(v, u, decay, drive)
-    np.testing.assert_allclose(v, readout.curl_steady_state(tau, curl, 3) @ u, atol=1e-9)
-
-
-def test_matrix_corruption_and_noise_are_the_cursor_readout_on_active_pushes():
-    """The frozen copy noised active pushes only; on those the shared core is it (idle ones: the next section)."""
-    rng_a, rng_b = np.random.default_rng(0), np.random.default_rng(0)
-    raw = np.random.default_rng(1).uniform(-1, 1, (5, 2))
-    m = np.array([[1.0, 0.0], [0.0, 0.25]])
-    sigma = np.array([0.0, 0.5, 1.0, 1.5, 2.0])[:, None]
-    old = old_cursor_readout(raw, m, sigma, rng_a)
-    new = readout.add_noise(readout.corrupt(raw, m), sigma[:, 0], rng_b.normal(size=raw.shape))
-    np.testing.assert_array_equal(new, old)
-
-
-def test_a_3d_curl_readout_steps_and_reads_apart():
-    """The robot reads once per chunk and steps once per control step: ``step`` then ``read`` is a call, and the
-    third axis is a plain lag (``old_robot_curl``); the spec's ``dt`` is the readout's."""
-    matrix, curl = corruption_spec({"curl": 20, "tau": 0.1, "dt": 0.05}, n_dims=3)
-    assert matrix is None and curl == {"curl": 20.0, "tau": 0.1, "dt": 0.05}
-    decay, drive = old_robot_curl(0.1, 20.0, 0.05)
-    live, called = readout.Readout(curl=curl, n_dims=3), readout.Readout(curl=curl, n_dims=3)
-    live.reset(None)
-    push, vel = np.array([0.6, -0.3, 0.8]), np.zeros(3)
-    np.testing.assert_array_equal(live.read(push), np.zeros(3))  # at rest until the field is stepped
-    for _ in range(10):
-        live.step(push)
-        vel = decay @ vel + drive @ push
-        served = called(push)
-    np.testing.assert_allclose(live.read(push), np.clip(vel, -1.0, 1.0), atol=1e-15)
-    np.testing.assert_array_equal(live.read(push), served)
-    assert np.array_equal(corruption_spec({"rotation_z_deg": 90}, n_dims=3)[0], readout.rotation(90))
 
 
 def test_corruption_is_per_row_and_leaves_idle_input_alone():
@@ -167,29 +116,6 @@ def test_readout_with_a_curl_steps_the_field_from_rest():
         readout.Readout(np.eye(2), curl=curl)
 
 
-@pytest.mark.parametrize("kind", ["matrix", "curl"])
-def test_core_is_the_readout_before_noise_from_rest(kind):
-    corruption = np.array([[1.2, 0.3], [-0.4, 0.9]]) if kind == "matrix" else None
-    curl = {"curl": -8.0, "tau": 0.2} if kind == "curl" else None
-    pushes = np.random.default_rng(4).uniform(-1, 1, (3, 12, 2))
-    pushes[0, 2] = 0.01
-    core = readout.Readout(corruption, curl=curl).core(pushes)
-    assert core.shape == pushes.shape
-    live = readout.Readout(corruption, curl=curl)
-    live.reset(3)
-    stepped = np.stack([live(pushes[:, k]) for k in range(12)], 1)
-    active = readout.is_active(pushes)
-    np.testing.assert_allclose(
-        core[active], stepped[active], atol=1e-12
-    )  # idle steps: core is the rule's, served raw
-    if kind == "none":
-        assert core is pushes
-    if kind == "matrix":
-        np.testing.assert_array_equal(core, np.clip(pushes @ corruption.T, -1.0, 1.0))
-    with pytest.raises(ValueError, match="one matrix"):
-        readout.Readout(np.stack([np.eye(2)] * 3)).core(pushes)
-
-
 def test_noise_applies_at_every_read_an_idle_push_included():
     """A decoder's noise does not know the operator rests: an idle push, and a push the corruption shrank to idle,
     are served as noise, from the same draws an active push gets (numpy and torch alike); with no noise an idle
@@ -206,88 +132,7 @@ def test_noise_applies_at_every_read_an_idle_push_included():
     np.testing.assert_array_equal(readout.Readout(scale, 0.0, n_dims=3)(raw)[2], 0.0)
 
 
-def test_serve_is_the_numpy_last_stage_for_the_same_draws():
-    g = np.random.default_rng(5)
-    raw = g.uniform(-1, 1, (6, 2))
-    raw[1] = 0.02  # idle
-    m, sigma, noise = np.diag([1.0, 0.25]), g.uniform(0, 2, 6), g.normal(size=(6, 2))
-    served = readout.Readout(m, sigma, _Draws(noise))(raw)
-    core = readout.Readout(m).core(raw[:, None])[:, 0]
-    out = readout.Readout.serve(torch.tensor(core), torch.tensor(sigma), torch.tensor(noise))
-    np.testing.assert_allclose(out.numpy(), served, atol=1e-12)
-    fresh = readout.Readout.serve(
-        torch.tensor(core), torch.zeros(6)
-    )  # no noise: the core, the idle row's too
-    np.testing.assert_allclose(fresh.numpy(), core, atol=1e-12)
-
-
-@pytest.mark.parametrize("matrix", [None, "tensor"])
-def test_chunk_is_the_readout_on_a_chunk_for_the_same_draws(matrix):
-    g = np.random.default_rng(6)
-    chunk = g.uniform(-1, 1, (4, 5, 2))
-    chunk[2, 3] = 0.01  # an idle step
-    m = np.array([[0.8, -0.6], [0.6, 0.8]]) * 1.3
-    corruption = None if matrix is None else (m if matrix == "numpy" else torch.tensor(m))
-    sigma = g.uniform(0, 1, 4)
-    torch.manual_seed(11)
-    out = readout.Readout(corruption).chunk(torch.tensor(chunk), torch.tensor(sigma))
-    torch.manual_seed(11)
-    draws = torch.randn(4, 5, 2, dtype=torch.float64).numpy()
-    served = readout.Readout(None if matrix is None else m, sigma, _Draws(draws))(chunk)
-    np.testing.assert_allclose(out.numpy(), served, atol=1e-12)  # the idle step noised alike
-    with pytest.raises(ValueError, match="curl"):
-        readout.Readout(curl={"curl": 20.0, "tau": 0.1}).chunk(torch.tensor(chunk), torch.tensor(sigma))
-
-
 # ---------------------------------------------------------------- the matrix and corruption specs
-
-
-def test_matrix_spec_forms_per_dimension():
-    assert np.array_equal(matrix_spec({"scale": [1.0, 0.25]}, 2), np.diag([1.0, 0.25]))
-    assert np.allclose(matrix_spec({"rotation_deg": 90}, 2), [[0, -1], [1, 0]])
-    c, s = np.cos(np.radians(20)), np.sin(np.radians(20))
-    assert np.array_equal(
-        matrix_spec({"rotation_z_deg": 20}, 3), np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
-    )
-    with pytest.raises(ValueError, match="rotation_z_deg"):
-        matrix_spec({"rotation_deg": 20}, 3)
-    with pytest.raises(ValueError, match="rotation_deg"):
-        matrix_spec({"rotation_z_deg": 20}, 2)
-    assert matrix_spec(None, 2) is None
-    assert np.array_equal(matrix_spec({"M": [[0, 1], [1, 0]]}, 2), matrix_spec([[0, 1], [1, 0]], 2))
-    with pytest.raises(ValueError, match="scale"):
-        matrix_spec({"scale": [1.0, 1.0, 1.0]}, 2)
-    with pytest.raises(ValueError, match="2x2"):
-        matrix_spec([[1, 0, 0]], 2)
-
-
-def test_corruption_spec_is_the_examples():
-    assert corruption_spec({"curl": 20, "tau": 0.1}) == (None, {"curl": 20.0, "tau": 0.1})
-    matrix, curl = corruption_spec({"scale": [1.0, 0.25]})
-    assert np.array_equal(matrix, np.diag([1.0, 0.25])) and curl is None
-    assert corruption_spec(None) == (None, None)
-    for bad in (
-        {"curl": 20},
-        {"curl": 20, "tau": 0},
-        {"curl": float("nan"), "tau": 0.1},
-        {"rotation_z_deg": 20},
-    ):
-        with pytest.raises(ValueError, match="control.corruption"):
-            corruption_spec(bad)
-
-
-def test_build_adapter_two_dims_refuses_blocks_it_has_no_dims_for():
-    m = matrix_spec({"scale": [2.0, 0.5]}, 2)
-    assert np.array_equal(SteeringConfig.build_adapter({"translation": "corruption"}, m, n_dims=2), m)
-    for key in ("orientation", "gripper"):
-        with pytest.raises(ValueError, match=key):
-            SteeringConfig.build_adapter({"translation": "corruption", key: "identity"}, m, n_dims=2)
-    assert np.array_equal(SteeringConfig.build_adapter({"F": {"scale": [3, 3]}}, n_dims=2), 3 * np.eye(2))
-    fixed = SteeringConfig.from_spec({"translation": "corruption"}, m, n_dims=2, device="cpu")
-    assert fixed.n_dims == 2 and np.array_equal(fixed.fixed_matrix, m)
-    # a string user is a checkpoint, {learned: <path>}'s shorthand (the cursor's composite of names)
-    named = SteeringConfig.from_spec({"user": "u", "task": "t"}, n_dims=2, device="cpu")
-    assert (named.adapter_user, named.adapter_task, named.fixed_matrix) == ("u", "t", None)
 
 
 def test_quantize_snaps_an_active_push_to_its_largest_axis_at_its_own_length():

@@ -50,6 +50,7 @@ from config import (
     set_label,
     spec_label,
 )
+from demonstrator import CarryIntent, Demonstrator
 from demos import DemoRecorder
 from reproducibility import TrialSpec
 from session import VIDEO_FPS, Session
@@ -84,10 +85,11 @@ def plan_trials(settings: ExperimentSettings) -> tuple[list[int], list[TrialSpec
     - otherwise each trial runs its own task's environment, in `task_order`.
 
     A drawn schedule may not start from an initial state of `experiment.held_out`'s trials (an evaluation's,
-    which demonstrations must stay away from).
+    which demonstrations must stay away from), and neither may a listed one unless the list is that file itself.
 
     Raises `ValueError` for a list shorter than `n_trials` or with a trial outside `scene.task_ids`, for an
-    `n_trials` that does not cover every task of a shared scene, and for a drawn trial on a held-out state."""
+    `n_trials` that does not cover every task of a shared scene, and for a drawn or listed trial on a held-out
+    state."""
     session = settings.session
     task_ids = settings.task_ids
     if task_ids is None:
@@ -105,6 +107,11 @@ def plan_trials(settings: ExperimentSettings) -> tuple[list[int], list[TrialSpec
                     f"{settings.trials}: trial {index} is of {spec.suite} task {spec.task_id}, which is not in "
                     f"scene.task_ids {task_ids} of {session.suite}"
                 )
+        if (
+            settings.held_out is not None
+            and Path(settings.trials).resolve() != Path(settings.held_out).resolve()
+        ):
+            _refuse_held_out(settings, specs)
         return [spec.task_id for spec in specs], specs
     if session.environment is not None:
         if settings.n_trials % len(task_ids):
@@ -416,6 +423,8 @@ def _provenance(
         "prompt": settings.prompt,
         "operator": settings.session.operator,
         "policy_operator": asdict(settings.session.policy_operator),
+        "carry": None if settings.session.carry is None else asdict(settings.session.carry),
+        "demonstrator": settings.demonstrator,
         "operator_dims": list(control.operator_dims),
         "policy_path": settings.session.policy_path,
         "policy_revision": settings.session.policy_revision,
@@ -521,8 +530,31 @@ def run_block(
     loop blocks until one is clicked. Returns the trial records; a KeyboardInterrupt
     (Ctrl+C in the terminal) propagates after the partial results are on disk. With `demos`
     (a folder) every trial that succeeded, without a touch where the scene has obstacles, is also
-    kept there as a demonstration, named for the run and the trial.
+    kept there as a demonstration, named for the run and the trial. A study file's `demonstrator: true` puts the
+    demonstrator (demonstrator.py) in the session's policy slot for the block, carrying along the `carry:` block's
+    route, each trial's destination its goal, and its summary in each record.
     """
+    demonstrator = None  # pi0.5 and a scripted carry by phase, in the policy's place (demonstrator.py)
+    if settings.demonstrator:
+        assert settings.session.carry is not None  # config.py refuses a demonstrator without a route
+        demonstrator = Demonstrator(settings.session.carry, scene=lambda: session.libero_scene)
+        session.demonstrator = demonstrator
+    try:
+        return _run_trials(session, settings, specs, run_dir, demos, demonstrator)
+    finally:
+        if demonstrator is not None:
+            session.demonstrator = None
+
+
+def _run_trials(
+    session: Session,
+    settings: ExperimentSettings,
+    specs: list[TrialSpec],
+    run_dir: Path,
+    demos: Path | None,
+    demonstrator: Demonstrator | None,
+) -> list[dict]:
+    """`run_block`'s trials, with `demonstrator` (or None) in the session's policy slot."""
     control = settings.session.control
     mode = session.mode
     results: list[dict] = []
@@ -577,6 +609,8 @@ def run_block(
             if demo is not None:
                 demo(**step)
 
+        if demonstrator is not None:
+            demonstrator.goal_task = task_id  # the destination its carry heads for
         started = time.time()
         result = session.rollout(
             vla_prompt,
@@ -635,6 +669,8 @@ def run_block(
             "finished_at": dt.datetime.now().isoformat(timespec="seconds"),
             **result.metrics,  # n_reversal_steps and the steering statistics in the reversal modes
         }
+        if demonstrator is not None:
+            record["demonstrator"] = demonstrator.summary()
         touched = ""
         if result.scene is not None:  # a scene with obstacles or shared goals: what the trial did in it
             record.update(result.scene, joint=bool(result.success) and not result.scene["violation"])
@@ -709,6 +745,9 @@ def main():
             session.apply_control(settings.session.control)
             if session.operator is not None:
                 session.operator.configure(settings.session.policy_operator)
+                session.carry = (
+                    None if settings.session.carry is None else CarryIntent(settings.session.carry)
+                )
             run_dir = settings.output_dir / f"{dt.datetime.now():%Y%m%d_%H%M%S}_{settings.name}"
             run_dir.mkdir(parents=True, exist_ok=True)
             (run_dir / "config.yaml").write_text(

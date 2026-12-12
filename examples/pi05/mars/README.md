@@ -41,7 +41,9 @@ The cursor trainers write lerobot's formats (a `cursor_flow` policy folder, `ada
 (`policy.pt`, the old `adapter.pt`) are `cursor/tools/convert_checkpoints.py`'s alone
 ([cursor/README.md](cursor/README.md#training)).
 
-Tests: `uv run --extra mars --extra test pytest tests/examples/pi05_mars_cursor -q`. lerobot's
+Tests: `uv run --extra mars --extra test pytest tests/examples/pi05_mars_cursor tests/examples/pi05_mars_libero
+tests/policies/steering tests/policies/cursor_flow tests/envs/test_libero_scene.py tests/teleoperators/test_readout.py -q`
+(the LIBERO scene's simulator checks skip without MuJoCo). lerobot's
 `tests/policies/pi0_pi05` loads the gated `google/paligemma-3b-pt-224` and needs a
 Hugging Face token that has accepted its license (`hf auth login` or
 `HF_TOKEN`); without one those tests fail with 401 errors.

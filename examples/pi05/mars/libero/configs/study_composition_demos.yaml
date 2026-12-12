@@ -1,0 +1,15 @@
+# The composition study's demonstrations (README, "Composition"; design §2): the demonstrator's runs on the
+# demonstration list (24 initial states x 2 layouts x 2 goals). pi0.5 is told the task and reaches and grasps; once
+# the bowl is held and lifted a script carries it past the obstacle on its route with a clearance, on the side away
+# from the other obstacle and the fixtures, to a hand-back point; pi0.5 places it (demonstrator.py). The script
+# reads the simulator's state: simulator knowledge standing in for a skilled person, never part of the method.
+# `experiment.py --record-demos <folder>` keeps the trials that place the bowl without a touch, stored under "do
+# something" (experiment.demo_prompt), each row's goal its destination. The operator stays the policy, so no Start
+# button is awaited; it does not steer here.
+extends: study_composition.yaml
+experiment:
+  trials: trials/composition_demos.json
+prompt: task
+control:
+  mode: policy
+demonstrator: true            # pi0.5 and a scripted carry along carry:'s route (study_composition.yaml)

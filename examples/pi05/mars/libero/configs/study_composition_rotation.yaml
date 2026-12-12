@@ -1,0 +1,3 @@
+# The composition study (study_composition.yaml) through the rotation user's readout (users/rotation.yaml: decoder off by a fixed 60 degree rotation),
+# at translation noise 0.063.
+extends: [study_composition.yaml, users/rotation.yaml]

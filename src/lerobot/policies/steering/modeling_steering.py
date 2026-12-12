@@ -264,7 +264,8 @@ class LearnedUserModule(nn.Module):
             U(x_t, t) T(v) = target - latent,   v = velocity(x_t, t) (no grad, in float32),
 
         on the module's first ``n_dims`` dims (all of ``v``'s for a callable without them), T the bound task
-        module ``task(x_t, t, v) -> (A, b)`` (A v + b) if any, else the identity; U(x_t, t) T(v) is
+        module ``task(x_t, t, v) -> (A, b)`` (A v + b on its own ``n_dims`` dims, the rest passed through, as
+        ``AdaptedField.adapt`` applies it) if any, else the identity; U(x_t, t) T(v) is
         ``apply_correction`` (a ``LearnedUserModule``'s ``velocity``, cross-step coupling included). In the
         t = 0 noise convention ``latent`` is the noise and ``target`` the action; in pi0.5's (t = 1 noise) they
         swap. A full reversal of ``target`` through the backward field then lands on ``latent``. Gradients reach
@@ -273,8 +274,7 @@ class LearnedUserModule(nn.Module):
         with torch.no_grad():
             v = velocity(x, t).float()
         if task is not None:
-            a, b = task(x, t, v)
-            v = torch.einsum("bsij,bsj->bsi", a, v) + b
+            v = AdaptedField(None, task_module=task).adapt(x, t, v, backward=False)
         n = getattr(user, "n_dims", v.shape[-1])
         pred = LearnedUserModule.apply_correction(user, x.float(), t, v[..., :n])
         err = ((pred - (target - latent)[..., :n].float()) ** 2).mean((1, 2))
@@ -374,9 +374,9 @@ class LearnedTaskModule(nn.Module):
         super().__init__()
         if token_geometry not in TOKEN_GEOMETRIES:
             raise ValueError(f"token_geometry must be one of {TOKEN_GEOMETRIES}, got {token_geometry!r}")
-        if token_geometry == "relative" and token_source not in ("vlm_image", "cnn"):  # nosec B105
+        if token_geometry == "relative" and token_source not in ("vlm_image", "vlm_prefix", "cnn"):  # nosec B105
             raise ValueError(
-                f"relative token_geometry needs token_source vlm_image or cnn, got {token_source!r}"
+                f"relative token_geometry needs token_source vlm_image, vlm_prefix or cnn, got {token_source!r}"
             )
         self._check_scene(token_source, image_size, wrist_span, scene_rank, width=None)
         image_tokens = token_source.startswith("vlm") or token_source == "pi05_cameras"  # nosec B105

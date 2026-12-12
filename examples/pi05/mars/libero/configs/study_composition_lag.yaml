@@ -1,0 +1,3 @@
+# The composition study (study_composition.yaml) through the lag user's readout (users/lag.yaml: a lag-and-turn field, curl 2, tau 0.5),
+# at translation noise 0.063.
+extends: [study_composition.yaml, users/lag.yaml]

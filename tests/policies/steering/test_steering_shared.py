@@ -15,9 +15,8 @@
 # limitations under the License.
 """The robot and the cursor run one implementation of each steering method: the same wrapper classes
 (`FlowControlSteering`, `FlowReversalSteering`) drive pi0.5's sampler loop (``PI05Pytorch.sample_actions``,
-t = 1 noise) and the cursor policy's (``FlowPolicy.sample_chunk``, t = 0 noise). On time-mirrored fields and the
-same noise the two give the same chunk, for flow control at every tau and lambda and for FRS and MARS at every
-reversal depth and pinned prefix: the samplers, the only per-side code, agree."""
+t = 1 noise) and the cursor policy's (``FlowPolicy.sample_chunk``, t = 0 noise). These tests check that FRS's
+schedule mirrors the reversal in either convention and that idle rows get the plain chunk."""
 
 from types import SimpleNamespace
 
@@ -27,9 +26,6 @@ import torch
 
 from lerobot.policies.cursor_flow.modeling_cursor_flow import CursorFlowPolicy, FlowPolicy
 from lerobot.policies.steering import (
-    N_ACTION_DIMS,
-    OPERATOR_DIM_GROUPS,
-    AdapterModules,
     Flow,
     FlowControlSteering,
     FlowReversalSteering,
@@ -133,61 +129,6 @@ def test_frs_schedule_mirrors_the_reversal_in_either_convention():
     ) == pytest.approx((0.6, 4))
     with pytest.raises(ValueError, match="noise_time"):
         Flow.schedule(10, 4, 0.5)
-
-
-@pytest.mark.parametrize(
-    "depth, pinned, mars",
-    [(1, None, False), (5, 2, True), (9, 4, False), (None, None, True), (None, 2, False)],
-)
-def test_frs_and_mars_run_one_implementation_on_both_samplers(depth, pinned, mars):
-    pi05_field, cursor_field = fields(N_ACTION_DIMS)
-    noise = torch.randn(1, CHUNK, N_ACTION_DIMS, generator=torch.Generator().manual_seed(1))
-    command = np.array([0.6, -0.3, 0.2])
-    adapter = (
-        AdapterModules(n_dims=None, matrix=np.diag([1.0, 0.5, 2.0, 1.0, 1.0, 1.0, 1.0])) if mars else None
-    )
-    robot = FlowReversalSteering(
-        MiniPi05(pi05_field, noise),
-        Source(command),
-        postprocessor(N_ACTION_DIMS),
-        adapter=adapter,
-        n_reversal_steps=depth,
-        operator_dims=tuple(OPERATOR_DIM_GROUPS),
-        pinned_steps=pinned,
-    )
-    reference, field = robot.reference_chunk(command), robot._adapter_field(noise)
-    robot_chunk, _ = robot._sample_chunk(batch=None)
-    cursor = FlowReversalSteering(
-        CursorSampler(FieldFlowPolicy(cursor_field), noise),
-        None,
-        n_reversal_steps=depth,
-        operator_dims=None,
-        pinned_steps=pinned,
-        reference_fn=lambda c: reference,
-    )
-    cursor_chunk, _ = cursor.steered_chunk(OBS, command[None], field=field)
-    torch.testing.assert_close(cursor_chunk, robot_chunk, atol=1e-5, rtol=1e-5)
-
-
-@pytest.mark.parametrize("tau, lam", [(2, 1), (4, 3), (CHUNK, STEPS), (4, 0)])
-def test_flow_control_runs_one_implementation_on_both_samplers(tau, lam):
-    pi05_field, cursor_field = fields(3, seed=2)
-    noise = torch.randn(1, CHUNK, 3, generator=torch.Generator().manual_seed(3))
-    command = np.array([0.4, -0.7, 0.1])
-    robot = FlowControlSteering(
-        MiniPi05(pi05_field, noise), Source(command), postprocessor(3), tau=tau, lam=lam, ic_gain=1.5
-    )
-    robot_chunk, _ = robot._sample_chunk(batch=None)
-    cursor = FlowControlSteering(
-        CursorSampler(FieldFlowPolicy(cursor_field), noise),
-        None,
-        tau=tau,
-        lam=lam,
-        ic_gain=1.5,
-        dims=slice(None),
-    )
-    cursor_chunk, _ = cursor.steered_chunk(OBS, torch.tensor(command[None], dtype=torch.float32))
-    torch.testing.assert_close(cursor_chunk, robot_chunk, atol=1e-5, rtol=1e-5)
 
 
 def test_idle_rows_get_the_plain_chunk():

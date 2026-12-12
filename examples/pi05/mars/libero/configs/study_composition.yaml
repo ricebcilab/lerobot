@@ -1,0 +1,34 @@
+# The composition study (README, "Composition: the user module and the task module together";
+# experiments/composition_study.sh): the obstacle study's two-obstacle bowl scene (study_obstacles.yaml) run as the
+# user study runs its cell. The bowl goes on the stove (task 1) or the plate (task 8) with a utensil holder and a
+# pepper mill on the two routes; the executing policy is told "do something" in every run and training; the
+# operator is the user study's (the policy told the task, its plan the command at every chunk, always pushing),
+# except that it goes around the obstacle: while it carries the bowl it pushes along the route of `carry:` (the
+# demonstrator's, demonstrator.py). The task module's training user goes around the obstacles too: the
+# demonstrations' own motion (train_task_module.py).
+# This file is the readout with no corruption at noise 0.063; a user's file adds its overlay (users/). The arm,
+# its depth and its pinned prefix come from the launcher. Layouts avoid fixtures, so the test trials are the
+# paper's scenes but not always its layouts.
+extends: study_obstacles.yaml     # its shapes, obstacles, contact, task ids, environment, revision, headless
+experiment:
+  output_dir: examples/pi05/mars/results/libero_sim/composition
+  trials: trials/composition_tune.json      # 10 initial states x 2 layouts x 2 goals (composition_trials.py)
+  held_out: trials/composition_test.json    # no other run may start from one of the test's 16 states
+  demo_prompt: "do something"     # a kept demonstration is trained under the prompt every run uses
+scene:
+  fixtures: avoid
+prompt: "do something"
+policy_operator:
+  let_go_cosine: null             # the user study's operator: it always pushes
+control:
+  n_reversal_steps: null          # the arm's depth and prefix come from the launcher
+  pinned_steps: null
+  translation_noise: 0.063
+carry:                          # the route around the obstacle: the operator pushes along it, the demonstrator drives it
+  margin: 0.02                  # m beyond the obstacle's footprint and the scene's carried clearance (0.05)
+  lift: 0.08                    # m: the carry height above the grasp
+  handback: 0.03                # m past the far passing point, along the route
+  gain: 20.0                    # translation command per metre to the waypoint
+  speed: 0.6                    # the largest translation command
+  tolerance: 0.015              # m: a waypoint counts as reached (the operator: or passed, along its leg)
+  max_carry_steps: 150          # a carry that has not arrived by then hands back to pi0.5's plan

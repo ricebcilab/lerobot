@@ -1,0 +1,3 @@
+# The composition study (study_composition.yaml) through the lowdof user's readout (users/lowdof.yaml: the vertical component dropped),
+# at translation noise 0.063.
+extends: [study_composition.yaml, users/lowdof.yaml]

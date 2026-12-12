@@ -415,6 +415,8 @@ file's stem plus any `--set`/`--sweep` values.
 | `experiment.trials`                  | `null`                                              | A JSON list of trials run in place of a drawn schedule (as given, or under `configs/`); it runs whole unless `--n-trials` asks for its first trials                                                  |
 | `experiment.held_out`                | `null`                                              | A trial list whose initial states a drawn schedule may not start from                                                                                                                                |
 | `experiment.demo_prompt`             | `"{task}"`                                          | The instruction a trial kept by `--record-demos` is trained under                                                                                                                                    |
+| `carry`                              | `null`                                              | The route around the obstacle on the bowl's way (`demonstrator.py`): the synthetic operator pushes along it while it carries the bowl, the demonstrator drives it. Requires `operator: policy`       |
+| `demonstrator`                       | `false`                                             | A scripted carry along `carry`'s route between pi0.5's reach and place (`demonstrator.py`); simulator knowledge, for recording demonstrations only                                                   |
 | `scene.suite`                        | `libero_goal`                                       | LIBERO suite (`libero_spatial`, `libero_object`, `libero_goal`, `libero_10`, `libero_90`, `libero_100`)                                                                                              |
 | `scene.task_ids`                     | `null`                                              | Task pool to draw from; `null` = every task in the suite                                                                                                                                             |
 | `scene.environment`                  | `null`                                              | The task whose environment and initial states every trial runs on, each with its own task's goal and instruction; `null` = each task on its own (see [Scenes](#scenes))                              |
@@ -886,6 +888,158 @@ with them: a task module that ignores its scene tokens (`mask_scene`), the
 gripper's projection into the overhead view (`gripper_projection`) and another
 view's tokens handed to the module (`adapter_camera_tokens`). A checkpoint
 saved with one of the first two no longer loads.
+
+### Composition: the user module and the task module together
+
+The study of MARS's two modules together on LIBERO. The paper shows them apart
+on this benchmark (the user module in the user study, the task module on the
+obstacle scene with an uncorrupted command) and together only on the cursor.
+Here the pair steers the obstacle study's two-obstacle bowl scene under the
+user study's three users, beside each module alone and the baselines, all on
+the same trials. The design is
+[`docs/superpowers/specs/2026-12-10-libero-composition-study-design.md`](../../../../docs/superpowers/specs/2026-12-10-libero-composition-study-design.md).
+Nothing in it has been run yet.
+
+The readouts are rotation (a fixed 60 degree rotation), lowdof (the vertical
+axis dropped) and lag (a lag-and-turn field), each at translation noise 0.063
+at every read, and the readout with no corruption at noise 0.063. The task
+module is trained with rotation's user module only, so lowdof and lag test the
+pair without co-training.
+
+**The files.**
+
+- [`configs/study_composition.yaml`](configs/study_composition.yaml) is the
+  cell. It takes the obstacle study's scene with layouts that avoid the
+  fixtures, tells the policy "do something" and keeps the user study's
+  operator, which always pushes, made to go around the obstacle (`carry:`);
+  alone it is the readout with no corruption at noise 0.063. `study_composition_{rotation,lowdof,lag}.yaml` add a user, and
+  `study_composition_demos.yaml` runs the demonstrator.
+- `configs/trials/composition_{demos,tune,test}.json`, drawn by
+  [`experiments/composition_trials.py`](experiments/composition_trials.py),
+  hold 24 initial states and 96 trials for the demonstrations, 10 and 40 for
+  tuning, 16 and 64 for the test (the states of `obstacles.json`, its layouts
+  drawn again). No two lists share a state, and `experiment.held_out` refuses a
+  run that reaches into the test's.
+- [`demonstrator.py`](demonstrator.py) records the demonstrations.
+- [`experiments/composition_study.sh`](experiments/composition_study.sh) runs
+  one stage per gate, and
+  [`experiments/composition_report.py`](experiments/composition_report.py)
+  writes each stage's report and the line the next stage reads.
+
+**The stages.** Each one is started by hand, on the author's go, and ends in a
+report written to `ROOT/report/<stage>.md`. `DEPTHS` comes from gate 1's last
+line and `BETA` from gate 2's.
+
+```bash
+C=./examples/pi05/mars/libero/experiments/composition_study.sh
+GPUS=1 "$C" gate1                           # user modules d4 and d10; FRS with no corruption and MARS-U per user, 40 tuning trials a run
+GPUS=1 "$C" demos-pilot                     # the demonstrator on the first 16 demonstration trials, nothing recorded
+GPUS=1 "$C" demos                           # the demonstrator on all 96, the kept trials recorded into ROOT/demos
+DEPTHS="1 4" GPUS=1 "$C" gate2              # draw 0's task modules (beta 0.03, 1 and 0) and expert; MARS with rotation and with no corruption
+DEPTHS="1 4" BETA=0.03 GPUS=1 "$C" gate3    # draws 1 and 2, every arm tuned per user, each user's picks on the 64 test trials
+DEPTHS="1 4" BETA=0.03 "$C" gate3 --dry-run # every job's command and the report's, nothing run
+```
+
+**The gates** were stated before any run.
+
+| Gate | Bar                                                                                                                                                                                                                            | Below it                         |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------- |
+| 1    | MARS-U places the bowl, touch or not, in 24 of 40 tuning trials for at least two users at some prefix; a depth where that holds is kept                                                                                        | `STOP`, the design's fallbacks   |
+| 2    | 24 kept demonstrations per destination before any training, then `joint` in 28 of 40 for MARS with rotation at some depth, prefix and beta; the beta with the higher best cell is kept (0.03, the cursor's, on a tie)          | the demonstrator revised, `STOP` |
+| 3    | per user, MARS leads the best of FC, FRS and their fine-tuned versions by 15 points with the paired 95% interval above 0, and leads MARS-U and MARS-T with the interval above 0; composition when both hold for lowdof and lag | reported as it stands            |
+
+**The runs.** A tuning run's name carries its knobs. Depth 10 is the full
+reversal (`control.n_reversal_steps=null`); the MARS family's prefixes are 10,
+25 and 50, FRS's 5, 10, 25 and 50, FC's tau 5, 10, 20, 30, 40 and 50.
+
+| Run                         | Settings                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------ |
+| `frs_d<D>_p<P>`             | FRS at depth D over a pinned prefix of P (gate 1, no corruption)                     |
+| `mars_u_d<D>_p<P>`          | the user module alone                                                                |
+| `mars_d<D>_p<P>_b<B>`       | the user module with the task module trained at beta B                               |
+| `mars_ref_d<D>_p<P>`        | the user module with the task module of beta 0, the obstacle study's recipe          |
+| `ft_mars_u_d<D>_p<P>`       | the user module on the fine-tuned action expert                                      |
+| `fc_tau<T>`, `ft_fc_tau<T>` | FC (gain 1.5 sigma, rotation set to 0) on the frozen policy or the fine-tuned expert |
+| `frs_p<P>`, `ft_frs_p<P>`   | FRS at the full reversal, the same two ways                                          |
+
+Tuning uses draw 0's task modules and expert. The picks follow the user study's
+rules on `joint` (most trials, a baseline's larger knob on a tie, the MARS
+family's shallower depth and then shorter prefix). At the test, `mars`,
+`mars_t` (the task module alone at `mars`'s depth and prefix), `mars_ref`,
+`ft_fc`, `ft_frs` and `ft_mars_u` run once per draw as `<arm>_s<k>`, each draw
+with its own 32 demonstrations and training seed (`--draw k --seed k`), and
+`mars_u`, `fc` and `frs` run once. `notebooks/analyze.py report --demo-draws`
+pools an arm's draws, counts them per draw, and pairs it trial by trial with
+each trial's mean over its draws.
+
+| Where                                                   | What                                                                                                                                     |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `ROOT/<readout>/tune/<time>_<run>/`                     | the tuning runs, per readout (`rotation`, `lowdof`, `lag`, `uncorrupted`)                                                                |
+| `ROOT/<user>/test/<time>_<arm>/`                        | the test runs                                                                                                                            |
+| `ROOT/demos_pilot/`, `ROOT/demo_runs/`, `ROOT/demos/`   | the pilot, the demonstration runs and the kept demonstrations                                                                            |
+| `ROOT/report/<stage>.md`, `ROOT/logs/<stage>/`          | the reports; each job's log, `times.txt` and `code_state.txt`                                                                            |
+| `MODULES/users/<readout>/d<D>/`                         | the user modules this study trains (d4 and d10 per user, every kept depth with no corruption); the users' d1 and d2 are the user study's |
+| `MODULES/task/d<D>_b<B>_s<k>/`, `MODULES/task/b0_s<k>/` | the task modules                                                                                                                         |
+| `EXPERTS/s<k>/`                                         | the fine-tuned action experts                                                                                                            |
+
+`ROOT` is `examples/pi05/mars/results/libero_sim/composition`, `MODULES`
+`examples/pi05/mars/checkpoints/adapters/libero_composition` and `EXPERTS`
+`examples/pi05/mars/checkpoints/policies/libero_composition` unless the
+environment says otherwise. The launcher runs `WORKERS` jobs per GPU of `GPUS`
+(4 on GPU 1 by default), the first `TRAINERS` of them taking the trainings
+first. A model on disk is kept, and so is a run with all of its trials launched
+at the settings this launch would give it (its `launch_sets.txt`). A run at
+other settings (other picks, another `BETA`) is set aside under `superseded/`
+and one stopped short under `incomplete/`, and both are run again. The
+demonstration runs are made again on every launch, the previous ones and
+`ROOT/demos` set aside first. A training that fails leaves `failed` in its
+folder so the runs waiting for it stop, and a launch whose jobs need a model
+that is neither on disk nor made by one of its trainings is refused before it
+starts.
+
+**The demonstrator** stands in for a skilled person demonstrating. pi0.5, told
+the task, reaches and grasps. Once the bowl is held and lifted with an obstacle
+on its route, a script carries it up, past the obstacle with a clearance on the
+side away from the other obstacle and the fixtures, to a hand-back point, and
+pi0.5 places it from a fresh chunk. The script reads the simulator's state
+(where the obstacles stand, whether the bowl is held), which is simulator
+knowledge and not part of the method. No module's training reads it. The
+trainers see the demonstrations it leaves, stored under "do something", and
+the readout's served command. A study file turns it on with
+`demonstrator: true` (in `control.mode: policy`, `prompt: task`). Its route is
+the study file's `carry:` block, tuned on the pilot, where the target is three
+quarters of the trials kept.
+
+**The test's operator** goes around the obstacle too, as the cursor's expert
+does. It is the user study's operator, the policy told the task with its plan
+as the command, until the bowl is held and lifted with an obstacle on its
+route. From then on it pushes along the demonstrator's route (the `carry:`
+block, `CarryIntent` in `demonstrator.py`) toward the first waypoint the bowl
+has not passed, at the carry's pace, with rotation still and the gripper
+closed. Past the hand-back point, or 150 steps into the carry, it follows the
+plan again. The readout corrupts and noises that push like any other. The
+route is read from the simulator, standing in for the person's eyes.
+
+**The task module's reversal term.** `train/train_task_module.py` takes three
+flags for it. `--reversal-weight B` is the paper's beta in
+L = L_FM + beta L_FR + lambda_id (||A - I||² + ||b||²), `--user-module` the
+training user's frozen `user.pt` (its depth is the term's, the full reversal
+when it has none) and `--user-readout` that user's study file (its corruption,
+gain and noise). In training the user is a person who goes around the
+obstacles: at each example the user's push is what the demonstration does next
+(`operator_command` on the actions it executed from there), and the readout
+serves it with the noise drawn afresh. The test's user goes around them too
+(above). Then the
+demonstration is reversed to the module's depth through the task-adapted flow,
+and the user module applied to the task-adapted velocity has to carry the
+served command to that point. Each log entry gains `fr`. Without the flags the
+trainer is the obstacle study's recipe, unchanged.
+
+**Disk.** The user modules' calibration states are linked from the user
+study's folders, not copied. The rest stays under 10 GB. The runs come to about
+0.2 MB a trial and a task module to about a megabyte, so the three fine-tuned
+experts dominate; measure the first one (`EXPERTS/s0`) before gate 3 trains two
+more.
 
 ## Analysis
 

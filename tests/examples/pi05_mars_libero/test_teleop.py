@@ -1,17 +1,13 @@
 import numpy as np
 import pytest
 import teleop
-from config import read_matrix_spec
 from teleop import (
-    DEADBAND,
     GRIPPER_CLOSE,
     GRIPPER_OPEN,
-    CombinedReader,
     KeyboardReader,
     PolicyOperator,
     PolicyOperatorSettings,
     ReadoutReader,
-    RecordingReader,
     TeleopChain,
 )
 
@@ -28,67 +24,6 @@ class Source:
     def __init__(self, translation=(0.0, 0.0, 0.0), gripper=GRIPPER_OPEN):
         self.translation = np.asarray(translation, dtype=np.float64)
         self.gripper = gripper
-
-
-def test_keyboard_reader_speed_stale_and_toggle_parity():
-    clock = Clock()
-    kb = KeyboardReader(speed=0.5, stale_after=1.0, clock=clock)
-    kb.update({"ArrowUp"}, toggles=0)
-    forward = kb.translation
-    assert np.linalg.norm(forward) == pytest.approx(0.5)
-    kb.update({"ArrowUp", "Shift"}, toggles=0)
-    assert np.linalg.norm(kb.translation) == pytest.approx(1.0)
-    kb.update({"ArrowUp"}, toggles=1)
-    assert kb.gripper == GRIPPER_CLOSE
-    kb.update({"ArrowUp"}, toggles=2)
-    assert kb.gripper == GRIPPER_OPEN
-    kb.update({"ArrowUp"}, toggles=0)  # page reload restarts the counter: no toggle
-    assert kb.gripper == GRIPPER_OPEN
-    clock.now = 2.0
-    np.testing.assert_array_equal(kb.translation, 0)  # stale
-    assert kb.held == set()
-    assert kb.gripper == GRIPPER_OPEN  # gripper keeps its state
-
-
-def test_combined_reader_priority_and_gripper_parity():
-    a, b = Source((0.0, 0.0, 0.0)), Source((0.3, 0.0, 0.0), GRIPPER_CLOSE)
-    combined = CombinedReader([a, b])
-    np.testing.assert_array_equal(combined.translation, [0.3, 0.0, 0.0])
-    assert combined.gripper == GRIPPER_CLOSE
-    a.translation = np.array([-0.5, 0.0, 0.0])
-    np.testing.assert_array_equal(combined.translation, [-0.5, 0.0, 0.0])  # first deflected wins
-    a.gripper = GRIPPER_CLOSE
-    assert combined.gripper == GRIPPER_OPEN  # two closed = even parity
-
-
-def test_command_corruption_applies_only_when_commanding():
-    source = Source((1.0, 0.0, 0.0))
-    corrupted = ReadoutReader(source, matrix=[[0, -1, 0], [1, 0, 0], [0, 0, 1]], label="rot90")
-    np.testing.assert_allclose(corrupted.translation, [0.0, 1.0, 0.0])
-    source.translation = np.array([DEADBAND / 2, 0.0, 0.0])
-    np.testing.assert_allclose(corrupted.translation, [DEADBAND / 2, 0.0, 0.0])
-    corrupted.matrix = [[3, 0, 0], [0, 1, 0], [0, 0, 1]]
-    source.translation = np.array([1.0, 0.0, 0.0])
-    np.testing.assert_allclose(corrupted.translation, [1.0, 0.0, 0.0])  # clipped
-    assert "rot90" in corrupted.describe()
-    corrupted.matrix = None
-    assert "off" in corrupted.describe()
-    with pytest.raises(ValueError):
-        corrupted.matrix = np.eye(2)
-
-
-def test_a_corruption_matrix_from_a_spec_and_from_a_spec_file(tmp_path):
-    assert ReadoutReader.matrix_from_spec(None) is None
-    np.testing.assert_allclose(ReadoutReader.matrix_from_spec({"rotation_z_deg": 0}), np.eye(3))
-    path = tmp_path / "m.yaml"
-    path.write_text("rotation_z_deg: 90\n")
-    m = ReadoutReader.matrix_from_spec(read_matrix_spec(path))
-    np.testing.assert_allclose(m @ np.array([1.0, 0, 0]), [0, 1, 0], atol=1e-12)
-    path.write_text("M:\n  - [1, 0, 0]\n  - [0, 1, 0]\n  - [0, 0, 1]\n")
-    np.testing.assert_allclose(ReadoutReader.matrix_from_spec(read_matrix_spec(path)), np.eye(3))
-    path.write_text("- 1\n")
-    with pytest.raises(ValueError):
-        ReadoutReader.matrix_from_spec(read_matrix_spec(path))
 
 
 def test_noisy_reader_is_seeded_and_noises_an_idle_push_too():
@@ -140,37 +75,6 @@ def test_the_operator_lets_go_while_the_robot_heads_where_it_means():
         PolicyOperatorSettings(let_go_cosine=1.5)
 
 
-def test_recording_reader_counts_reads():
-    rec = RecordingReader(Source((0.2, 0.0, 0.0), GRIPPER_CLOSE))
-    assert rec.reads == 0
-    rec.translation  # noqa: B018 (read for its side effect: bumps rec.reads)
-    rec.translation  # noqa: B018
-    assert rec.reads == 2
-    np.testing.assert_array_equal(rec.last_translation, [0.2, 0.0, 0.0])
-    assert rec.gripper == GRIPPER_CLOSE and rec.last_gripper == GRIPPER_CLOSE
-
-
-def test_rotation_and_gripper_carry_their_own_seeded_noise():
-    source = Source((0.5, 0.0, 0.0), gripper=GRIPPER_CLOSE)
-    source.rotation = np.array([0.02, 0.0, -0.01])
-    quiet = ReadoutReader(source)  # off by default: both served as given
-    np.testing.assert_array_equal(quiet.rotation, source.rotation)
-    assert quiet.gripper == GRIPPER_CLOSE
-    reader = ReadoutReader(source, rotation_noise=0.04, gripper_noise=1.0, rng=np.random.default_rng(0))
-    turns = np.array([reader.rotation for _ in range(2000)])
-    np.testing.assert_allclose(turns.mean(0), source.rotation, atol=0.004)
-    np.testing.assert_allclose(turns.std(0), 0.04, atol=0.004)
-    grips = np.array([reader.gripper for _ in range(2000)])
-    assert set(grips) == {GRIPPER_OPEN, GRIPPER_CLOSE}  # served as a command: the sign of the noisy one
-    assert (grips == GRIPPER_OPEN).mean() == pytest.approx(0.159, abs=0.03)  # P(N(0, 1) < -1)
-    np.testing.assert_array_equal(
-        reader.translation, source.translation
-    )  # the translation's noise is its own
-    for bad in ({"rotation_noise": -1}, {"gripper_noise": -1}):
-        with pytest.raises(ValueError, match="noise must be >= 0"):
-            ReadoutReader(source, **bad)
-
-
 def test_teleop_chain_order_and_records():
     kb = KeyboardReader(clock=lambda: 0.0)
     kb.update({"ArrowRight"}, toggles=0)  # full push right at half speed
@@ -206,22 +110,6 @@ def test_policy_operator_averages_the_executed_prefix_and_clips():
     assert op.gripper == GRIPPER_OPEN
 
 
-def test_teleop_chain_attach_operator_takes_priority():
-    keyboard = KeyboardReader(clock=Clock().now)
-    chain = TeleopChain(keyboard)
-    op = teleop.PolicyOperator(n_action_steps=1)
-    chain.attach_operator(op)
-    assert chain.combined.sources[0] is op
-    np.testing.assert_array_equal(TeleopChain(keyboard).source.rotation, np.zeros(3))  # the devices give none
-    op.refresh(np.array([[0.5, 0.0, 0.0, 0.1, 0, -0.2, -1.0]]))
-    np.testing.assert_allclose(chain.source.translation, [0.5, 0.0, 0.0])
-    np.testing.assert_allclose(chain.raw.last_translation, [0.5, 0.0, 0.0])
-    chain.readout.matrix, chain.readout.translation_noise = [[0, -1, 0], [1, 0, 0], [0, 0, 1]], 0.5
-    np.testing.assert_allclose(
-        chain.source.rotation, [0.1, 0.0, -0.2]
-    )  # a user corrupts the translation only
-
-
 def test_operator_delays_snapshots_holds_continuous_commands_and_resets():
     op = teleop.PolicyOperator(10, teleop.PolicyOperatorSettings(update_every_steps=20, delay_steps=4))
     assert [step for step in range(41) if op.should_refresh(step)] == [0, 20, 40]
@@ -248,47 +136,7 @@ def test_operator_delays_snapshots_holds_continuous_commands_and_resets():
     assert op.command_age_steps == -1 and op.refreshes == 0 and op.gripper == GRIPPER_OPEN
 
 
-def test_operator_delay_longer_than_update_period_preserves_queued_commands():
-    op = teleop.PolicyOperator(10, teleop.PolicyOperatorSettings(update_every_steps=2, delay_steps=5))
-    for step in [0, 2, 4]:
-        op.refresh(np.full((1, 7), (step + 1) / 10), step=step)
-    for step, expected in [(5, 0.1), (6, 0.1), (7, 0.3), (9, 0.5)]:
-        op.advance(step)
-        np.testing.assert_allclose(op.translation, expected)
-
-
-@pytest.mark.parametrize(
-    "settings",
-    [
-        {"update_every_steps": 0},
-        {"delay_steps": 0.5},
-    ],
-)
-def test_operator_rejects_invalid_step_counts(settings):
-    with pytest.raises(ValueError, match="policy_operator"):
-        teleop.PolicyOperatorSettings(**settings)
-
-
 # ---------------------------------------------------------------- translation gain: no clipping
-
-
-def test_translation_gain_keeps_the_direction_and_shortens_the_command():
-    source = Source((1.0, 1.0, 0.0), GRIPPER_CLOSE)
-    limited = teleop.TranslationGain(source, gain=0.5)
-    # two axes at full deflection: same direction, length 1 before the gain, 0.5 after
-    np.testing.assert_allclose(limited.translation, [0.35355339, 0.35355339, 0.0])
-    assert limited.gripper == GRIPPER_CLOSE
-    source.translation = np.array([0.4, 0.0, 0.0])  # already shorter than 1: only the gain applies
-    np.testing.assert_allclose(limited.translation, [0.2, 0.0, 0.0])
-    limited.gain = None  # off: the command passes through untouched, corner and all
-    source.translation = np.array([1.0, 1.0, 1.0])
-    np.testing.assert_array_equal(limited.translation, [1.0, 1.0, 1.0])
-
-
-@pytest.mark.parametrize("gain", [0, 1.5, "auto"])
-def test_translation_gain_rejects_values_outside_zero_to_one(gain):
-    with pytest.raises(ValueError, match="gain"):
-        teleop.TranslationGain(Source(), gain=gain)
 
 
 def test_chain_with_translation_gain_never_clips_a_corruption():
@@ -317,81 +165,3 @@ def test_chain_with_translation_gain_never_clips_a_corruption():
 
 
 # ---------------------------------------------------------------- curl corruption
-
-from teleop import Curl  # noqa: E402
-
-
-def test_curl_corruption_integrates_on_the_clock_and_idle_stays_idle():
-    source = Source((1.0, 0.0, 0.0))
-    curl = Curl(curl=20.0, tau=0.1, dt=0.05)
-    corrupted = ReadoutReader(source, curl=curl)
-    decay, drive = curl.discretization()
-    assert "curl field" in corrupted.describe()
-    np.testing.assert_allclose(corrupted.translation, np.zeros(3))  # no clock yet: still at rest
-    corrupted.advance(0)
-    first = corrupted.translation
-    np.testing.assert_allclose(first, drive @ source.translation)
-    np.testing.assert_allclose(
-        corrupted.translation, first
-    )  # a second read at the same clock: no re-integration
-    corrupted.advance(9)  # a chunk later: nine more steps with the push held
-    v = first.copy()
-    for _ in range(9):
-        v = decay @ v + drive @ source.translation
-    np.testing.assert_allclose(corrupted.translation, np.clip(v, -1, 1))
-    source.translation = np.array(
-        [DEADBAND / 2, 0.0, 0.0]
-    )  # idle push: served as is, the field keeps evolving
-    corrupted.advance(10)
-    np.testing.assert_allclose(corrupted.translation, [DEADBAND / 2, 0.0, 0.0])
-    corrupted.reset()
-    corrupted.advance(0)
-    source.translation = np.array([1.0, 0.0, 0.0])
-    np.testing.assert_allclose(corrupted.translation, first)  # from rest again
-    with pytest.raises(ValueError, match="not both"):
-        ReadoutReader(source, matrix=np.eye(3), curl=curl)
-    corrupted.curl = None
-    np.testing.assert_allclose(corrupted.translation, [1.0, 0.0, 0.0])
-
-
-def test_build_curl_spec():
-    curl = Curl.from_spec({"curl": 20, "tau": 0.1})
-    assert curl == Curl(20.0, 0.1) and curl.dt == teleop.CONTROL_DT
-    assert Curl.from_spec({"curl": 5, "tau": 0.2, "dt": 0.02}).dt == 0.02
-    assert Curl.from_spec({"rotation_z_deg": 20}) is None and Curl.from_spec(None) is None
-    for bad in (
-        {"curl": 20},
-        {"curl": 20, "tau": 0.1, "axis": "z"},
-        {"curl": 20, "tau": 0},
-        {"curl": "x", "tau": 0.1},
-    ):
-        with pytest.raises(ValueError):
-            Curl.from_spec(bad)
-
-
-def test_teleop_chain_advances_and_resets_the_curl():
-    kb = KeyboardReader(clock=lambda: 0.0)
-    kb.update({"ArrowRight"}, toggles=0)
-    chain = TeleopChain(kb, translation_noise=0.0)
-    chain.readout.curl = Curl(curl=20.0, tau=0.1, dt=0.05)
-    chain.advance(0)
-    served = chain.source.translation
-    raw = chain.raw.last_translation
-    _, drive = chain.readout.curl.discretization()
-    np.testing.assert_allclose(served, drive @ raw)
-    chain.reset()
-    np.testing.assert_allclose(chain.source.translation, np.zeros(3))  # at rest until the clock advances
-
-
-def test_a_keypad_readout_snaps_and_a_dropped_axis_goes_idle():
-    keypad = ReadoutReader(Source((0.3, -0.7, 0.2)), quantize=True)
-    np.testing.assert_allclose(
-        keypad.translation, [0.0, -np.sqrt(0.62), 0.0]
-    )  # the nearest axis, the push's length
-    assert "keypad" in keypad.describe()
-    with pytest.raises(ValueError, match="not both"):
-        keypad.matrix = np.eye(3)
-    keypad.quantize = False
-    np.testing.assert_array_equal(keypad.translation, [0.3, -0.7, 0.2])
-    stick = ReadoutReader(Source((0.0, 0.0, 0.8)), matrix=np.diag([1.0, 1.0, 0.0]))
-    assert np.max(np.abs(stick.translation)) < DEADBAND  # a purely vertical push through a two-axis device

@@ -420,6 +420,11 @@ class LiberoEnv(gym.Env):
         a scene."""
         return None if self._scene is None else self._scene.outcome()
 
+    @property
+    def scene(self) -> LiberoScene | None:
+        """The episode's scene with obstacles or shared goals (`LiberoScene`, its live state), None without one."""
+        return self._scene
+
     def step(self, action: np.ndarray) -> tuple[RobotObservation, float, bool, bool, dict[str, Any]]:
         self._ensure_env()
         assert self._env is not None

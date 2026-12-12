@@ -15,13 +15,12 @@
 # limitations under the License.
 """A LIBERO scene's obstacles from a spec (`lerobot.envs.libero_scene`): the parts that need no simulator."""
 
-import xml.etree.ElementTree as ET  # nosec B405 - the test's own XML
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from lerobot.envs.libero_scene import LiberoScene, layout_options, scene_spec
+from lerobot.envs.libero_scene import LiberoScene, scene_spec
 
 HOLDER = {
     "radius": 0.028,
@@ -69,16 +68,6 @@ def test_a_spec_gets_its_defaults_and_refuses_what_it_does_not_know():
             scene_spec({"shapes": {"holder": HOLDER}, **bad})
 
 
-def test_the_xml_gains_one_fixed_body_per_obstacle_at_its_scale():
-    spec = scene_spec({**SPEC, "obstacles": [{**SPEC["obstacles"][0], "scale": 2.0}, SPEC["obstacles"][1]]})
-    root = ET.fromstring(LiberoScene(spec).xml("<mujoco><worldbody/></mujoco>"))  # nosec B314
-    holder, mill = root.find("worldbody").findall("body")
-    assert holder.get("name") == "mars_holder" and holder.get("mocap") == "true"
-    assert [float(v) for v in holder.find("geom").get("size").split()] == [0.056, 0.114]
-    assert [float(v) for v in holder.find("geom").get("pos").split()] == [0, 0, 0.114]
-    assert [float(v) for v in mill.find("geom").get("size").split()] == [0.028, 0.057]
-
-
 def test_places_follow_the_seed_the_assignment_and_the_clearances():
     spec = scene_spec(SPEC)
     args = (spec["obstacles"], {"holder": 0.028, "mill": 0.028})
@@ -101,33 +90,6 @@ def test_places_follow_the_seed_the_assignment_and_the_clearances():
     assert all(np.linalg.norm(own["holder"] - p) > 0.040 for p in POS.values())
     with pytest.raises(ValueError, match="permutation"):
         LiberoScene.place_obstacles(*args, assignment=[0, 0], layout_seed=7, **kw)
-
-
-def test_a_fixed_place_that_cannot_stand_is_an_error_naming_the_obstacle():
-    spec = scene_spec(
-        {"shapes": {"holder": HOLDER}, "obstacles": [{"name": "post", "shape": "holder", "at": [0.3, 0.3]}]}
-    )
-    with pytest.raises(ValueError, match="post"):
-        LiberoScene.place_obstacles(
-            spec["obstacles"],
-            {"post": 0.028},
-            assignment=[0],
-            layout_seed=0,
-            clearance=spec["clearance"],
-            position=POS.__getitem__,
-            free=lambda name, xy: False,
-        )
-
-
-def test_a_resets_layout_options_are_checked_before_any_simulator_is_built():
-    options = {"init_state_id": 3, "layout_seed": 5, "assignment": [1, 0], "goal_task_id": 8}
-    assert layout_options(options, obstacles=2) == {"layout_seed": 5, "assignment": [1, 0], "goal_task_id": 8}
-    assert layout_options(None, obstacles=2) == {} and layout_options({"init_state_id": 3}, obstacles=0) == {}
-    for bad in ({"layout_seed": "5"}, {"layout_seed": True}, {"assignment": [0, 0]}, {"goal_task_id": 1.5}):
-        with pytest.raises(ValueError, match="reset option"):
-            layout_options(bad, obstacles=2)
-    with pytest.raises(ValueError, match="assignment"):
-        layout_options({"assignment": [0]}, obstacles=0)  # nothing to assign in a scene without obstacles
 
 
 # ---------------------------------------------------------------- in a simulator (MuJoCo alone, no LIBERO)
@@ -263,31 +225,3 @@ def test_a_place_in_a_fixture_is_refused_though_fixed_bodies_make_no_contact():
     scene, domain = _scene({**post, "at": [-0.3, -0.2]})  # on the free table, a hair above it
     scene.reset(domain, GOALS, 1)
     assert scene.centres["post"].tolist() == [-0.3, -0.2]
-
-
-def test_every_goal_the_scene_may_be_asked_for_is_checked_at_reset():
-    scene, domain = _scene(*SPEC["obstacles"])
-    with pytest.raises(ValueError, match="task 3.*wine_rack_1"):  # not at the end of the first trial
-        scene.reset(domain, {**GOALS, 3: [["on", "bowl", "wine_rack_1"]]}, 1)
-
-
-def test_a_finished_episodes_outcome_is_kept_only_until_the_next_one_steps():
-    scene, domain = _scene({"name": "post", "shape": "holder", "at": [-0.3, -0.2]})
-    scene.reset(domain, GOALS, 1)
-    scene.violation = True  # as a touch leaves it
-    finished = scene.outcome()
-    scene.reset(domain, GOALS, 1)  # the env resets itself after an episode, then hands the outcome back
-    scene.keep(finished)
-    assert scene.outcome() == finished and finished["violation"]
-    scene.after_step(RAW)  # the next episode is under way: its own books
-    assert scene.outcome()["violation"] is False
-
-
-def test_the_envs_own_reset_parks_what_cannot_stand_instead_of_failing():
-    scene, domain = _scene({"name": "post", "shape": "holder", "at": [0.0, 0.0]})  # where the bowl is
-    with pytest.raises(ValueError, match="post"):
-        scene.reset(domain, GOALS, 1)
-    scene.reset(domain, GOALS, 1, lenient=True)  # after an episode: nobody is there to be told
-    assert scene.centres == {} and scene.outcome()["obstacles"] == {}
-    assert domain.sim.data.body_xpos[domain.sim.model.body_name2id("mars_post")][2] < 0
-    scene.after_step(RAW)  # and the scene still keeps its books

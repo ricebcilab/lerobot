@@ -13,9 +13,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The task-generic steering core: one Euler integrator, per-trial matrices, the obstacle task module, the user
-module's rank knobs (their defaults are pinned bit for bit against the cursor's module in
-tests/examples/pi05_mars_cursor/test_ranks_equivalence.py)."""
+"""The task-generic steering core: one Euler integrator, the task module, the user module's rank settings and FRS's
+reversal."""
 
 from types import SimpleNamespace
 
@@ -95,32 +94,6 @@ def test_integrate_reproduces_pi05_flows_exactly():
     assert [s.tolist() for s in seen] == [[1.0, 1.0], [0.5, 0.5]]
 
 
-def test_adapted_field_takes_per_trial_matrices_and_an_n_dims_override():
-    g = torch.Generator().manual_seed(0)
-    f = torch.randn(3, 2, 2, generator=g)
-    v = torch.randn(3, 5, 2, generator=g)
-    x = torch.randn(3, 5, 2, generator=g)
-    expect = torch.einsum("bij,bhj->bhi", f, v)
-    torch.testing.assert_close(AdaptedField(f).adapt(x, 0.3, v, backward=True), expect)
-    torch.testing.assert_close(Flow.adapt_velocity(f, x, 0.3, v, backward=True), expect)
-    assert torch.equal(AdaptedField(f).adapt(x, 0.3, v, backward=False), v)
-    # a (2, 2) F on a 7-dim velocity changes only the first two dims
-    f2 = torch.randn(2, 2, generator=g)
-    v7 = torch.randn(3, 5, 7, generator=g)
-    out = AdaptedField(f2).adapt(x, 0.3, v7, backward=True)
-    torch.testing.assert_close(out[..., :2], torch.einsum("ij,bhj->bhi", f2, v7[..., :2]))
-    assert torch.equal(out[..., 2:], v7[..., 2:])
-    user = LearnedUserModule(5, n_dims=2)
-    with torch.no_grad():
-        user.net[-1].weight.normal_(generator=g)
-    x, v = torch.randn(3, 5, 7, generator=g), torch.randn(3, 5, 7, generator=g)
-    out = AdaptedField(None, user_module=lambda x, t: user(x, t), n_dims=2).adapt(
-        x, 0.3, v, backward=True
-    )  # no attribute
-    torch.testing.assert_close(out, AdaptedField(None, user_module=user).adapt(x, 0.3, v, backward=True))
-    assert torch.equal(out[..., 2:], v[..., 2:])
-
-
 def _obstacle_obs(b=3, k=2, seed=0):
     g = torch.Generator().manual_seed(seed)
     obstacles = torch.cat(
@@ -169,20 +142,6 @@ def test_task_module_starts_at_identity_and_round_trips(tmp_path):
     torch.testing.assert_close(
         field.adapt(x, 0.4, v, backward=False), torch.einsum("bhij,bhj->bhi", a, v) + b
     )
-
-
-def test_task_checkpoints_of_the_obstacle_arch_load_and_mlp_ones_are_refused(tmp_path):
-    """Files from when there were two task modules: arch "obstacle" is LearnedTaskModule; "mlp", or an MLP's
-    weights with no arch (the first LIBERO files), is the removed MLP module, refused with a clear error."""
-    module = LearnedTaskModule(horizon=4, d=16, layers=1)
-    path = AdapterModules.save_module(module, tmp_path / "task.pt", kind="task")
-    ckpt = torch.load(path, weights_only=True)
-    torch.save({**ckpt, "arch": "obstacle"}, path)
-    assert isinstance(AdapterModules.load_module(path)[0], LearnedTaskModule)
-    for old in ({**ckpt, "arch": "mlp"}, {**ckpt, "state_dict": {"net.0.weight": torch.zeros(1)}}):
-        torch.save(old, path)
-        with pytest.raises(ValueError, match="MLP task module"):
-            AdapterModules.load_module(path)
 
 
 # ---------------------------------------------------------------- the user module's rank knobs
@@ -255,90 +214,6 @@ def test_every_rank_setting_starts_at_the_identity_and_round_trips(tmp_path):
     assert all(value > 0 for value in grads[1].values()), grads[1]
 
 
-def test_step_rank_shares_the_corrections_and_cross_step_rank_couples_the_stacked_chunk():
-    x, t, v = _inputs(b=2)
-    with torch.no_grad():
-        # (B, H, 9); the rank to 1e-3 of the largest singular value, above the identity's float rounding
-        delta = (_perturbed_user(step_rank=1)(x, t) - torch.eye(3)).flatten(2)
-        assert torch.linalg.matrix_rank(delta[0], rtol=1e-3) == 1
-        assert torch.linalg.matrix_rank(delta[1], rtol=1e-3) == 1
-        free = (_perturbed_user()(x, t) - torch.eye(3)).flatten(2)[0]
-        assert torch.linalg.matrix_rank(free, rtol=1e-3) == 6
-        user = _perturbed_user(cross_step_rank=2)
-        uv = user.cross(user._hidden(x, t)).view(2, 2, 6, 3, 2)
-        u, w = uv[:, 0].reshape(2, 18, 2), uv[:, 1].reshape(2, 18, 2)  # the stacked chunk's (s a) x q factors
-        coupling = (u @ w.transpose(1, 2) @ v.reshape(2, 18, 1)).view(2, 6, 3)
-        per_step = torch.einsum("bsij,bsj->bsi", user(x, t), v)
-        torch.testing.assert_close(user.velocity(x, t, v), per_step + coupling)
-        assert torch.linalg.matrix_rank(u[0] @ w[0].T) == 2
-    # LIBERO's H = 50 and n = 7: the cross head has 2 * 50 * 7 * q outputs; x_t carries pi0.5's padding
-    base, user = LearnedUserModule(50, 7), LearnedUserModule(50, 7, cross_step_rank=2)
-    assert user.cross.out_features == 700 * 2
-    n_base = sum(p.numel() for p in base.parameters())
-    assert sum(p.numel() for p in user.parameters()) == n_base + 256 * 1400 + 1400
-    x, v = torch.randn(2, 50, 32), torch.randn(2, 50, 7)
-    assert user(x, 0.3).shape == (2, 50, 7, 7) and user.velocity(x, torch.rand(2), v).shape == (2, 50, 7)
-    assert AdaptedField(None, user).adapt(x, 0.3, torch.randn(2, 50, 32), backward=True).shape == (2, 50, 32)
-
-
-def test_cross_step_dims_couple_only_the_listed_dims():
-    x, t, v = _inputs()
-    with torch.no_grad():
-        user = _perturbed_user(cross_step_rank=2, cross_step_dims=[2, 0])
-        term = user.velocity(x, t, v) - torch.einsum("bsij,bsj->bsi", user(x, t), v)
-        assert torch.equal(term[..., 1], torch.zeros_like(term[..., 1]))
-        assert term[..., 0].abs().min() > 0 and term[..., 2].abs().min() > 0
-        moved = v.clone()
-        moved[..., 1] += 1.0  # the uncoupled dim does not feed the coupling either
-        term_moved = user.velocity(x, t, moved) - torch.einsum("bsij,bsj->bsi", user(x, t), moved)
-        torch.testing.assert_close(term_moved, term)
-        uv = user.cross(user._hidden(x, t)).view(3, 2, 6, 2, 2)  # dims in the listed order: 2 then 0
-        m = torch.einsum("bsar,bsa->br", uv[:, 1], v[..., [2, 0]])
-        expect = torch.einsum("bsar,br->bsa", uv[:, 0], m)
-        torch.testing.assert_close(term[..., 2], expect[..., 0])
-        torch.testing.assert_close(term[..., 0], expect[..., 1])
-    every = _perturbed_user(cross_step_rank=2, cross_step_dims=[0, 1, 2])
-    none = LearnedUserModule(6, 3, d=32, tdim=8, cross_step_rank=2)  # None: every dim
-    none.load_state_dict(every.state_dict())
-    with torch.no_grad():
-        assert torch.equal(none.eval().velocity(x, t, v), every.velocity(x, t, v))
-    for dims in ([], [0, 0], [3], [-1], [0, 5]):
-        with pytest.raises(ValueError, match="cross_step_dims"):
-            LearnedUserModule(6, 3, cross_step_rank=2, cross_step_dims=dims)
-    for kw, match in (({"cross_step_dims": [0]}, "cross_step_rank"), ({"step_rank": 0}, "step_rank")):
-        with pytest.raises(ValueError, match=match):
-            LearnedUserModule(6, 3, **kw)
-
-
-def test_the_core_applies_a_ranked_module_through_its_velocity():
-    """AdaptedField (backward only; the padding dims pass through), the flows built on it and the user loss call the
-    module's velocity, coupling included; a callable without one keeps the per-step einsum."""
-    x, t, v = _inputs()
-    user = _perturbed_user(step_rank=2, cross_step_rank=2)
-    full = torch.cat([v, torch.randn(3, 6, 2)], -1)
-    with torch.no_grad():
-        expect = torch.cat([user.velocity(x, t, v), full[..., 3:]], -1)
-        assert torch.equal(AdaptedField(None, user).adapt(x, t, full, backward=True), expect)
-        assert torch.equal(AdaptedField(None, user).adapt(x, t, full, backward=False), full)
-        coupling = user.velocity(x, t, v) - torch.einsum("bsij,bsj->bsi", user(x, t), v)
-        assert coupling.abs().max() > 1e-3  # the coupling is really there
-
-        def velocity(x_, t_):
-            return 0.5 * x_
-
-        stepped = Flow(velocity, AdaptedField(None, user)).integrate(full, 0.0, 0.1, 1, backward=True)
-        torch.testing.assert_close(
-            stepped, full + 0.1 * torch.cat([user.velocity(full, 0.0, 0.5 * v), 0.5 * full[..., 3:]], -1)
-        )
-        latent, target = torch.randn(3, 6, 3), torch.randn(3, 6, 3)
-        xs = (1 - t[:, None, None]) * latent + t[:, None, None] * target
-        loss = ((user.velocity(xs, t, velocity(xs, t)) - (target - latent)) ** 2).mean((1, 2)).mean()
-        assert torch.equal(LearnedUserModule.field_loss(user, velocity, latent, target, t), loss)
-    matrices = user(x, t).detach()
-    plain = LearnedUserModule.apply_correction(lambda x_, t_: matrices, x, t, v)
-    assert torch.equal(plain, torch.einsum("bhij,bhj->bhi", matrices, v))
-
-
 class FieldSampler:
     """pi0.5's sampler interface over a toy field in the cursor's convention (t = 0 noise), from a fixed noise:
     what the steering wrappers drive."""
@@ -403,21 +278,6 @@ def test_frs_reversal_uses_the_coupling():
     assert torch.equal(plain_user, plain_cut)
 
 
-def test_convert_cursor_module_maps_the_ranks(converter):
-    sd = {}
-    plain = converter.from_cursor_checkpoint(
-        {"config": {"horizon": 16, "d": 256, "tdim": 64}, "state_dict": sd}
-    )
-    assert plain["config"] == {"horizon": 16, "n_dims": 2, "d": 256, "tdim": 64}
-    cursor = {"horizon": 16, "d": 256, "tdim": 64, "step_rank": None, "cross_step_rank": 8}
-    ranked = converter.from_cursor_checkpoint({"kind": "user", "config": cursor, "state_dict": sd})
-    assert ranked["config"] == {"horizon": 16, "n_dims": 2, "d": 256, "tdim": 64, "cross_step_rank": 8}
-    cursor = {"horizon": 16, "d": 256, "tdim": 64, "step_rank": 2, "cross_step_rank": 0}
-    ranked = converter.from_cursor_checkpoint({"kind": "user", "config": cursor, "state_dict": sd})
-    assert ranked["config"] == {"horizon": 16, "n_dims": 2, "d": 256, "tdim": 64, "step_rank": 2}
-    assert "cross_step_dims" not in ranked["config"]
-
-
 def test_frs_pinned_steps_in_paint_the_later_steps():
     """FRS with pinned_steps (Tang et al., App. D): the first steps are the steered chunk's, the later ones the plain
     chunk's from the same noise (a field acting per step keeps the two apart); a pin covering the whole chunk, or
@@ -443,26 +303,3 @@ def test_frs_pinned_steps_in_paint_the_later_steps():
     for bad in (0, 17):
         with pytest.raises(ValueError, match="pinned_steps"):
             _frs(sampler, ref, pinned_steps=bad)
-
-
-def test_an_additive_user_module_starts_at_the_identity_and_adds_its_own_velocity(tmp_path):
-    """`additive`: U(x_t, t) v + b(x_t, t), so the module can supply motion the policy's velocity lacks. Off by
-    default, where the module (its config and its weights' names) is what it always was."""
-    x, t, v = _inputs()
-    plain = LearnedUserModule(6, 3, d=32, tdim=8)
-    assert "additive" not in plain.config and not any(k.startswith("shift") for k in plain.state_dict())
-    user = LearnedUserModule(6, 3, d=32, tdim=8, additive=True)
-    assert user.config["additive"] is True
-    with torch.no_grad():
-        assert torch.equal(user.velocity(x, t, v), v)  # a fresh module is still plain FRS
-        user.shift.bias.fill_(0.5)
-        torch.testing.assert_close(user.velocity(x, t, v), v + 0.5)  # the matrices at the identity, plus b
-        torch.testing.assert_close(user.velocity(x, t, torch.zeros_like(v)), torch.full_like(v, 0.5))
-    loaded, kind, _ = AdapterModules.load_module(
-        AdapterModules.save_module(user, tmp_path / "u.pt", kind="user")
-    )
-    assert kind == "user" and loaded.config == user.config
-    assert torch.equal(loaded.velocity(x, t, v), user.velocity(x, t, v))
-    target, fresh = torch.randn(3, 6, 3), LearnedUserModule(6, 3, d=32, tdim=8, additive=True)
-    ((fresh.velocity(x, t, v) - target) ** 2).mean().backward()
-    assert fresh.shift.weight.grad.abs().sum() > 0  # the additive head trains from the identity

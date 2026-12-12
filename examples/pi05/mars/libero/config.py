@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 import yaml
+from demonstrator import CarrySettings
 from teleop import (
     Curl,
     PolicyOperatorSettings,
@@ -89,6 +90,9 @@ class SessionSettings:
     output_dir: Path = Path("examples/pi05/mars/results/libero_study/interactive")
     operator: str = "human"
     policy_operator: PolicyOperatorSettings = field(default_factory=PolicyOperatorSettings)
+    # the route around the obstacle on the bowl's way (demonstrator.py): the synthetic operator pushes along it
+    # while it carries the bowl, the demonstrator drives along it (None: the operator means the plan throughout)
+    carry: CarrySettings | None = None
     control: ControlSettings = field(default_factory=ControlSettings)
 
 
@@ -108,6 +112,7 @@ class ExperimentSettings:
     trials: Path | None = None  # a JSON list of trials (TrialSpec's fields) run in place of a drawn schedule
     held_out: Path | None = None  # a trial list whose initial states a drawn schedule may not start from
     demo_prompt: str = "{task}"  # the instruction a trial recorded as a demonstration is trained under
+    demonstrator: bool = False  # pi0.5 and a scripted carry along `carry:`'s route by phase (demonstrator.py)
 
 
 # YAML key -> flat settings name. The `control:` and `policy_operator:` blocks mirror
@@ -168,6 +173,8 @@ EXPERIMENT_SCHEMA = {
     "policy": _POLICY_SCHEMA,
     "control": _CONTROL_SCHEMA,
     "server": {"port": "port", "headless": "headless"},
+    "carry": "carry",  # a leaf: demonstrator.py's settings, checked there
+    "demonstrator": "demonstrator",
 }
 
 
@@ -399,9 +406,12 @@ def build_control(flat: dict, where: str) -> ControlSettings:
 
 def _session_from_flat(flat: dict, where: str) -> SessionSettings:
     session = SessionSettings(
-        **_fields_from_flat(SessionSettings, flat, exclude=("output_dir", "policy_operator", "control")),
+        **_fields_from_flat(
+            SessionSettings, flat, exclude=("output_dir", "policy_operator", "carry", "control")
+        ),
         output_dir=Path(flat.get("output_dir", SessionSettings.output_dir)),
         policy_operator=PolicyOperatorSettings(**_fields_from_flat(PolicyOperatorSettings, flat)),
+        carry=CarrySettings.from_spec(flat.get("carry"), where),
         control=build_control(flat, where),
     )
     if not isinstance(session.n_action_steps, int) or session.n_action_steps < 1:
@@ -413,6 +423,8 @@ def _session_from_flat(flat: dict, where: str) -> SessionSettings:
         _fail(where, f"operator must be one of {', '.join(OPERATORS)}, got {session.operator!r}")
     if session.operator != "policy" and session.policy_operator != PolicyOperatorSettings():
         _fail(where, "policy_operator settings require operator=policy")
+    if session.operator != "policy" and session.carry is not None:
+        _fail(where, "carry: the route the synthetic operator pushes along requires operator=policy")
     if not isinstance(session.headless, bool):
         _fail(where, f"server.headless must be true or false, got {session.headless!r}")
     if session.headless and session.operator != "policy":
@@ -505,12 +517,26 @@ def load_experiment_settings(
         name=path.stem,
         session=_session_from_flat(flat, where),
         **_fields_from_flat(
-            ExperimentSettings, flat, exclude=("name", "session", "output_dir", "trials", "held_out")
+            ExperimentSettings,
+            flat,
+            exclude=("name", "session", "output_dir", "trials", "held_out"),
         ),
         output_dir=Path(flat.get("output_dir", ExperimentSettings.output_dir)),
         trials=_trials_file(flat.get("trials"), where, "trials"),
         held_out=_trials_file(flat.get("held_out"), where, "held_out"),
     )
+    if not isinstance(settings.demonstrator, bool):
+        _fail(where, f"demonstrator must be true or false, got {settings.demonstrator!r}")
+    if settings.demonstrator and settings.session.carry is None:
+        _fail(where, "demonstrator: carries along the route of a `carry:` block, and there is none")
+    if settings.demonstrator and (
+        settings.session.control.mode != "policy" or settings.prompt != PROMPT_FROM_TASK
+    ):
+        _fail(
+            where,
+            "demonstrator: runs in control.mode policy with prompt `task` (both of its pi0.5 phases are told the "
+            f"task), got mode {settings.session.control.mode!r} and prompt {settings.prompt!r}",
+        )
     # A trial list runs whole: only a count given on the command line (--n-trials, --set) takes its first trials.
     # A file's own n_trials (base.yaml's default among them) would cut a fixed study short without a word.
     asked = overrides.get("n_trials") is not None or any(
