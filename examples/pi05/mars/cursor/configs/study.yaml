@@ -1,0 +1,50 @@
+# The cursor user study: a visit plays one cell of the grid (configs/grid.yaml; --task and --user pick it), with four of
+# the grid's arms as the grid builds them, its condition (condition_goal_free.yaml: goal-free layouts, noise 0.8 at
+# every read), the user's corruption and module, the task's obstacle and time limit (4.0 s on T1-T3, 6.0 s on T4-T5)
+# and seed 0's checkpoints:
+#   teleop                   direct control
+#   flow_control, frs        the grid's ft_flow_control and ft_frs: Flow Control and FRS as their papers define them on
+#                            the task's fine-tune of the base (on T1 the base itself, goal_free/base_v2)
+#   mars                     the grid's mars: the base with the task's module and the user's module
+# cells.settings are seed 0's tuning of the grid with the simulated expert (results/cursor_goal_free/cursor_sim/sweeps/
+# grid_s0/settings.yaml, 2026-12-13), under the study's arm names; the grid is the study's tuning.
+#
+#   python run_experiment.py --protocol study --task T4 --user U1 --participant p1               # a person on the SpaceMouse
+#   python run_experiment.py --protocol study --task T4 --user U1 --participant p1 --resume      # continue after a stop
+#   python run_experiment.py --protocol study --task T4 --user U1 --participant sim              # the expert agent, same protocol
+#   python run_experiment.py --protocol study --task T4 --user U1 --participant p1 --prepare     # the visit's scene tokens, ahead
+#
+# Every arm sees the same 40 layouts, in a different order per block; the block order is a balanced Latin square row
+# by participant number, visit and task. The condition is hidden, and the window shows the cursor, the targets and
+# the obstacles, the goal marked, and nothing of the command or the plan (display.cues: false). A visit's records go to
+# results/cursor_study/<participant>/study_<task>_<user>_s<visit>/.
+name: study
+study: study
+cells:
+  grid: grid.yaml
+  methods: {teleop: teleop, flow_control: ft_flow_control, frs: ft_frs, mars: mars}
+  settings:
+    U1xT1|0.8: {flow_control: {tau: 16}, frs: {pinned_steps: 4}, mars: {n_reverse_steps: 5, pinned_steps: 16}}
+    U2xT1|0.8: {flow_control: {tau: 12}, frs: {pinned_steps: 8}, mars: {n_reverse_steps: 4, pinned_steps: 16}}
+    U3xT1|0.8: {flow_control: {tau: 14}, frs: {pinned_steps: 4}, mars: {n_reverse_steps: 5, pinned_steps: 16}}
+    U4xT1|0.8: {flow_control: {tau: 12}, frs: {pinned_steps: 4}, mars: {n_reverse_steps: 4, pinned_steps: 16}}
+    U1xT2|0.8: {flow_control: {tau: 16}, frs: {pinned_steps: 2}, mars: {n_reverse_steps: 5, pinned_steps: 16}}
+    U2xT2|0.8: {flow_control: {tau: 14}, frs: {pinned_steps: 4}, mars: {n_reverse_steps: 5, pinned_steps: 16}}
+    U3xT2|0.8: {flow_control: {tau: 12}, frs: {pinned_steps: 2}, mars: {n_reverse_steps: 4, pinned_steps: 16}}
+    U4xT2|0.8: {flow_control: {tau: 16}, frs: {pinned_steps: 4}, mars: {n_reverse_steps: 4, pinned_steps: 16}}
+    U1xT3|0.8: {flow_control: {tau: 8}, frs: {pinned_steps: 8}, mars: {n_reverse_steps: 5, pinned_steps: 16}}
+    U2xT3|0.8: {flow_control: {tau: 16}, frs: {pinned_steps: 4}, mars: {n_reverse_steps: 4, pinned_steps: 16}}
+    U3xT3|0.8: {flow_control: {tau: 4}, frs: {pinned_steps: 4}, mars: {n_reverse_steps: 7, pinned_steps: 16}}
+    U4xT3|0.8: {flow_control: {tau: 12}, frs: {pinned_steps: 4}, mars: {n_reverse_steps: 6, pinned_steps: 16}}
+    U1xT4|0.8: {flow_control: {tau: 10}, frs: {pinned_steps: 2}, mars: {n_reverse_steps: 5, pinned_steps: 16}}
+    U2xT4|0.8: {flow_control: {tau: 14}, frs: {pinned_steps: 4}, mars: {n_reverse_steps: 4, pinned_steps: 16}}
+    U3xT4|0.8: {flow_control: {tau: 10}, frs: {pinned_steps: 4}, mars: {n_reverse_steps: 7, pinned_steps: 16}}
+    U4xT4|0.8: {flow_control: {tau: 16}, frs: {pinned_steps: 2}, mars: {n_reverse_steps: 4, pinned_steps: 8}}
+    U1xT5|0.8: {flow_control: {tau: 4}, frs: {pinned_steps: 16}, mars: {n_reverse_steps: 4, pinned_steps: 16}}
+    U2xT5|0.8: {flow_control: {tau: 6}, frs: {pinned_steps: 16}, mars: {n_reverse_steps: 5, pinned_steps: 16}}
+    U3xT5|0.8: {flow_control: {tau: 4}, frs: {pinned_steps: 8}, mars: {n_reverse_steps: 1, pinned_steps: 8}}
+    U4xT5|0.8: {flow_control: {tau: 2}, frs: {pinned_steps: 16}, mars: {n_reverse_steps: 5, pinned_steps: 16}}
+blocks: {trials: 40, practice: 5, order: latin_square}
+trial: {ready_s: 0.3, feedback_s: 0.6}
+expert: {lag: 0, slow_radius: 0.15}
+display: {blind: true, cues: false}

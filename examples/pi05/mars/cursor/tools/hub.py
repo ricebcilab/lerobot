@@ -7,15 +7,13 @@ the grid use, listed in hub_manifest.yaml.
     uv run --extra mars python examples/pi05/mars/cursor/tools/hub.py upload                    # maintainers: create the repo, upload
 
 The manifest is rebuilt from the configs, never edited by hand:
-- study: every method of the study protocols (configs/study_T<t>_U<k>.yaml) in every cell: the
-  policies (frozen and fine-tuned per task), the four users' modules and the vision task modules, so the protocols
-  play and tune after a download;
-- grid: every method of the grid's sweep (configs/grid.yaml, Figure 2b's) in every cell: the frozen and the
-  fine-tuned policies, the seed-0 user modules and vision task
-  modules (adapters/cursor_sim/), and the user modules calibrated on the fine-tuned policies;
-- grid_seeds: the grid's training seeds 1-4, derived from each seed-0 module of the grid group by putting _s<k> in
-  place of its _s0 (cursor_sim/user_rot60_expert_n100_s0_on_wall_gap_ft_n300 -> ..._s3_on_wall_gap_ft_n300); the
-  policies stay one seed.
+- study: every method of the study (configs/study.yaml, the grid's cells) in every cell: the base and the
+  task's fine-tune, the four users' modules and the task modules, so a visit plays after a download;
+- grid: every method of the grid's sweep (configs/grid.yaml, Figure 2b's) in every cell: the base, the fine-tunes,
+  the seed-0 user and task modules, and the user modules refitted on the fine-tunes;
+- grid_seeds: the grid's training seeds 1-4, derived from each seed-0 checkpoint of the grid group by putting _s<k>
+  in place of its _s0 (goal_free/user_rot60_n100_s0_on_ft_ring_target_n300 -> ..._s3_on_ft_ring_target_n300,
+  goal_free/ft_disc_n300_s0 -> goal_free/ft_disc_n300_s3); the base has one.
 All five seeds' modules sit side by side in adapters/cursor_sim/, every one named with its seed right after its demonstration
 count (_n100 / _n300).
 
@@ -86,9 +84,13 @@ def manifest_folders():
         sweep = run_sweep.load_sweep(path)
         return arm_folders(run_sweep.method_arm(sweep, m, level) for m in sweep["methods"] for level in sweep["grid"]["levels"])
 
-    study = set().union(*(sweep_folders(p) for p in sorted(CONFIGS.glob("study_*.yaml"))))  # a protocol's cells are a sweep
     grid = sweep_folders("grid")
-    seeds = {f"adapters/{seed_name(f.split('/', 1)[1], k)}" for f in grid if f.startswith("adapters/") for k in SEEDS}
+    cells = yaml.safe_load((CONFIGS / "study.yaml").read_text())["cells"]  # the study plays the grid's cells
+    study = set().union(*(arm_folders(run_sweep.method_arm(run_sweep.load_sweep(cells["grid"]), m, level)
+                                      for m in cells["methods"].values())
+                          for level in run_sweep.load_sweep(cells["grid"])["grid"]["levels"]))
+    seeded = [f.split("/", 1) for f in grid if run_sweep.with_module_seed(f.split("/", 1)[1], 1) != f.split("/", 1)[1]]
+    seeds = {f"{kind}/{seed_name(name, k)}" for kind, name in seeded for k in SEEDS}
     return {"study": sorted(study), "grid": sorted(grid), "grid_seeds": sorted(seeds)}
 
 

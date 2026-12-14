@@ -2,9 +2,7 @@
 
 import pytest
 import run_experiment
-import yaml
 from cursor_sa import config, session
-from cursor_sa.steering import to_action
 
 DISC = {"kind": "disc", "radius": 0.08, "along": 0.5}
 CELLS = """
@@ -57,54 +55,51 @@ calibration: {reaches: 6, practice: 1, steps: 3}
 """
 
 
-def test_shipped_study_protocols_resolve():
-    """study_T<t>_U<k>.yaml, each grid user on each task: the arms at their tuned settings under the grid's condition,
-    noise 1.0, the condition hidden and no cues; on the obstacle tasks flow control and FRS play the task's fine-tuned
-    policy and MARS adds its task module. A task's four protocols differ only in their user and its settings, and a
-    user is the same readout and module on every task."""
+def test_the_study_plays_the_grids_cells():
+    """configs/study.yaml: a visit (--task, --user) plays that cell of the grid (configs/grid.yaml), four of its arms
+    as the grid builds them (its condition, the user, the task, the noise, the time limit and the checkpoints) at the
+    study's settings, the condition hidden and no cues; a visit that names no cell is refused."""
+    import json
+
+    import numpy as np
     import run_sweep
 
-    ic_gain = None
-    files = {}
+    def text(arm):
+        return json.dumps(arm, sort_keys=True, default=lambda v: np.asarray(v).tolist())
+
+    grid = run_sweep.load_sweep("grid")
+    methods = {"teleop": "teleop", "flow_control": "ft_flow_control", "frs": "ft_frs", "mars": "mars"}
     for t in TASKS:
         for u in USERS:
-            name = f"study_{t}_{u}"
-            protocol = config.load_protocol(f"{name}.yaml")
-            assert (protocol["name"], protocol["study"]) == (name, "study")  # results/cursor_study/
+            protocol = config.load_protocol("study.yaml", task=t, user=u)
+            assert (protocol["name"], protocol["study"]) == (
+                f"study_{t}_{u}",
+                "study",
+            )  # results/cursor_study/
             assert protocol["display"] == {"blind": True, "cues": False}
-            sweep = run_sweep.load_sweep(name)  # run_sweep.py --sweep <protocol>
-            assert (sweep["grid"]["users"], sweep["grid"]["tasks"]) == ([u], [t])
             arms, user, task = run_experiment.protocol_arms(protocol)
-            assert (user, task, list(arms)) == (u, t, ["teleop", "flow_control", "frs", "mars"])
-            assert {arm["input_noise"] for arm in arms.values()} == {1.0}
-            assert (
-                arms["flow_control"]["lambda"] == 1 and arms["frs"]["n_reverse_steps"] is None
-            )  # as their papers define them
-            assert (arms["mars"]["learned_adapter"]["task"] is None) == (t == "T1")
-            assert (arms["frs"]["model"] == "flow_goaldrop") == (t == "T1") and arms["mars"][
-                "model"
-            ] == "flow_goaldrop"
-            if (
-                ic_gain is None
-            ):  # a full push, in action units, at the speed the recorded protocols were tuned at
-                policy = session.load_checkpoints({"a": arms["teleop"]}, "cpu")[0]["flow_goaldrop"]
-                ic_gain = float(
-                    to_action(1.0, policy, max_speed=1.2)
-                )  # retuned on the goal-free base in part 2
-            assert arms["flow_control"]["ic_gain"] == pytest.approx(ic_gain, abs=1e-4)
-            files[t, u] = yaml.safe_load((config.CONFIG_DIR / f"{name}.yaml").read_text())
+            assert (user, task, list(arms)) == (u, t, list(methods))
+            settings = protocol["cells"]["settings"][f"{u}x{t}|0.8"]
+            for m, g in methods.items():
+                arm = run_sweep.method_arm(grid, g, f"{u}x{t}")
+                if run_sweep.is_tuned(arm):
+                    arm = run_sweep.with_setting(arm, settings[m])
+                assert text(arms[m]) == text({**arm, "input_noise": 0.8}), (t, u, m)
+    with pytest.raises(ValueError, match="--task and --user"):
+        config.load_protocol("study.yaml")
 
-    def shared(p):  # all of a protocol but its name, its user and that user's settings
-        cells = {k: v for k, v in p["cells"].items() if k != "settings"}
-        return {**p, "name": None, "cells": {**cells, "grid": {**cells["grid"], "users": None}}}
 
-    for t in TASKS:
-        assert all(shared(files[t, u]) == shared(files[t, USERS[0]]) for u in USERS), t
-    for u in USERS:
-        assert all(
-            files[t, u]["cells"]["grid"]["users"] == files[TASKS[0], u]["cells"]["grid"]["users"]
-            for t in TASKS
-        ), u
+def test_a_visit_names_its_cell_of_the_study(capsys):
+    """run_experiment.py --protocol study --task T4 --user U1 plays configs/study.yaml's cell U1xT4 (records under
+    study_T4_U1); without both, the visit is refused."""
+    args = run_experiment.parse_args(
+        ["--protocol", "study", "--task", "T4", "--user", "U1", "--participant", "sim"]
+    )
+    assert args.protocol == "study.yaml"
+    assert config.load_protocol(args.protocol, task=args.task, user=args.user)["name"] == "study_T4_U1"
+    with pytest.raises(SystemExit):
+        run_experiment.parse_args(["--protocol", "study", "--task", "T4", "--participant", "sim"])
+    assert "--task and --user" in capsys.readouterr().err
 
 
 VISIT = """

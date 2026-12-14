@@ -3,9 +3,9 @@
 An **arm** is one control condition (configs/<arm>.yaml): the policy, the control
 mode and its depth, the readout (corruption, noise) and the task. An arm
 file says `extends: base.yaml` (or another arm) and overrides only what it
-changes. A **protocol** (configs/study_T<t>_U<k>.yaml) names what a
-participant plays, as a cell of a sweep's grid, and how: trials and practice per
-block, block order, trial timing. Unknown or
+changes. A **protocol** (configs/study.yaml) names what a participant plays, a
+cell of a sweep's grid (the study's are the grid's, configs/grid.yaml), and how:
+trials and practice per block, block order, trial timing. Unknown or
 missing keys are errors, so a typo cannot silently do nothing. Spec values
 (corruption, reversal_adapter) are replaced whole, never merged.
 """
@@ -176,14 +176,43 @@ def adapter_names(arm):
 # ---------------------------------------------------------------- protocols
 
 
-def load_protocol(path):
+def grid_cell(path, cells, task, user):
+    """A protocol's cells that name a grid (`grid: <sweep config>`, `methods: {arm: <the grid's method>}`, settings) as
+    the sweep of that grid's one cell, `user` on `task`: the grid's base arm, tuning, trials and seed, its user and
+    task, its noise, and the named methods under the protocol's names."""
+    if task is None or user is None:
+        raise ValueError(f"{path}: its cells are the grid {cells['grid']}'s: pass --task and --user for one of them")
+    grid = yaml.safe_load(resolve(cells["grid"]).read_text())
+    users, tasks = grid["grid"]["users"], grid["grid"]["tasks"]
+    if user not in users or task not in tasks:
+        raise ValueError(f"{path}: {cells['grid']} has users {list(users)} and tasks {list(tasks)}, not {user} on {task}")
+    methods = cells.get("methods")
+    if not isinstance(methods, dict) or not set(methods.values()) <= set(grid["methods"]):
+        raise ValueError(f"{path}: cells.methods maps each arm to one of {cells['grid']}'s methods "
+                         f"{list(grid['methods'])}, got {methods!r}")
+
+    def one_cell(spec):  # a value given per task or per user (every one of the grid's), at this cell's
+        if isinstance(spec, dict):
+            if set(spec) in (set(tasks), set(users)):
+                return one_cell({k: v for k, v in spec.items() if k in (task, user)})
+            return {k: one_cell(v) for k, v in spec.items()}
+        return spec
+
+    return dict(arm=grid["arm"], methods={m: one_cell(grid["methods"][g]) for m, g in methods.items()},
+                tune=grid.get("tune") or {},
+                grid=dict(users={user: users[user]}, tasks={task: tasks[task]}, noises=grid["grid"]["noises"]),
+                trials=grid["trials"], seed=grid["seed"], settings=cells.get("settings"))
+
+
+def load_protocol(path, task=None, user=None):
     """A protocol {name, study, cells, blocks, trial, expert, display, calibration}. `study` names the folder under results/ its runs
-    go to (results/cursor_<study>/<participant>/<name>_s<visit>/; by default the name), so protocols of one study
-    (study_T1_U1 ... study_T5_U4) share it. `cells` says what a participant plays: a sweep of its own in a sweep
-    config's form (run_sweep.py), its users x tasks grid one user on one task (`run_experiment.protocol_arms`), the
-    methods in the order given; beside it settings, the tuned setting per method ('<user>x<task>|<noise>' -> method ->
-    {knob: value}, as run_sweep.py's settings.yaml for this protocol gives them). The sweep's keys are checked where it
-    is built (run_sweep.load_sweep). `calibration`
+    go to (results/cursor_<study>/<participant>/<name>_s<visit>/; by default the name), so a study's visits share it.
+    `cells` says what a participant plays: a sweep of its own in a sweep config's form (run_sweep.py), its users x
+    tasks grid one user on one task (`run_experiment.protocol_arms`), the methods in the order given; or a grid's cell,
+    `grid: <sweep config>` with `methods` naming the grid's method each arm plays (`grid_cell`: `task` and `user` pick
+    the cell, and the protocol's name becomes <name>_<task>_<user>); beside either, settings, the tuned setting per
+    method ('<user>x<task>|<noise>' -> method -> {knob: value}, as run_sweep.py's settings.yaml gives them). The
+    sweep's keys are checked where it is built (run_sweep.load_sweep). `calibration`
     sizes a visit's own user module (run_experiment.py --calibrate): the reaches the cursor plays by itself, the
     practice ones before them, the training steps, and `slow`, the frames each recorded step is played over."""
     path = resolve(path)
@@ -194,13 +223,17 @@ def load_protocol(path):
     study = str(data.get("study") or data.get("name", path.stem))
     if not study or "/" in study or study.startswith("."):
         raise ValueError(f"{path}: study names the folder results/cursor_<study>/ its runs go to, one name; got {study!r}")
-    cells = data.get("cells")
+    cells, name = data.get("cells"), data.get("name", path.stem)
+    if isinstance(cells, dict) and isinstance(cells.get("grid"), str):
+        cells, name = grid_cell(path, cells, task, user), f"{name}_{task}_{user}"
+    elif task is not None or user is not None:
+        raise ValueError(f"{path}: its cells are its own; --task and --user pick a cell of a protocol that names a grid")
     if not isinstance(cells, dict) or set(CELLS_KEYS) - set(cells) or not isinstance(cells.get("methods"), dict):
         raise ValueError(f"{path}: cells takes a sweep's methods and grid (and its arm, tune, trials, seed) and settings, "
                          f"got {cells!r}")
     if not isinstance(cells["settings"], dict):
         raise ValueError(f"{path}: cells.settings maps '<user>x<task>|<noise>' to each method's tuned setting")
-    protocol = dict(name=data.get("name", path.stem), study=study, cells=cells)
+    protocol = dict(name=name, study=study, cells=cells)
     for section, defaults in PROTOCOL_DEFAULTS.items():
         given = data.get(section) or {}
         bad = set(given) - set(defaults)

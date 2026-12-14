@@ -57,7 +57,7 @@ def test_teleop_moves_by_the_command_and_a_noiseless_user_always_hits():
 
 def test_shipped_configs_load_and_overrides_win():
     arms = {p.name: config.load_arm(p) for p in config.CONFIG_DIR.glob("*.yaml")
-            if not p.name.startswith(("study_", "grid", "check_", "goal_free_"))}  # the others: protocols, sweeps, task lists
+            if not p.name.startswith(("study", "grid", "check_", "goal_free_"))}  # the others: the study, sweeps, task lists
     # the default arm, the sweeps' two bases and the goal-free grid's base
     assert {"base.yaml", "condition_study.yaml", "condition_grid.yaml", "condition_goal_free.yaml"} == set(arms)
     study = arms["condition_study.yaml"]  # the short study's task alone: its sweep sets the user and the noise
@@ -78,7 +78,7 @@ def test_shipped_configs_load_and_overrides_win():
 
 
 def test_config_files_fill_defaults_and_reject_unknown_keys(tmp_path):
-    protocol = config.load_protocol("study_T1_U1.yaml")
+    protocol = config.load_protocol("study.yaml", task="T1", user="U1")
     assert list(protocol["cells"]["methods"]) == ["teleop", "flow_control", "frs", "mars"] and "task_order" not in protocol["cells"]
     assert protocol["blocks"]["trials"] == 40 and protocol["display"] == {"blind": True, "cues": False}
     cells = ("cells: {methods: {teleop: {mode: teleop}}, grid: {users: {U1: {corruption: null}}, tasks: {T1: {obstacle: null}}, "

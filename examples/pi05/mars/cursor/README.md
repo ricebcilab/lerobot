@@ -47,7 +47,6 @@ uv run --extra mars python examples/pi05/mars/cursor/tools/analyze_results.py --
 uv run --extra mars python examples/pi05/mars/cursor/reports/build_study_report.py --participants p1          # the October study's report for p1 (PDF)
 uv run --extra mars python examples/pi05/mars/cursor/reports/build_study_report.py --participants p1 p2 p3 p4 # its group report
 uv run --extra mars python examples/pi05/mars/paper/figures/build_figures.py --device cpu                          # the paper's figures (examples/pi05/mars/paper/figures/*.pdf, *.png, stats.json)
-uv run --extra mars python examples/pi05/mars/cursor/run_sweep.py --sweep study_T1_U1              # tune a study protocol's arms with the expert, test (~2 min on T1)
 uv run --extra mars python examples/pi05/mars/cursor/run_sweep.py --sweep grid --cells U1xT1 --out grid_part_U1xT1   # a part of the grid (see Sweeps)
 ```
 
@@ -55,8 +54,8 @@ If no window opens (e.g. over SSH), set `DISPLAY=:1`. A study run needs the Spac
 block screens wait for it); `--allow-keyboard` lets the arrow keys drive the cursor too.
 
 `hub.py manifest --check` checks that `hub_manifest.yaml` still lists every checkpoint folder the configs
-reference (the study protocols' and `configs/grid.yaml`'s methods in every cell, and the grid's seeds
-1–4, each seed-0 module's `_s0` swapped for `_s<k>`); `hub.py manifest` rewrites it. `hub.py upload` (maintainers, on command only)
+reference (`configs/grid.yaml`'s methods in every cell, the study's among them, and the grid's seeds
+1–4, each seed-0 checkpoint's `_s0` swapped for `_s<k>`); `hub.py manifest` rewrites it. `hub.py upload` (maintainers, on command only)
 creates the public repo if it is missing and uploads each folder's converted files.
 
 `tests/policies/pi0_pi05` (lerobot's pi0.5 tests, not this example's) loads the gated
@@ -95,8 +94,8 @@ reports/              build_study_report.py --participants p<N> ... (the October
                       sessions), fig3_libero (the LIBERO study); stats.json holds the numbers the captions quote. MARS
                       (Modular Adapters for Reversal Steering) is mars's display name: MARS = user + task modules,
                       MARS-U = the user module alone, MARS-T = the task module alone; the code's tokens are unchanged
-configs/              base.yaml and condition_*.yaml (arms), study_T1_U1.yaml ... study_T5_U4.yaml (the protocols,
-                      one per task and user, each its own sweep), grid.yaml and grid_demo_time.yaml (the grid's sweeps)
+configs/              base.yaml and condition_*.yaml (arms), study.yaml (the study's protocol: the grid's cells, picked
+                      by --task and --user), grid.yaml and grid_demo_time.yaml (the grid's sweeps)
 ../checkpoints/       IGNORED  (examples/pi05/mars/checkpoints/) policies/<name>/, adapters/<name>/ (weights +
                       training logs; none tracked; hub.py download fetches the study's and the grid's);
                       adapters/cursor_participants/ holds the user modules of calibrated visits (never uploaded)
@@ -122,9 +121,9 @@ such as `checkpoints/` and `results/` are under `examples/pi05/mars/`.
 - **Arm.** One control condition, a config under `configs/` (policy, mode and its settings, readout, task).
   A sweep builds one per method for every cell of its grid (`run_sweep.method_arm`: a base arm such as
   `condition_study.yaml` with the cell's user, task, policy and modules), and a study plays those.
-- **Protocol** (`configs/study_T<t>_U<k>.yaml`; `--protocol study --task T3 --user U2` plays `study_T3_U2.yaml`):
-  the cell a participant plays (one user on one task, as a sweep of its own, with its tuned settings), trials and
-  practice trials per block, the block order rule, trial timing. One block per arm.
+- **Protocol** (`configs/study.yaml`; `--protocol study --task T3 --user U2` plays the grid's cell U2xT3 as
+  `study_T3_U2`): the cell a participant plays (one user on one task, as a sweep of its own, with its tuned
+  settings), trials and practice trials per block, the block order rule, trial timing. One block per arm.
 - **Blocks.** The order is a row of a balanced Latin square chosen by the participant number and
   advanced by one row per visit (p1 → row 1 on visit 1, row 2 on visit 2, …; p2 starts at row 2;
   sim at row 0), so repeated visits of one person are counterbalanced too (since 2026-10-19; p1's
@@ -155,14 +154,15 @@ such as `checkpoints/` and `results/` are under `examples/pi05/mars/`.
 
 The study recorded in October 2026 (seven participants, now in `results/old/2026-11-23/p1` to `p7`) ran a protocol of four arm files at
 noise 1.0, applied only while pushing. That protocol, its arm files and its tuning sweep are gone from `configs/`
-(git history has them, and every record keeps its arm's settings). The study now has one protocol per task and
-user, `study_T<t>_U<k>.yaml` (T1 to T5 by U1 to U4, 20 files), all under the grid's condition
-(`condition_grid.yaml`: `time` gain mode, a replan every 80 ms, 5 s on T1 and 8 s on T2 to T5) at input noise 1.0
-served at every read, so that every task plays as Figure 2's simulation does. The condition is hidden, and the
-window shows the cursor, the targets and the obstacles and nothing of the command or the plan (`display.cues: false`).
-Each session plays teleop, flow control, FRS and MARS, a block each (5 practice + 40 trials), about 14 minutes (up to
-20 on an obstacle task if every trial ran out). On T2 to T5 flow control and FRS play the task's fine-tuned policy and
-MARS adds the task's vision module to the user's.
+(git history has them, and every record keeps its arm's settings). The study is now one protocol, `study.yaml`,
+that plays the grid's cells (`configs/grid.yaml`, since 2026-12-14; 20 protocols of their own before, one per task
+and user, at noise 1.0 on the earlier grid's checkpoints): its condition (`condition_goal_free.yaml`: goal-free
+layouts, noise 0.8 served at every read), the user's corruption and module, the task's obstacle and time limit
+(4.0 s on T1 to T3, 6.0 s on T4 and T5) and seed 0's checkpoints, so that every task plays as Figure 2b's simulation
+does. The condition is hidden, and the window shows the cursor, the targets and the obstacles, the goal marked, and
+nothing of the command or the plan (`display.cues: false`). Each session plays teleop, flow control, FRS and MARS
+(the grid's teleop, ft_flow_control, ft_frs and mars), a block each (5 practice + 40 trials). On T2 to T5 flow
+control and FRS play the task's fine-tune of the base and MARS adds the task's module to the user's.
 
 The T1 sessions recorded on 2026-11-24/25 (p1 with U1, p2 with U1 to U4) ran the earlier short protocols,
 `study_short_U<k>.yaml` (in git history: T1 under `condition_study.yaml`, `step` gain mode, a replan every 40 ms),
@@ -179,23 +179,27 @@ uv run --extra mars python examples/pi05/mars/cursor/run_experiment.py --protoco
 
 - **Participant, task and user on the command line.** `--participant p<N>` names the person (the folder under
   `results/cursor_study/`, and with `--session` the row of the block order and the layouts); `--task T<t>` and
-  `--user U<k>` pick the protocol file (`study_T3_U2.yaml`; a file named whole with `--protocol` needs neither). The
+  `--user U<k>` pick the grid's cell (U2xT3, the visit `study_T3_U2`; a protocol with cells of its own, named whole
+  with `--protocol`, takes neither). The
   users are the readouts the person plays through (U1 vertical gain 0.25, U2 horizontal gain 0.25, U3 a 60 degree
-  rotation, U4 a curl field); the tasks are the grid's (T1 the open field, T2 a disc, T3 a wall with a gap, T4 a
-  ring around the goal, T5 a ring around the start). A study named without both is an error that lists the files.
+  rotation, U4 a curl field); the tasks are the grid's (T1 the open field, T2 a disc, T3 twelve scattered discs, T4
+  a ring around each target, T5 a half ring around the start). A visit without both is an error that lists the
+  grid's tasks and users.
   The run folder carries the protocol's name, so one person's sessions sit side by side.
 - **Counterbalancing.** Within a session the block order is a row of the arms' balanced Latin square by participant
   number and visit, advanced by one row per task number (T<k> k - 1 rows on), so one person's tasks are
   counterbalanced too; the layouts follow the participant, the visit and the task.
-- **A protocol is its own sweep.** A protocol's `cells:` is a sweep config (its base arm, the four methods with
-  their modules and tuning grids, one user on one task, the noise, the seed), with `settings`, what
-  `run_sweep.py --sweep <protocol>` tuned for the cell (its `settings.yaml`), beside it. Every arm is the one that
-  sweep builds for the cell, at its tuned setting and the sweep's noise, so a participant plays exactly what the
-  expert was tuned on. A task's four protocols differ only in their user and its settings, and a user is the same
-  readout and module on every task (a test checks both). Every protocol's runs go to `results/cursor_study/<participant>/`.
-- **Modules.** The user modules are the grid's own, `cursor_sim/user_<tag>_expert_n100_s0` (100 simulated expert
-  reaches, 500 steps, frozen noise, at the grid's noise 1.0, the study's too since 2026-11-25). Every participant
-  shares them unless the visit is calibrated (next). The task modules are the grid's vision modules.
+- **The study plays the grid's cells.** `study.yaml`'s `cells:` names the grid (`grid: grid.yaml`) and the grid
+  method each arm plays (`methods: {teleop: teleop, flow_control: ft_flow_control, frs: ft_frs, mars: mars}`);
+  `config.load_protocol` makes the visit's cell a sweep of its own (the grid's base arm, the user, the task, the
+  noise, the methods' checkpoints at that cell). `settings` beside it are seed 0's tuning of the grid
+  (`results/cursor_goal_free/cursor_sim/sweeps/grid_s0/settings.yaml`), so a participant plays exactly what the
+  grid's expert was tuned on (a test checks every arm against the grid's). Every visit goes to
+  `results/cursor_study/<participant>/`.
+- **Modules.** The user modules are the grid's own, `goal_free/user_<tag>_n100_s0` (100 simulated expert reaches
+  at the grid's noise 0.8). Every participant shares them unless the visit is calibrated (next). The task modules
+  are the grid's. Calibration does not yet run on the goal-free base: its reaches carry no scene tokens, which the
+  base reads on every task.
 - **Calibration (`--calibrate`).** The user module is trained in the session, on the participant's
   own commands. Before the first block the cursor plays demonstration reaches by itself on the open field (the
   protocol's `calibration`: 50 reaches after 5 practice ones) while the participant pushes as if steering it,
@@ -217,13 +221,13 @@ uv run --extra mars python examples/pi05/mars/cursor/run_experiment.py --protoco
   Without `--calibrate`, a participant who already has a calibrated module for the user profile played (from any
   study; the newest if several, `session.participant_module`) plays MARS with it; one without plays the shared
   module. The task modules are the grid's either way.
-- **Scene tokens.** A vision task module reads pi0.5's tokens of a picture of the scene. `--prepare` makes them
+- **Scene tokens.** The base reads pi0.5's tokens of a picture of the scene, on every task. `--prepare` makes them
   for the session's layouts (which depend only on the participant, the visit and the task) and caches them under
   `checkpoints/scene/<protocol>/`, so the session itself never loads pi0.5; without it they are made when the
   session starts (about a minute). They are removed from the cache once the visit's last trial is played (a visit
   stopped midway keeps them for `--resume`).
-- **Tuning.** `run_sweep.py --sweep study_T<t>_U<k>` tunes each arm with the simulated expert, as the grid does
-  (about 2 min on T1, 10 to 15 min on an obstacle task).
+- **Tuning.** The grid's: seed 0 of `experiments/fig2b_grid.sh` tunes every arm with the simulated expert, and
+  `study.yaml` carries its settings.
 - **Analysis.** `analyze_results.py --study <study>` writes `results/analysis/<study>/`: `trials.csv`, `summary.csv`,
   `summary.md` (per participant × arm, and the mean over people), `success_by_arm.png`,
   `learning_curves.png` (hit rate against trial index, per arm) and `paths_<participant>.png`.
@@ -274,7 +278,6 @@ on a task, e.g. a task-module arm where the task has none, are named below it) a
 
 | Sweep | Agent | Grid | Takes |
 |---|---|---|---|
-| `study_T<t>_U<k>` (the protocols `configs/study_T1_U1.yaml` to `study_T5_U4.yaml`) | expert | the study's cell for one user on one task (under `condition_grid.yaml`, noise 1.0): flow control over tau (lambda 1), FRS over pinned_steps (the full reversal), on T2 to T5 both on the task's fine-tuned policy; MARS over n_reverse_steps × pinned_steps, on T2 to T5 with the vision task module; its `settings.yaml` goes into the protocol's `cells.settings` | ~2 min on T1, 10–15 min on an obstacle task |
 | `grid` | expert | Figure 2b: users {U1 … U4} × tasks {T1 … T5} on goal-free layouts at noise 0.8, the base `goal_free/base_v2` reading the scene as a picture; teleop, flow control and FRS on each obstacle task's fine-tune of the base (each tuned on its paper's one knob), the task module alone and with the user module, and the fine-tune with each user's module refitted on it (every MARS arm over the reversal depth × the pinned prefix). Built and played by `experiments/fig2b_grid.sh SEED`; seed 0 tuned, seeds 1-4 at its settings (`results/cursor_goal_free/cursor_sim/sweeps/grid_s<k>`) | about 20 h for seed 0 on two GPUs |
 | `grid_demo_time` | expert | Figure 2c: the grid's 16 obstacle cells against the time spent demonstrating each task (1, 2, 4, 8, 15 and 30 min); per budget MARS with the task module trained on that budget's demonstrations and the grid's user module, the base fine-tuned on them (flow control, FRS, and each user's module refitted on it), and teleop. Built and played by `experiments/fig2c_demo_time.sh SEED` (seeds 0-2) | |
 
@@ -335,8 +338,8 @@ every arm from it, with its method's mode and settings and its cell's user and t
 | Condition | Used by | What it sets |
 |---|---|---|
 | `condition_study.yaml` | the earlier short protocols (the `study_short_U<k>` T1 sessions in `results/cursor_study/`) and the tests | 4 targets, reach 0.35–0.5, 5 s per trial |
-| `condition_grid.yaml` | the grid, its sweeps and the study (`study_T<t>_U<k>.yaml`) | noise 1.0 (a sweep's noise replaces it), 4 targets, reach 0.35–0.5, 8 s per trial (T1: 5 s, set by the sweep) |
-| `condition_goal_free.yaml` | the goal-free grid and its first check (`check_base.yaml`) | as `condition_grid.yaml`, on layouts drawn without the goal: 4 coloured targets at least 0.25 apart, every one 0.3–0.55 from the start |
+| `condition_grid.yaml` | the base of `condition_goal_free.yaml` (and the earlier grid's) | noise 1.0 (a sweep's noise replaces it), 4 targets, reach 0.35–0.5, 8 s per trial (T1: 5 s, set by the sweep) |
+| `condition_goal_free.yaml` | the grid, the study and the first check (`check_base.yaml`) | as `condition_grid.yaml`, on layouts drawn without the goal: 4 coloured targets at least 0.25 apart, every one 0.3–0.55 from the start |
 
 Main parameters (`control:` and `task:` sections):
 
@@ -526,7 +529,7 @@ pinned prefix, and the study's MARS arm moved to the grid's 100-demonstration us
 
 ## Next steps
 
-1. **Run participants** with `study_T<t>_U<k>.yaml`, after a pilot of an obstacle task for the session length and the frame times.
+1. **Run participants** with `study.yaml`, after a pilot of an obstacle task for the session length and the frame times.
 2. **Changes of course** are outside the deployed task (one goal per trial), and the user modules
    are calibrated without them; calibrating on demonstrations that switch target mid-reach did not fix
    that (Oct 23). Also classifier-free guidance between the goal-given and goal-hidden outputs.

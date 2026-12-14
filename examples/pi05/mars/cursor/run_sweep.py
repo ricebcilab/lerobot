@@ -1,14 +1,13 @@
 """Tune-then-test sweeps of the steering methods with a simulated agent, on the portal's mechanism.
 
-    python run_sweep.py --sweep study_T1_U1                            # a study protocol's cells (configs/study_T1_U1.yaml)
-    python run_sweep.py --sweep study_T1_U1 --tune-trials 50 --test-trials 50      # a quick look
+    python run_sweep.py --sweep grid --cells U1xT1 --tune-trials 50 --test-trials 50 --out look  # a quick look at a cell
     python run_sweep.py --sweep grid --resume                               # continue an interrupted sweep
     python run_sweep.py --sweep grid --cells U1xT3 U2xT4 --out part1        # some cells, in a process of their own
     python run_sweep.py --sweep grid --merge part1 part2 --out grid_s0      # combine the parts
     python run_sweep.py --sweep grid --module-seed 1 --fixed-settings ../results/cursor_sim/sweeps/grid_s0/settings.yaml --out grid_s1
     python run_sweep.py --sweep grid --rerun-from grid_s0 --rerun ft_frs --cells U1xT2 --out part  # one method again, the rest kept
 
-A sweep config (configs/<name>.yaml: grid.yaml, grid_demo_time.yaml, or a study protocol's `cells`) names the agent, the base arm, the
+A sweep config (configs/<name>.yaml: grid.yaml, grid_demo_time.yaml) names the agent, the base arm, the
 methods (overrides of the arm), the settings to tune per mode (`tune`: for
 flow_control tau (chunk steps of 16), lambda (Euler steps the command is written
 at) and ic_gain, for frs n_reverse_steps (Euler steps of flow_steps) and
@@ -156,15 +155,11 @@ def protocol_cells(protocol):
 
 
 def load_sweep(path, module_seed=None):
-    """A sweep config (a bare name is configs/<name>.yaml), or a study protocol (configs/<name>.yaml), whose cells are
-    the sweep that tunes it."""
+    """A sweep config (a bare name is configs/<name>.yaml)."""
     path = Path(path)
     if not path.exists():
         path = config.CONFIG_DIR / (path.name if path.suffix else path.name + ".yaml")
-    data = yaml.safe_load(path.read_text())
-    if "cells" in data:
-        data = protocol_cells({"name": path.stem, **data})
-    return sweep_from(data, path, module_seed)
+    return sweep_from(yaml.safe_load(path.read_text()), path, module_seed)
 
 
 def protocol_sweep(protocol):

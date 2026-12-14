@@ -72,3 +72,13 @@ def test_upload_creates_the_repo_and_sends_only_converted_files(tmp_path, monkey
     (pol / pipelines[2]).write_text("x")
     (pol / "policy.pt").write_text("x")  # a trainer's unconverted policy: refuse before touching the Hub
     assert hub.main(["upload"]) == 1 and calls == []
+
+
+def test_the_manifest_holds_the_grid_its_seeds_and_the_study_within_it():
+    """hub.py manifest: the grid's checkpoints, every seeded one again for seeds 1-4 (its fine-tunes as well as its
+    modules), and the study's, which plays the grid's cells, among the grid's."""
+    folders = hub.manifest_folders()
+    assert set(folders["study"]) < set(folders["grid"]) and "policies/goal_free/base_v2" in folders["study"]
+    assert {"policies/goal_free/ft_disc_n300_s3", "adapters/goal_free/user_rot60_n100_s4"} <= set(
+        folders["grid_seeds"]
+    )

@@ -14,11 +14,12 @@ keeps them for --resume).
 
 A participant is p<N> (a person) or sim (the expert agent). Both run the same
 protocol through the same mechanism (cursor_sa/session.py) and write the same
-records. The study has one protocol file per task and user (study_T<t>_U<k>.yaml);
---task and --user pick it (study, T3 and U2 play study_T3_U2.yaml, which --protocol
-can also name whole). A protocol is one user on one task, as a sweep of its own
-(run_sweep.py tunes it): a run in results/cursor_<study>/<participant>/<protocol>_s<session>/,
-with the arms for the user's cell at their tuned settings.
+records. The study is one protocol, configs/study.yaml, whose cells are the grid's
+(configs/grid.yaml): --task and --user pick the cell (study, T3 and U2 play the grid's
+U2xT3 as the protocol study_T3_U2). A visit is one user on one task, as a sweep of its
+own: a run in results/cursor_<study>/<participant>/<protocol>_s<session>/, with the arms
+for the user's cell at their tuned settings. A protocol whose cells are its own is named
+whole (--protocol <file>.yaml) and takes no --task or --user.
 
 --calibrate trains the user module in the session, on the participant's own
 commands: before the first block the cursor plays demonstration reaches by
@@ -53,8 +54,8 @@ from lerobot.policies.steering import AdapterModules
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--protocol", required=True, help="the study, with --task and --user (study), or a protocol config "
-                   "named whole, e.g. study_T1_U1.yaml (bare names are looked up in configs/)")
-    p.add_argument("--task", help="the task played, e.g. T2: with --user, the study's protocol file for that task and user")
+                   "named whole, e.g. a file of your own (bare names are looked up in configs/)")
+    p.add_argument("--task", help="the task played, e.g. T2: with --user, the study's cell (the grid's) for that task and user")
     p.add_argument("--user", help="the user profile played, e.g. U3")
     p.add_argument("--participant", required=True, help="p<N> for a person, sim for the expert agent")
     p.add_argument("--session", type=int, default=1, help="visit number; a new one gets new layouts")
@@ -74,27 +75,18 @@ def parse_args(argv=None):
     if args.participant != "sim" and not (args.participant.startswith("p") and args.participant[1:].isdigit()):
         p.error("--participant must be p<N> (a person) or sim (the expert agent)")
     try:
-        args.protocol = protocol_file(args.protocol, args.user, args.task)
+        args.protocol = protocol_file(args.protocol)
+        config.load_protocol(args.protocol, task=args.task, user=args.user)  # the visit's cell exists
     except (FileNotFoundError, ValueError) as e:
         p.error(str(e))
     return args
 
 
-def protocol_file(protocol, user=None, task=None):
-    """The protocol config a visit plays: `protocol` as named, or with `task` and `user` the study's file for them
-    (study, T3 and U2 -> study_T3_U2.yaml). A study named without both, or with a pair it has no file for, is an error
-    that lists the files it has."""
-    study = protocol.removesuffix(".yaml")
-    name = f"{study}.yaml" if not (task or user) else f"{study}_{task}_{user}.yaml"
-    try:
-        config.resolve(name)
-    except FileNotFoundError:
-        prefix = f"{Path(study).name}_"
-        pairs = sorted(p.stem.removeprefix(prefix) for p in config.CONFIG_DIR.glob(f"{prefix}T*_U*.yaml"))
-        if not pairs:
-            raise
-        raise ValueError(f"{study} has a protocol per task and user ({', '.join(pairs)}): pass --task T<t> --user U<k> "
-                         f"for one of them") from None
+def protocol_file(protocol):
+    """The protocol config a visit plays, `protocol` with or without its .yaml (study -> study.yaml); bare names are
+    looked up in configs/."""
+    name = f"{protocol.removesuffix('.yaml')}.yaml"
+    config.resolve(name)
     return name
 
 
@@ -121,8 +113,8 @@ def protocol_arms(protocol):
     sweep = protocol_sweep(protocol)
     grid = sweep["grid"]
     if grid["family"] != "grid" or len(grid["noises"]) != 1 or len(grid["users"]) != 1 or len(grid["tasks"]) != 1:
-        raise ValueError(f"protocol {protocol['name']}: its cells must be one user on one task at one noise level (a "
-                         f"protocol per task and user, study_T<t>_U<k>.yaml), got users {grid['users']}, tasks "
+        raise ValueError(f"protocol {protocol['name']}: its cells must be one user on one task at one noise level (the "
+                         f"study's: --task and --user pick a cell of the grid), got users {grid['users']}, tasks "
                          f"{grid['tasks']}, noises {grid['noises']}")
     user, task, noise = grid["users"][0], grid["tasks"][0], grid["noises"][0]
     level, settings = f"{user}x{task}", protocol["cells"]["settings"]
@@ -209,7 +201,7 @@ def train_user_module(calibration, device, renderer=None):
 
 
 def run_protocol(args):
-    protocol = config.load_protocol(args.protocol)
+    protocol = config.load_protocol(args.protocol, task=args.task, user=args.user)
     sim = args.participant == "sim"
     agent = make_agent("expert", **protocol["expert"]) if sim else make_agent("human", allow_keyboard=args.allow_keyboard)
     results = Path(args.results) / f"cursor_{protocol['study']}"  # results/cursor_study/p1/
