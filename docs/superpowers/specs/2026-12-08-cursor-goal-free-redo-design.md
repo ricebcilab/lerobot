@@ -39,6 +39,7 @@ Non-goals
 - LIBERO is untouched.
 - No new arms, users or tuning rules: the grid's and the curve's arms, users U1–U4, noise 1.0 at every read, the tuned
   knobs and the seeds stay as in `configs/grid.yaml` and `configs/grid_demo_time.yaml`.
+  _(Changed by the user on 2026-12-13, to ease the study for people: the noise is 0.8 and U4's curl is milder; 3.3.)_
 - No people sessions in this round; the study protocols are retuned once the grid exists.
 
 Anti-goals (it fails even if it runs)
@@ -68,6 +69,10 @@ all, and the goal comes from a draw made after the layout).
     (`plan_route`, clearance 0.05, then 0.03 and 0.015, the other targets avoided) finds a route from the start to every
     target. The rejection order (targets, then the start, then obstacles, redrawing targets after too many refusals) is
     left to the builder, as long as no step looks at the goal.
+- Decided by the user 2026-12-10 (after the first check): a layout is valid only when, in addition, the demonstrator
+  completes a reach to every one of its four targets. The planner's route alone left valid layouts holding a target
+  the demonstrator fails (T3 9.0%, T4 22.9%, T5 1.0% of layouts; every T4 failure on a route found only at clearance
+  0.015), and dropping those failed demonstrations would drop them by goal, a goal cue in the training sets.
 
 ### 3.3 The tasks
 
@@ -90,6 +95,30 @@ The validity rates were counted with the env's own placement and planner (scratc
 `symmetric/feasibility.py`, `t3_and_band.py`, `clutter_near.py`, 400 target sets each); with redrawing they only cost
 sampling time. The planner must run with 12 angles, as the expert's does: with 8 it misses ring gaps and reports rings
 as impassable.
+
+**Eased for people (2026-12-13, the user's choices).** A person at the first settings would collide on most trials,
+so the obstacles, U4's curl and the noise were scanned with teleop alone (the scripted user through each of the four
+users' distortions, 200 to 500 trials a cell; `results/cursor_goal_free/probes/`) and set so that unassisted control
+succeeds on about a third of the obstacle trials and no user succeeds every time without obstacles:
+
+| Task | Obstacles now                                                                                                                                                                       | Teleop alone, U1 / U2 / U3 / U4 (mean) |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| T1   | none                                                                                                                                                                                | 67 / 64 / 91 / 75 (74%)                |
+| T2   | the disc on every start-to-target line, radius 0.04 (was 0.05)                                                                                                                      | 25 / 24 / 35 / 31 (29%)                |
+| T3   | the 12 scattered discs of radius 0.035, none within 0.12 of the start (`start_clearance`; was 0.03)                                                                                 | 42 / 36 / 14 / 28 (30%)                |
+| T4   | a ring round every target: ring radius 0.12, disc radius 0.015, gap 0.2, the gap turned 90–120° away from the start (`gap_away_from_start`); T4's targets stand at least 0.35 apart | 28 / 30 / 24 / 29 (28%)                |
+| T5   | a half circle round the start (ring radius 0.14, `arc: 180`), its gap turned 150–180° away from the targets' mean direction (`gap_away_from_targets`): it stands in front of them   | 31 / 31 / 49 / 45 (39%)                |
+
+A ring's gap direction is given as the degrees it is turned away from the reach's other end (0 faces it, 180 faces
+directly away), to a side drawn per ring. T4's wider spacing is the task's own (`min_target_sep` on the grid's T4), the
+other tasks keep 0.25.
+
+The noise at every read is 0.8 (was 1.0): at 0.5 U3 reached every T1 target, at 1.0 the obstacle tasks fell to 22–34%.
+
+U4's curl is 5 with tau 0.2 (was curl 20 with tau 0.1). Only the product of the two matters to how hard the user is:
+a held push ends up turned by atan(tau x curl) and the cursor closes on its target at 1 / (1 + (tau x curl)^2) of full
+speed. At the old product of 2 that is a fifth of full speed, and U4 ran out of time on nearly two thirds of trials
+without any obstacle; at 1 it is half speed, and U4 is level with U1 to U3.
 
 Every trial records whether the straight line from the start to the goal meets an obstacle (`blocked`). Results are
 reported on all trials, and on T3 also on the blocked ones; splitting after the fact leaks nothing.
@@ -154,6 +183,9 @@ runs. Full deflection becomes the new demonstrations' peak speed (`MAX_SPEED` 1.
 FRS reference and noise 1.0 keep the scale they have in the study today. Flow Control's `ic_gain` stays: it is the
 method's own parameter and is written in units of the policy's noise, not of speed.
 
+Decided by the user 2026-12-10: 4.0 s for T1, T2 and T3, 6.0 s for T4 and T5 (proposed 3.5 / 4.0 / 4.0 / 6.0 / 5.5 s,
+1.5 x the larger 99th percentile of the expert's and the demonstrator's completion times; old 5 / 8 / 8 / 8 / 8 s).
+
 ## 6. Everything built on the base
 
 - Scene tokens at full width everywhere (no PCA): the base, the task modules, the fine-tunes, the refits.
@@ -165,7 +197,15 @@ method's own parameter and is written in units of the policy's noise, not of spe
   tuned, 1–4 at its settings).
 - Curve (Fig. 2c): budgets 1, 2, 4, 8, 15 and 30 minutes of demonstrating (was 0.5 to 180), 3 seeds. At the old
   demonstrations' speed 30 minutes was about 1,870 demonstrations, about 60,000 pictures and 57 GB of full-width
-  tokens per run; at half speed a demonstration takes about twice as long, so about half that.
+  tokens per run; at half speed a demonstration takes about twice as long, so about half that. The full scope stands
+  (the user, 2026-12-13): six budgets, the grid's four obstacle tasks, three seeds; `configs/grid_goal_free_demo_time.yaml`,
+  built and played by `experiments/fig2c_demo_time.sh SEED`.
+- Scene stores are cleared as soon as nothing reads them (the user, 2026-12-13). A task's store is used only by its
+  module, which writes it, and its fine-tune, which reads it, so `experiments/fig2b_grid.sh` removes it once both are
+  trained (a seed's four are about 85 GB; `KEEP_STORES=1` keeps them), and the curve's script will do the same per
+  task and seed. The users' store and the sweep's store stay, since every seed reads them. In the study a visit's
+  scene arrays leave `checkpoints/scene/<protocol>/` once its last trial is played (`run_experiment.clear_scenes`; a
+  visit stopped midway keeps them for `--resume`).
 - Fine-tunes start from the new base, as today's start from `flow_goaldrop`.
 - User modules (U1–U4) trained on the new base, open loop, as today's recipe: the frozen policy runs with the goal
   hidden (the generic prompt) throughout, as `hide_goal` does today, since every arm plays it that way.

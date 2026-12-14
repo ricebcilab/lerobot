@@ -24,8 +24,8 @@ import numpy as np
 
 from . import config
 from lerobot.teleoperators.readout import Readout
-from lerobot.envs.cursor import CursorEnv, Layouts, TaskConfig, sample_layouts
-from .demos import DemoConfig, make_demos
+from lerobot.envs.cursor import CursorEnv, Layouts, TaskConfig, straight_blocked
+from .demos import DemoConfig, draw_layouts, make_demos
 from .paths import RESULTS, ROOT, adapter_path, policy_path, policy_weights
 from .policy import load_policy
 from .records import (append_record, arm_fields, block_filename, environment, file_sha256, git_commit, now_iso,
@@ -92,7 +92,7 @@ def layout_seed(participant, session, task=None):
 
 def make_layout_sets(seed, n_trials, n_practice, targets, task):
     rng = np.random.default_rng(seed)
-    return sample_layouts(rng, n_trials, targets, task), sample_layouts(rng, n_practice, targets, task)
+    return draw_layouts(rng, n_trials, targets, task), draw_layouts(rng, n_practice, targets, task)
 
 
 def block_permutation(seed, block, n, practice=False):
@@ -242,7 +242,7 @@ def run_trials(arm, layouts, agent, readout, policy, adapters, device, renderer=
         renderer.feedback_phase(ctx)
 
     path, raw_log, served_log = np.stack(path, 1), np.stack(raw_log, 1), np.stack(served_log, 1)
-    records = []
+    records, blocked = [], straight_blocked(layouts)
     for b in range(B):
         n = int(env.steps[b]) if env.done[b] else int(env.t)
         records.append(dict(
@@ -250,7 +250,7 @@ def run_trials(arm, layouts, agent, readout, policy, adapters, device, renderer=
             outcome="aborted" if aborted and not env.done[b] else outcome_of(env, b),
             selected=int(env.selected[b]), goal=int(layouts.goal[b]), n_targets=int(layouts.mask[b].sum()),
             targets=rounded(layouts.targets[b, layouts.mask[b]]), start=rounded(layouts.start[b]),
-            obstacles=rounded(layouts.real_obstacles(b)),
+            obstacles=rounded(layouts.real_obstacles(b)), blocked=bool(blocked[b]),
             path=rounded(path[b, :n + 1]), raw_commands=rounded(raw_log[b, :n], 3),
             served_commands=rounded(served_log[b, :n], 3),
             frame_dt_ms=rounded(np.array(frame_dt) * 1000, 1) if renderer is not None else None,

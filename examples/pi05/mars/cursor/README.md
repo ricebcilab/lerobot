@@ -35,7 +35,7 @@ with neither. The runs go to `results/cursor_study/<participant>/`;
 More:
 
 ```bash
-uv run --extra mars --extra test pytest tests/examples/pi05_mars_cursor -q   # ~5 min
+uv run --extra mars --extra test pytest tests/examples/pi05_mars_cursor -q   # ~1 min
 
 uv run --extra mars python examples/pi05/mars/cursor/run_experiment.py --protocol study --task T1 --user U1 --participant p1             # a person on the SpaceMouse
 uv run --extra mars python examples/pi05/mars/cursor/run_experiment.py --protocol study --task T1 --user U1 --participant p1 --resume    # continue an interrupted visit
@@ -75,14 +75,18 @@ hub_manifest.yaml     the checkpoint folders the study and the grid use (written
 run_sweep.py          tune-then-test sweeps of the steering methods with a simulated agent
 tools/                hub.py (the checkpoints on the Hugging Face Hub: download, manifest (--check), upload),
                       convert_checkpoints.py (trainer checkpoints to lerobot's formats, in place),
-                      analyze_results.py (per-participant and pooled analysis of a study's runs),
-                      diag_layouts.py (an image task module on train, fresh and moved layouts)
+                      analyze_results.py (per-participant and pooled analysis of a study's runs)
                       Obstacle specs take `decoy: true` (the obstacle on the reach to a random non-goal target; the goal-leak sweep
                       `grid_task_check_rel_leak`), see the design addendum of 2026-11-05 in docs/superpowers/specs, and `decoy: any`
                       (about a target drawn uniformly, the goal among them: training data without a goal cue; the pilot plan of 2026-11-09)
 train/                train_policy.py, train_adapter.py
-reports/              report_grid_image.py (the image task modules' gate verdicts, scan, recipe choice and width check), report_grid_vision.py (the vision grid and its decoy control);
-                      build_study_report.py --participants p<N> ... (the October study) writes study_p<N>.pdf for one participant or
+experiments/          one script per figure panel and nothing else: fig2b_grid.sh SEED (Fig. 2b, the goal-free grid of
+                      configs/grid.yaml: a seed's user modules, task modules, fine-tunes and refits, the checks
+                      with the goal shown, and its sweep played in shards; seed 0 tuned, seeds 1-4 at its settings);
+                      fig2c_demo_time.sh SEED (Fig. 2c, the demonstration-time curve of
+                      configs/grid_demo_time.yaml: the grid's recipes at 1 to 30 minutes of demonstrating,
+                      a task's store removed after its last fine-tune; seeds 0-2)
+reports/              build_study_report.py --participants p<N> ... (the October study) writes study_p<N>.pdf for one participant or
                       study_group.pdf for several (paper-style figures)
 ../paper/figures/     (examples/pi05/mars/paper/figures/) the paper's figures, PDF + PNG, and build_figures.py (one script; `--only fig1v2 fig2 fig3`):
                       fig1_method_v2 (MARS illustrated: the modules inside each pass's loop, beside the method on made-up densities;
@@ -216,7 +220,8 @@ uv run --extra mars python examples/pi05/mars/cursor/run_experiment.py --protoco
 - **Scene tokens.** A vision task module reads pi0.5's tokens of a picture of the scene. `--prepare` makes them
   for the session's layouts (which depend only on the participant, the visit and the task) and caches them under
   `checkpoints/scene/<protocol>/`, so the session itself never loads pi0.5; without it they are made when the
-  session starts (about a minute).
+  session starts (about a minute). They are removed from the cache once the visit's last trial is played (a visit
+  stopped midway keeps them for `--resume`).
 - **Tuning.** `run_sweep.py --sweep study_T<t>_U<k>` tunes each arm with the simulated expert, as the grid does
   (about 2 min on T1, 10 to 15 min on an obstacle task).
 - **Analysis.** `analyze_results.py --study <study>` writes `results/analysis/<study>/`: `trials.csv`, `summary.csv`,
@@ -255,7 +260,7 @@ parallel processes (each with its own `--out`) and `--merge` combines them, cell
 one run: worth it when the expert's route planning makes a cell CPU-bound (the grid's obstacle cells).
 A sweep can also run a **users × tasks grid** (`grid.users`: named corruption profiles with their
 user-module checkpoint; `grid.tasks`: named obstacle specs with their task-module checkpoint and,
-if a task needs its own, a `time_limit_s`; `grid.train`: the cells trained on). A method's
+if a task needs its own, a `time_limit_s` and a `min_target_sep`; `grid.train`: the cells trained on). A method's
 `reversal_adapter` may say `cell` in its user or task slot, resolved per cell (`{user: cell, task:
 cell}` is the composed adapter), and a method's `model` or adapter slot may be given per user or per
 task, nested in either order (`model: {T1: …, T2: …}`, `user: {T2: {U1: …, U2: …}, …}`: the grid's
@@ -270,14 +275,14 @@ on a task, e.g. a task-module arm where the task has none, are named below it) a
 | Sweep | Agent | Grid | Takes |
 |---|---|---|---|
 | `study_T<t>_U<k>` (the protocols `configs/study_T1_U1.yaml` to `study_T5_U4.yaml`) | expert | the study's cell for one user on one task (under `condition_grid.yaml`, noise 1.0): flow control over tau (lambda 1), FRS over pinned_steps (the full reversal), on T2 to T5 both on the task's fine-tuned policy; MARS over n_reverse_steps × pinned_steps, on T2 to T5 with the vision task module; its `settings.yaml` goes into the protocol's `cells.settings` | ~2 min on T1, 10–15 min on an obstacle task |
-| `grid` | expert | Figure 2b: users {U1 … U4} × tasks {T1 … T5} at noise 1.0; teleop, flow control and FRS on each obstacle task's fine-tuned policy (each tuned on its paper's one knob), the vision task module alone and with the user module, and the fine-tuned policy with each user's module refitted on it (every MARS arm over the reversal depth × the pinned prefix) | seed 0 tuned in parallel parts (`--cells`, then `--merge <parts> --out grid_s0`); seeds 1–4 at its settings (`--module-seed k --fixed-settings .../grid_s0/settings.yaml --out grid_s<k>`); its runs are `grid_s<k>` (`grid_vision_s<k>` and `grid_ft_s<k>` merged on 2026-11-25) |
-| `grid_demo_time` | expert | Figure 2c: the grid's 16 obstacle cells against the time spent demonstrating each task (0.5, 1, 2, 5, 10, 20, 60 and 180 min); per budget MARS with a vision task module trained on that budget's demonstrations, the frozen policy fine-tuned on them with each user's module refitted, and flow control and FRS on that fine-tuned policy | a part per cell (`--cells`, then `--merge`), seed 0 tuned, seeds 1–2 at its settings; its runs are `demo_time_s<k>` (the three earlier sweeps' runs merged on 2026-11-25) |
+| `grid` | expert | Figure 2b: users {U1 … U4} × tasks {T1 … T5} on goal-free layouts at noise 0.8, the base `goal_free/base_v2` reading the scene as a picture; teleop, flow control and FRS on each obstacle task's fine-tune of the base (each tuned on its paper's one knob), the task module alone and with the user module, and the fine-tune with each user's module refitted on it (every MARS arm over the reversal depth × the pinned prefix). Built and played by `experiments/fig2b_grid.sh SEED`; seed 0 tuned, seeds 1-4 at its settings (`results/cursor_goal_free/cursor_sim/sweeps/grid_s<k>`) | about 20 h for seed 0 on two GPUs |
+| `grid_demo_time` | expert | Figure 2c: the grid's 16 obstacle cells against the time spent demonstrating each task (1, 2, 4, 8, 15 and 30 min); per budget MARS with the task module trained on that budget's demonstrations and the grid's user module, the base fine-tuned on them (flow control, FRS, and each user's module refitted on it), and teleop. Built and played by `experiments/fig2c_demo_time.sh SEED` (seeds 0-2) | |
 
 Times are on one RTX 6000 Ada. Settings only need re-tuning when something that can move them changes:
-the condition, a retrained module or a retrained policy. Retraining Figure 2c's vision task modules needs disk: a
-trainer's token store holds every scene's full tokens (1 MB each), 347k scenes and 364 GB at the 180-min budget, so
-train those one at a time and delete each store once its module is saved (a shared store filled the disk on
-2026-11-10, 1.09 TB after 28 modules).
+the condition, a retrained module or a retrained policy. The task modules need disk: a trainer's token store holds
+every scene's full tokens (about 1 MB each), 13 to 20 GB a task at 300 demonstrations, so the figure scripts remove a
+task's store once its last fine-tune has read it (a shared store filled the disk on 2026-11-10, 1.09 TB after 28
+modules).
 
 ## Conventions
 
@@ -394,11 +399,16 @@ Main parameters (`control:` and `task:` sections):
   the goal; touching one ends the trial with outcome `collision`. `{kind: disc, radius, along, offset,
   side}` puts one disc `along` the reach (a fraction) and `offset` across it; `{kind: wall, along,
   gap, gap_offset, radius: 0.03, extent: 0.25}` a row of touching discs across the reach with a gap;
-  `{kind: ring, around: goal | start, ring_radius: 0.14, radius: 0.02, gap: 0.16, gap_angle: 0}` an
-  arc of touching discs around the goal or the start, open by `gap` on the side facing away from the
-  reach and turned by `gap_angle` degrees. `side` (random | fixed) draws per trial the side the offset,
-  the gap or the turn goes to; a disc's `offset` and a ring's `gap_angle` may be a range [lo, hi],
-  drawn per trial. Layouts keep obstacles clear of the targets and the start and passable on screen
+  `{kind: ring, around: goal | start, ring_radius: 0.14, radius: 0.02, gap: 0.16}` an arc of touching
+  discs around the goal or the start, open by `gap`. Round the goal the gap is turned
+  `gap_away_from_start` degrees away from the start (0 faces the start, 180, the default, faces
+  directly away from it, behind the goal); round the start it is turned `gap_away_from_goal` degrees
+  away from the goal, alike. `side` (random | fixed) draws per trial the side the offset, the gap or
+  the turn goes to; a disc's `offset` and a ring's `gap_away_from_start` or `gap_away_from_goal` may
+  be a range [lo, hi], drawn per trial. A goal-free task (`lerobot.envs.cursor.obstacle_spec`) also
+  takes a ring `around: target` (one round every target), scattered discs (`kind: clutter`) and a
+  ring given by its `arc` in place of its `gap`, the degrees of the circle its discs span (`arc: 180`
+  is a half circle). Layouts keep obstacles clear of the targets and the start and passable on screen
   (an impossible spec is a "cannot place obstacles" error, which a sweep skips). The expert routes
   around obstacles (`env.plan_route`, a visibility graph over the discs inflated by a clearance), and
   demonstrations follow the expert's path, timed as one human-like movement; records carry each

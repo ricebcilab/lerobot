@@ -50,7 +50,7 @@ cells:
     users:
       U1: {corruption: {scale: [1.0, 0.25]}, adapter: cursor_sim/user_gain025y_expert_n100_s0}
     tasks:
-      T4: {obstacle: {kind: ring, around: goal, gap_angle: [15, 30]}, adapter: null}
+      T4: {obstacle: {kind: ring, around: goal, gap_away_from_start: [150, 165]}, adapter: null}
     noises: [1.0]
   trials: {tune: 200, test: 500}
   seed: 800

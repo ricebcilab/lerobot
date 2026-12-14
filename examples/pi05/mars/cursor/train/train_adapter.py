@@ -136,10 +136,11 @@ from cursor_sa import config  # noqa: E402
 from cursor_sa.agents import ExpertAgent, ExpertChunkAgent  # noqa: E402
 from lerobot.teleoperators.readout import DEADBAND, Readout, corruption_spec  # noqa: E402
 from cursor_sa.demos import (  # noqa: E402
-    DemoConfig, DemoSampler, augment_demos, demo_positions, frame_steps, make_demos, pad_steps, plan_reach,
+    DemoConfig, DemoSampler, augment_demos, copy_rng, demo_positions, draw_layouts, frame_steps, make_demos, pad_steps,
+    plan_reach, save_draws,
 )
-from lerobot.envs.cursor import (RENDER_PALETTE, SCENE_SIZE, Layouts, TaskConfig, obstacle_spec, render_views,  # noqa: E402
-                           sample_layouts)
+from lerobot.envs.cursor import (RENDER_PALETTE, SCENE_SIZE, Layouts, TaskConfig, obstacle_spec,  # noqa: E402
+                                 render_views)
 from cursor_sa.paths import adapter_dir, adapter_path, policy_path  # noqa: E402
 from cursor_sa.policy import load_policy  # noqa: E402
 from cursor_sa.dataset import SceneDataset, encoder_digest, store_name  # noqa: E402
@@ -148,22 +149,28 @@ from cursor_sa.steering import forward_flow, hide_goal, reverse_flow, to_action 
 
 from lerobot.policies.steering import (SCENE_SOURCES, TOKEN_GEOMETRIES, AdapterModules, Flow,  # noqa: E402
                                        LearnedTaskModule, LearnedUserModule, SceneEncoder, active_rows)
+from lerobot.policies.cursor_flow.modeling_cursor_flow import layout_prompts  # noqa: E402
 from lerobot.policies.cursor_flow.processor_cursor_flow import render_scene_array  # noqa: E402
 from lerobot.policies.steering.processor_steering import SCENE_VLM_PATH, STORED_SCENE_SOURCES  # noqa: E402
 
 # ---------------------------------------------------------------- data
 
 
-def layouts_for(args, obstacle, rng, n, p_free=0.0):
-    """n layouts of the task (a share p_free of them without its obstacle); a goal-free task (`args.goal_free`,
+def layout_task(args, obstacle):
+    """The task layouts are drawn in: the arguments' reach and obstacle; a goal-free task (`args.goal_free`,
     `args.palette`, `args.min_target_sep`, train_policy.py's flags; today's values when absent) draws them goal-free."""
-    task = TaskConfig(min_reach=args.reach[0], max_reach=args.reach[1], obstacle=obstacle,
+    return TaskConfig(min_reach=args.reach[0], max_reach=args.reach[1], obstacle=obstacle,
                       goal_free=getattr(args, "goal_free", False), palette=getattr(args, "palette", 0),
                       min_target_sep=getattr(args, "min_target_sep", TaskConfig.min_target_sep))
+
+
+def layouts_for(args, obstacle, rng, n, p_free=0.0):
+    """n layouts of the task (`layout_task`; a share p_free of them without its obstacle)."""
+    task = layout_task(args, obstacle)
     n_free = int(round(p_free * n)) if obstacle is not None else 0
-    parts = [sample_layouts(rng, n - n_free, tuple(args.targets), task)] if n - n_free else []
+    parts = [draw_layouts(rng, n - n_free, tuple(args.targets), task)] if n - n_free else []
     if n_free:
-        parts.append(sample_layouts(rng, n_free, tuple(args.targets), replace(task, obstacle=None)))
+        parts.append(draw_layouts(rng, n_free, tuple(args.targets), replace(task, obstacle=None)))
     return (Layouts.concat(parts) if len(parts) > 1 else parts[0]), task
 
 
@@ -378,15 +385,27 @@ def token_store(args):
     return SceneDataset(args.scene_store, args.token_source, args.render_size, encoder_digest(args.vlm), args.vlm)
 
 
+def prompt_rows(store, layouts, encoder, texts, encode=True):
+    """Every layout's store rows behind both prompts of a post-fusion picture policy (`texts`: one per colour, the
+    generic one last), encoded where the store lacks them (with `encode` False, a missing row raises LookupError):
+    int64 [B, 2], column 0 behind the goal's colour prompt (`layout_prompts`), column 1 behind the generic prompt.
+    `store.encoded` counts both columns' new rows."""
+    shown = store.rows_for(layouts, encoder, layout_prompts(texts, layouts.colors, layouts.goal), encode=encode)
+    encoded = store.encoded
+    hidden = store.rows_for(layouts, encoder, [texts[-1]] * len(layouts), encode=encode)
+    store.encoded += encoded
+    return np.stack([shown, hidden], 1)
+
+
 class ExpertData:
     """One split of expert calibration data: the demonstrations (a DemoSampler; `frames` its frame table, `jitter` and
-    `jitter_steps` its recovery labels, `store` and `reduction` its stored tokens, see `DemoSampler`) and, at every demo step, the expert's push (`push` [B, L, 2]
+    `jitter_steps` its recovery labels, `store`, `reduction` and `store_device` its stored tokens, see `DemoSampler`) and, at every demo step, the expert's push (`push` [B, L, 2]
     when given, else `expert_pushes`) and what the user's readout makes of it before noise."""
 
     def __init__(self, layouts, actions, lengths, policy, device, corruption, curl, frozen_noise=False, frames=None, push=None,
-                 jitter=0.0, jitter_steps=4, store=None, reduction=None):
+                 jitter=0.0, jitter_steps=4, store=None, reduction=None, store_device=None):
         self.sampler = DemoSampler(layouts, actions, lengths, policy.horizon, policy.hist, device, frames, jitter=jitter,
-                                   jitter_steps=jitter_steps, store=store, reduction=reduction)
+                                   jitter_steps=jitter_steps, store=store, reduction=reduction, store_device=store_device)
         if push is None:
             push = expert_pushes(layouts, demo_positions(layouts, actions))
         f32 = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=device)
@@ -408,20 +427,30 @@ def reads_scene(policy):
     return getattr(policy, "scene_source", None)
 
 
+def generic_prompt(policy):
+    """The prompt a post-fusion picture policy's scene (vlm_prefix, with prompts) is encoded behind when the goal is
+    hidden: its prompts' last, the generic one; None for any other policy (the encoder's fixed prompt)."""
+    prompts = getattr(policy, "prompts", None)
+    return prompts[-1] if reads_scene(policy) == "vlm_prefix" and prompts else None
+
+
 def policy_scene(args, policy, layouts, device, encoder, chunk=256):
     """A policy that reads the scene gets every layout's tokens of its source in `layouts.scene`, reduced by its own
     reduction: rendered and encoded by pi0.5 (`encoder`) on forked generators, so every later draw is a run without
-    them's, or kept full width in --policy-scene-store's SceneDataset, which a later run on the same layouts reads."""
+    them's, or kept full width in --policy-scene-store's SceneDataset, which a later run on the same layouts reads. A
+    post-fusion picture policy's scenes are encoded behind its generic prompt (`generic_prompt`): the goal hidden."""
     source = reads_scene(policy)
     if source is None or source in (layouts.scene or {}):
         return
+    prompt = generic_prompt(policy)
+    kw = {} if prompt is None else {"prompts": [prompt] * len(layouts)}
     with torch.random.fork_rng(devices=range(torch.cuda.device_count())):
         if args.policy_scene_store:
             store = SceneDataset(args.policy_scene_store, source, policy.image_size, encoder_digest(args.vlm), args.vlm)
-            rows = store.rows_for(layouts, encoder)
+            rows = store.rows_for(layouts, encoder, **kw)
             full = lambda lo: store.gather(rows[lo:lo + chunk])  # noqa: E731
         else:
-            array = render_scene_array(layouts, source, policy.image_size, encoder)
+            array = render_scene_array(layouts, source, policy.image_size, encoder, **kw)
             full = lambda lo: torch.as_tensor(array[lo:lo + chunk])  # noqa: E731
         reduce = ((lambda x: x) if policy.scene_rank is None
                   else (lambda x: (x.to(device).float() - policy.scene_mean) @ policy.scene_basis))
@@ -463,12 +492,15 @@ def expert_splits(args, obstacle, policy, device, rng, corruption, curl, p_free=
             layouts, task = layouts_for(args, obstacle, rng, n, p_free)
             tic = time.time()
             actions, lengths = make_demos(rng, layouts, task, allow_failed=True)
+        if args.kind == "task" and args.goal_free:  # its fine-tune's training data (train_policy.py --copies_from)
+            save_draws(adapter_dir(args.name) / f"draws_{split}.npz", layouts, actions, lengths)
         frames, push, stored, reduction = None, None, None, None
         if split == "train" and args.rigid_motions:  # before any scene: `Layouts.concat` refuses layouts that carry one
             push = expert_pushes(layouts, demo_positions(layouts, actions))
             mirror = curl is None  # a curl's handedness does not mirror: rotations and shifts only
             args.rigid_mirror = getattr(args, "rigid_mirror", True) is not False and mirror
-            layouts, actions, lengths, kept, push = augment_demos(np.random.default_rng([args.seed, 11]), layouts, actions, lengths,
+            copies = copy_rng(args.seed, len(layouts), getattr(args, "copies_per_demo", False))
+            layouts, actions, lengths, kept, push = augment_demos(copies, layouts, actions, lengths,
                                                                   args.rigid_motions, task, push=push, mirror=mirror)
             if getattr(args, "rigid_kept", None) is None:  # `train_task` sets it; a direct call starts the count here
                 args.rigid_kept = 0
@@ -490,7 +522,9 @@ def expert_splits(args, obstacle, policy, device, rng, corruption, curl, p_free=
                   f"({info['seconds']:.0f}s)", flush=True)
         elif args.scene_store is not None:
             store, started = token_store(args), time.time()
-            rows = store.rows_for(layouts, encoder)
+            # a post-fusion picture policy and its module read one tensor: both prompts, the goal shown per sample
+            rows = (store.rows_for(layouts, encoder) if generic_prompt(policy) is None
+                    else prompt_rows(store, layouts, encoder, policy.prompts))
             print(f"{split}: {len(layouts)} scenes, {store.encoded} newly encoded ({time.time() - started:.0f} s), "
                   f"store {store.path}", flush=True)
             stored = (store, rows, args.token_source)
@@ -505,11 +539,14 @@ def expert_splits(args, obstacle, policy, device, rng, corruption, curl, p_free=
                 print(f"train: a token reduction to width {args.scene_rank}, {100 * args.scene_kept:.1f}% of the token {what} "
                       f"kept", flush=True)
             reduction = args.scene_reduction if stored is not None else None   # the resident tokens: the module reduces
-        policy_scene(args, policy, layouts, device, encoder)
+        if stored is None or generic_prompt(policy) is None:  # else the policy reads the module's tokens from the store
+            policy_scene(args, policy, layouts, device, encoder)
         out[split] = ExpertData(layouts, actions, lengths, policy, device, corruption, curl,
                                 frozen_noise=split == "train" and args.frozen_noise, frames=frames, push=push,
                                 jitter=args.jitter if split == "train" else 0.0, jitter_steps=args.jitter_steps,
-                                store=stored, reduction=reduction)
+                                store=stored, reduction=reduction,
+                                store_device=device if stored is not None and getattr(args, "scene_on_device", False)
+                                else None)
         # the originals come first: their seconds, not the moved copies'
         print(f"{split}: {n} demonstrations ({lengths[:n].sum() * task.dt:.0f} s of demonstrating) and the expert's pushes "
               f"({time.time() - tic:.0f}s)", flush=True)
@@ -561,7 +598,7 @@ def closed_loop_splits(args, policy, model, device, rng):
         adapters, task = {name: AdapterModules.load(adapter_path(name), device)}, arm_task(arm)
         tic, first = time.time(), len(records)
         for start in range(0, args.closed_loop_trials, 500):
-            layouts = sample_layouts(rng, min(500, args.closed_loop_trials - start), tuple(args.targets), task)
+            layouts = draw_layouts(rng, min(500, args.closed_loop_trials - start), tuple(args.targets), task)
             parts.append(layouts)
             records += run_trials(arm, layouts, ExpertAgent(), readout_for(arm, rng), policy, adapters, device)
         mine = records[first:]
@@ -678,8 +715,8 @@ def expert_check(policy, data, args, user=None, task=None, n=2048):
     """Open loop on held-out demo states, at full reversal: how well the regenerated chunk heads where the
     label does (cosine of their displacements, over active commands), with no module, the user module, and
     the task module with it (and how often the regenerated chunks collide)."""
-    obs, chunk, push, core, _, _ = data.sample(n)
-    free, active = hide_goal(obs), active_rows(push, DEADBAND)
+    obs, chunk, push, core, i, _ = data.sample(n)
+    free, active = data.sampler.hide(obs, i), active_rows(push, DEADBAND)
     bci = bci_command(policy, core, draw_sigma(args, n, push.device))
     out = {}
     variants = [("none", None, None), ("user", user, None)] + ([("composed", user, task)] if task is not None else [])
@@ -774,6 +811,10 @@ def train_task(args, policy, device, rng):
     (seeded by `train`), each later one from a fresh stream of `args.seed` (numpy and torch), so every entry's
     demonstrations are those of the single-context module for it: the pooled arm trains on the per-task modules'
     demonstrations together."""
+    if generic_prompt(policy) is not None and (args.token_source != "vlm_prefix" or args.scene_store is None
+                                               or args.scene_rank or args.render_size != policy.image_size):
+        raise SystemExit("a task module on a post-fusion picture policy reads the policy's own tokens: --token-source "
+                         "vlm_prefix with --scene-store, no --scene-rank, --render-size the policy's image size")
     encoder = SceneEncoder(args.vlm, device) if args.token_source.startswith("vlm_") or reads_scene(policy) else None
     entries = entries_of(args)
     args.rigid_kept = 0 if args.rigid_motions else None
@@ -785,7 +826,8 @@ def train_task(args, policy, device, rng):
             if j:  # every entry after the first draws as a single-context run of it does: the seed's numpy and torch streams
                 rng = np.random.default_rng(args.seed)
                 torch.manual_seed(args.seed)
-            data = expert_splits(args, obstacle_spec(e["obstacle"]), policy, device, rng, *corruption_spec(e["corruption"]),
+            data = expert_splits(args, obstacle_spec(e["obstacle"], goal_free=args.goal_free), policy, device, rng,
+                                 *corruption_spec(e["corruption"]),
                                  args.p_free, encoder)
             pairs.append((data, AdapterModules.load(adapter_path(e["user_module"]), device).user.requires_grad_(False)))
     finally:
@@ -812,7 +854,7 @@ def train_task(args, policy, device, rng):
         loss, fm_parts = task_loss(policy, task, seen, chunk, z, t, args.lambda_id)
         parts["fm"].append(fm_parts["fm"])
         if args.lambda_field:  # the user's commands, through the frozen user module and this task module
-            free = hide_goal(obs)
+            free = data["train"].sampler.hide(obs, i)
             latent = reverse_flow(policy, free, chunk / policy.action_scale, args.flow_steps, args.flow_steps, adapted)
             bci = bci_command(policy, core, draw_sigma(args, args.batch, device), data["train"].noise_at(i, k))
             weight = (active_rows(push, DEADBAND) & obs["obstacle_mask"].any(1)).float()  # on the obstacle-free layouts T stays I
@@ -853,7 +895,11 @@ def train_task(args, policy, device, rng):
             save_module(args, "task", task, f"{args.name}_step{parts['step']}", step=parts["step"])
         return val
 
-    save(args, "task", task, _train_module(task, args.steps, args.lr, batch_loss, validate, args.log_every))
+    def batch_loss_at(step):  # with --bf16 under bfloat16 autocast: the weights and the validation stay float32
+        with torch.autocast(torch.device(device).type, dtype=torch.bfloat16, enabled=args.bf16):
+            return batch_loss(step)
+
+    save(args, "task", task, _train_module(task, args.steps, args.lr, batch_loss_at, validate, args.log_every))
 
 
 # ---------------------------------------------------------------- the user module
@@ -1018,6 +1064,8 @@ def parse_args(argv=None):
                    "fits it uncentred (the tokens' constant part kept: a zero mean, the second moment's top directions)")
     p.add_argument("--scene-store", help="task, vlm_image / vlm_prefix: a folder (created if missing) whose disk token store "
                    "holds the scenes' tokens, gathered per batch, instead of the device (default: the device)")
+    p.add_argument("--scene-on-device", action="store_true", help="with --scene-store: each split's tokens loaded onto "
+                   "the device once and picked there per batch, the same tokens without the per-batch copy from the store")
     p.add_argument("--policy-scene-store", help="a --model that reads the scene (a fine-tune on a task module's view): a "
                    "folder whose disk token store keeps its layouts' full-width tokens, so a later run on the same layouts "
                    "reads them instead of encoding them (default: encoded for this run only)")
@@ -1035,6 +1083,12 @@ def parse_args(argv=None):
     p.add_argument("--jitter-steps", type=int, default=4, help="task: the steps of the chunk that take that move back out")
     p.add_argument("--rigid-motions", type=int, default=0, help="task: up to this many copies of every training demonstration "
                    "under random rigid motions of the screen, their pushes moved with them (0: off)")
+    p.add_argument("--copies-per-demo", action="store_true", help="task, with --rigid-motions: each demonstration's "
+                   "copies drawn from its own stream (the seed and its place in the order), so a time budget's copies "
+                   "begin with every smaller budget's of the seed, rows its store already holds (the curve; default: one "
+                   "stream for all, as the grid)")
+    p.add_argument("--bf16", action="store_true", help="task: the training losses under bfloat16 autocast (the weights and "
+                   "the validation stay float32), as train_policy.py --bf16 (the curve)")
     p.add_argument("--teacher", help="task: demonstrations are this parametric task module's oracle_task rollouts (hits only, "
                    "resampled to the policy's step rate) instead of the scripted expert's")
     p.add_argument("--teacher-chunk", type=int, default=500, help="task: layouts per teacher rollout batch")
@@ -1045,6 +1099,11 @@ def parse_args(argv=None):
     p.add_argument("--layers", type=int, default=2, help="task: cross-attention layers")
     p.add_argument("--targets", type=int, nargs=2, default=[4, 4], help="min and max targets per layout")
     p.add_argument("--reach", type=yaml.safe_load, nargs=2, default=[0.35, 0.5], help="min and max reach (null: none)")
+    p.add_argument("--goal-free", action="store_true", help="layouts drawn without the goal (every rule over every "
+                   "target, the validity rule on: cursor_sa.demos.draw_layouts), as train_policy.py's --goal_free")
+    p.add_argument("--palette", type=int, default=0, help="with --goal-free: target colours drawn from this many")
+    p.add_argument("--min-target-sep", type=float, default=TaskConfig.min_target_sep,
+                   help="the targets' least distance apart")
     p.add_argument("--step-rank", type=int, help="user: matrices shared by the chunk's steps (default: every step's free)")
     p.add_argument("--cross-step-rank", type=int, default=0, help="user: rank of the coupling between the chunk's steps")
     p.add_argument("--cross-step-dims", type=dim_indices, help="user: the dims the coupling covers, a comma list of "
@@ -1070,8 +1129,8 @@ def parse_args(argv=None):
         p.error("--teacher-chunk must be positive")
     if args.teacher and args.demo_seconds is not None:
         p.error("--teacher draws --n-demos hits: a --demo-seconds budget is the scripted expert's")
-    if args.token_geometry == "relative" and args.token_source in ("discs", "vlm_prefix"):
-        p.error("--token-geometry relative needs screen tokens: --token-source vlm_image or cnn")
+    if args.token_geometry == "relative" and args.token_source == "discs":
+        p.error("--token-geometry relative needs screen tokens: --token-source vlm_image, vlm_prefix or cnn")
     if args.token_source == "vlm_views":
         if args.token_geometry == "relative":
             p.error("vlm_views: nothing derived from the cursor's position enters the scene tokens: no --token-geometry relative")
@@ -1112,8 +1171,10 @@ def parse_args(argv=None):
         p.error("--jitter-steps must be at least 1")
     if args.rigid_motions < 0:
         p.error("--rigid-motions must not be negative")
-    if args.kind != "task" and (args.jitter or args.rigid_motions):
-        p.error("--jitter and --rigid-motions are for --kind task")
+    if args.kind != "task" and (args.jitter or args.rigid_motions or args.bf16):
+        p.error("--jitter, --rigid-motions and --bf16 are for --kind task")
+    if args.copies_per_demo and not args.rigid_motions:
+        p.error("--copies-per-demo draws the copies of --rigid-motions")
     if args.rigid_motions and args.teacher:
         p.error("--rigid-motions moves the scripted expert's demonstrations: no --teacher")
     if args.pooled:
@@ -1138,7 +1199,7 @@ def parse_args(argv=None):
         p.error("--cross-step-dims needs --cross-step-rank")
     if args.kind == "user" and args.obstacle is not None:
         p.error("a user module calibrates on the open field: no --obstacle")
-    args.obstacle = obstacle_spec(args.obstacle)
+    args.obstacle = obstacle_spec(args.obstacle, "--obstacle", goal_free=args.goal_free)
     return args
 
 

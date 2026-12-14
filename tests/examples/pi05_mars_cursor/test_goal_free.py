@@ -14,9 +14,8 @@ from lerobot.envs.cursor import (
     goal_free_layout,
     move_layouts,
     obstacle_spec,
-    plan_route,
     sample_layouts,
-    straight_blocked,
+    segment_distance,
 )
 
 T2 = {"kind": "disc", "radius": 0.05, "along": 0.5, "offset": [0.008, 0.015]}
@@ -27,7 +26,7 @@ T4 = {
     "ring_radius": 0.10,
     "radius": 0.015,
     "gap": 0.12,
-    "gap_angle": [15, 30],
+    "gap_away_from_start": [150, 165],
 }
 T5 = {"kind": "ring", "around": "start"}
 # the code before the goal-free path: an old layout's hash, and a plain layout's scene-cache and store keys
@@ -62,35 +61,12 @@ def test_the_goal_is_drawn_after_a_layout_that_never_saw_it():
             assert abs(np.mean(rank == lay.goal) - 0.25) < 0.05
 
 
-def test_every_obstacle_task_is_passable_to_every_target_and_blocks_as_designed():
-    for spec, always, n in (
-        (T2, True, 20),
-        (T4, True, 8),
-        (T5, True, 20),
-        (T3, False, 20),
-    ):  # T4 is the slow one
-        lay = sample_layouts(np.random.default_rng(1), n, 4, cfg(spec))
-        blocked = []
-        for t in range(4):  # every target as the goal in turn
-            lay.goal[:] = t
-            blocked.append(straight_blocked(lay))
-            for b in range(len(lay)):
-                discs, others = lay.real_obstacles(b), np.delete(lay.targets[b], t, 0)
-                avoid = np.concatenate([others, np.full((3, 1), 0.05)], 1)
-                assert any(
-                    plan_route(lay.start[b], lay.targets[b, t], discs, c, avoid=avoid) is not None
-                    for c in (0.05, 0.03, 0.015)
-                )
-        share = np.mean(blocked)
-        assert share == 1.0 if always else 0.25 < share < 0.55, (spec, share)
-
-
 def test_goal_free_refuses_what_needs_the_goal_and_colours_follow_the_layout():
     for bad in (
         {"kind": "ring", "around": "goal"},
         {"kind": "wall", "along": 0.5, "gap": 0.16},
         {"kind": "disc", "radius": 0.05, "along": 0.5, "decoy": "any"},
-        {"kind": "ring", "around": "start", "gap_angle": [15, 30]},
+        {"kind": "ring", "around": "start", "gap_away_from_goal": [150, 165]},  # its gap's direction is drawn
     ):
         with pytest.raises(ValueError):
             obstacle_spec(bad, goal_free=True)
@@ -109,23 +85,43 @@ def test_goal_free_refuses_what_needs_the_goal_and_colours_follow_the_layout():
     assert digest.hexdigest() == OLD_PATH
 
 
-def test_a_goal_free_arm_draws_coloured_layouts_and_its_tokens_are_keyed_by_colour():
-    from cursor_sa import config
-    from cursor_sa.dataset import layout_digests
-    from cursor_sa.session import arm_task
-    from run_sweep import scene_digest
+def test_clutter_keeps_its_start_clearance_free():
+    lay = sample_layouts(np.random.default_rng(4), 100, 4, cfg({**T3, "start_clearance": 0.12}))
+    edge = np.linalg.norm(lay.obstacles[..., :2] - lay.start[:, None], axis=-1) - lay.obstacles[..., 2]
+    assert (edge[lay.obstacle_mask] >= 0.12).all()
+    assert (lay.obstacle_mask.sum(1) == 12).all()  # every disc still placed
 
-    arm = config.load_arm("condition_goal_free.yaml")
-    task = arm_task(arm)
-    assert task.goal_free and task.palette == 6 and task.min_target_sep == 0.25
-    lay = sample_layouts(np.random.default_rng(0), 4, tuple(arm["targets"]), task)
-    recoloured = lay[:]
-    recoloured.colors = lay.colors[:, ::-1].copy()
-    assert scene_digest(lay, "vlm_image", 224) != scene_digest(recoloured, "vlm_image", 224)
-    assert all(a != b for a, b in zip(layout_digests(lay, 224), layout_digests(recoloured, 224), strict=True))
-    plain = sample_layouts(np.random.default_rng(0), 4, (4, 4), TaskConfig())
-    assert scene_digest(plain, "vlm_image", 224) == PLAIN_DIGESTS[0]  # a layout without colours keeps its key
-    assert layout_digests(plain, 224)[0] == PLAIN_DIGESTS[1]
+
+def test_a_half_ring_round_the_start_stands_between_it_and_every_target():
+    half = {"kind": "ring", "around": "start", "arc": 180}
+    with pytest.raises(ValueError, match="not both"):
+        obstacle_spec({**half, "gap": 0.2}, goal_free=True)  # its arc or its gap
+    with pytest.raises(ValueError, match="below 360"):
+        obstacle_spec({**half, "arc": 360}, goal_free=True)
+    with pytest.raises(ValueError, match="need a goal-free task"):
+        obstacle_spec(half)
+    lay = sample_layouts(np.random.default_rng(5), 40, 4, cfg(half))
+    for start, targets, discs in zip(lay.start, lay.targets, lay.obstacles, strict=True):
+        rel = discs[:, :2] - start
+        assert np.allclose(np.linalg.norm(rel, axis=1), 0.14) and np.allclose(discs[:, 2], 0.02)
+        angles = np.sort(np.arctan2(rel[:, 1], rel[:, 0]))
+        steps = np.diff(np.concatenate([angles, angles[:1] + 2 * np.pi]))
+        assert np.isclose(np.degrees(steps.max()), 180)  # the discs span half the circle, the rest open
+        for target in targets:  # no target's straight line leaves through the open half
+            assert (segment_distance(start, target, discs[:, :2]) < discs[:, 2]).any()
+
+
+def test_a_ring_round_the_start_turns_its_gap_away_from_the_targets():
+    turned = {"kind": "ring", "around": "start", "arc": 180, "gap_away_from_targets": [60, 90]}
+    with pytest.raises(ValueError, match="only a goal-free ring round the start"):
+        obstacle_spec({**T4, "gap_away_from_targets": 90}, goal_free=True)
+    lay = sample_layouts(np.random.default_rng(6), 40, 4, cfg(turned))
+    for start, targets, discs in zip(lay.start, lay.targets, lay.obstacles, strict=True):
+        reach = targets - start
+        toward = (reach / np.linalg.norm(reach, axis=1, keepdims=True)).sum(0)  # the targets' mean direction
+        gap = start - discs[:, :2].mean(0)  # the open half faces away from the middle of the discs
+        turn = np.degrees(np.arccos(gap @ toward / np.linalg.norm(gap) / np.linalg.norm(toward)))
+        assert 60 - 1e-6 <= turn <= 90 + 1e-6
 
 
 def test_check_base_scores_a_policy_alone_with_the_goal_shown(tmp_path, monkeypatch):
@@ -147,6 +143,8 @@ def test_check_base_scores_a_policy_alone_with_the_goal_shown(tmp_path, monkeypa
             "condition_goal_free.yaml",
             "--trials",
             "8",
+            "--min-target-sep",  # a task's own spacing (T4's rings need the room)
+            "0.35",
             "--out",
             str(tmp_path / "out"),
             "--device",
@@ -155,101 +153,25 @@ def test_check_base_scores_a_policy_alone_with_the_goal_shown(tmp_path, monkeypa
     )
     out = json.loads((tmp_path / "out" / "goal_given_tiny.json").read_text())
     assert out["trials"] == 8 and 0 <= out["hits"] <= 1 and out["policy"] == "tiny" and out["seed"] == 820
+    assert out["min_target_sep"] == 0.35
 
 
-def test_one_speed_demonstrations_peak_near_full_deflection_and_a_push_moves_max_speed(tmp_path):
-    from cursor_sa import config
-    from cursor_sa.demos import make_demos
-    from cursor_sa.policy import FlowPolicy
-    from cursor_sa.session import arm_task
-    from cursor_sa.steering import MAX_SPEED, SharedController
-
-    task = arm_task(config.load_arm("condition_goal_free.yaml"))
-    lay = sample_layouts(np.random.default_rng(0), 300, 4, task)
-    actions, lengths = make_demos(np.random.default_rng(1), lay, task)
-    peak = np.array(
-        [np.linalg.norm(a[:n], axis=-1).max() / task.dt for a, n in zip(actions, lengths, strict=True)]
-    )
-    # the demonstrator records at the speed the cursor plays: the study's, half the old demonstrations' (about 1 screen/s)
-    assert 0.39 < np.median(peak) < 0.6 and 0.65 * MAX_SPEED < np.median(peak) < 1.0 * MAX_SPEED
-    ctl = SharedController(FlowPolicy(), lay[:1], "teleop")
-    np.testing.assert_allclose(np.linalg.norm(ctl.act(np.array([[1.0, 0.0]]))), MAX_SPEED * task.dt)
-    assert ctl.cycle == ctl.execute  # one control step plays one planned step
-    for gone in ("speed_gain: 0.5", "gain_mode: time"):  # no second speed to set
-        arm = tmp_path / "slow.yaml"
-        arm.write_text(f"extends: {config.CONFIG_DIR / 'base.yaml'}\ncontrol:\n  {gone}\n")
-        with pytest.raises(ValueError, match="unknown key"):
-            config.load_arm(arm)
-
-
-def test_coloured_targets_render_in_their_colours():
-    from lerobot.envs.cursor import TARGET_COLORS, render_layouts
-
-    plain = Layouts(
-        np.array([[0.5, 0.5]]),
-        np.array([[[0.2, 0.3], [0.8, 0.6]]]),
-        np.ones((1, 2), bool),
-        np.array([0]),
-        np.array([[[0.5, 0.2, 0.05]]]),
-        np.ones((1, 1), bool),
-    )
-    assert hashlib.sha256(render_layouts(plain, 224).tobytes()).hexdigest() == PLAIN_RENDER  # unchanged
-    coloured = plain[:]
-    coloured.colors = np.array([[0, 1]])
-    picture = render_layouts(coloured, 224)[0]
-    for (x, y), c in zip(coloured.targets[0], coloured.colors[0], strict=True):
-        centre = picture[:, int(y * 224), int(x * 224)].astype(int)
-        assert np.abs(centre - np.array(TARGET_COLORS[c][1])).max() <= 3
-
-
-def test_shown_samples_name_the_goals_colour_and_hidden_ones_the_generic_prompt():
+def test_a_post_fusion_sampler_flags_the_goal_exactly_where_its_scene_named_it():
+    """Post fusion fixes each demonstration's prompt at encoding: the goal flag (which the goal readout's loss reads)
+    sits on the demonstrations encoded behind their goal's colour and nowhere else, and no further dropout applies."""
     import torch
     from cursor_sa.demos import DemoSampler, make_demos
-    from cursor_sa.policy import FlowPolicy
-    from cursor_sa.steering import hide_goal, observation
-
-    from lerobot.envs.cursor import TARGET_COLORS
-    from lerobot.policies.cursor_flow.modeling_cursor_flow import prompt_texts
 
     task = cfg(None)
     lay = sample_layouts(np.random.default_rng(4), 20, 4, task)
     actions, lengths = make_demos(np.random.default_rng(5), lay, task)
-    policy = FlowPolicy(
-        target_tokens=False,
-        scene_source="vlm_image",
-        scene_dim=8,
-        scene_tokens=4,
-        image_size=32,
-        prompt_tokens=3,
-        prompt_dim=6,
-        prompts=prompt_texts([n for n, _ in TARGET_COLORS]),
-    )
+    shown = np.random.default_rng(6).random(20) >= 0.25
+    sampler = DemoSampler(lay, actions, lengths, 16, 4, "cpu", shown=shown)
     torch.manual_seed(0)
-    obs, _, i, _ = DemoSampler(lay, actions, lengths, 16, 4, "cpu").sample(
-        512, goal_dropout=0.25, indexed=True
-    )
-    rows, shown = policy.prompt_rows(obs), obs["goal"].any(1)
-    goal_colour = torch.as_tensor(lay.colors[np.arange(len(lay)), lay.goal])[i]
-    assert torch.equal(rows[shown], goal_colour[shown]) and (rows[~shown] == 6).all()
-    assert abs((~shown).float().mean().item() - 0.25) < 0.06
-    seen = observation(lay, lay.start, np.zeros((20, 4, 2)), goal_given=True)
-    assert torch.equal(policy.prompt_rows(seen), torch.as_tensor(lay.colors[np.arange(20), lay.goal]))
-    assert (policy.prompt_rows(hide_goal(seen)) == 6).all()
-
-
-def test_results_of_two_controllers_do_not_mix():
-    from cursor_sa import config
-    from cursor_sa.records import arm_fields
-    from cursor_sa.steering import MAX_SPEED
-    from run_sweep import check_controller
-
-    assert (
-        arm_fields(config.load_arm("base.yaml"))["max_speed"] == MAX_SPEED
-    )  # every trial record says its controller
-    check_controller({"max_speed": MAX_SPEED}, "here")
-    for old in ({}, {"max_speed": 1.2}):  # a run from before the one-speed change, or another speed
-        with pytest.raises(ValueError, match="controller"):
-            check_controller(old, "--merge part")
+    obs, _, i, _ = sampler.sample(512, indexed=True)
+    assert torch.equal(obs["goal"].any(1), torch.as_tensor(shown)[i])
+    with pytest.raises(ValueError, match="fixed"):
+        sampler.sample(8, goal_dropout=0.25)
 
 
 def test_the_proposed_time_limits_cover_the_demonstrations(tmp_path):
@@ -282,74 +204,55 @@ def test_the_proposed_time_limits_cover_the_demonstrations(tmp_path):
     )  # what the policies imitate fits
 
 
-def test_a_prefix_bases_scenes_are_encoded_behind_the_goals_colour_or_the_generic_prompt(
-    tmp_path, monkeypatch
-):
-    """goal-given on a post-fusion base: its layouts' prefix tokens are made behind the prompt naming each goal's
-    colour, cached under a digest that carries the prompts; a sweep's go behind its generic prompt."""
-    import json
-
-    import check_base
-    from _view_stub import TokenStub
+def test_drawn_layouts_are_demonstrable_to_every_target():
     from cursor_sa import config
-    from cursor_sa.policy import CursorFlowPolicy, FlowPolicy
+    from cursor_sa.demos import draw_layouts, make_demos
     from cursor_sa.session import arm_task
-    from run_sweep import scene_digest
 
-    from lerobot.envs.cursor import TARGET_COLORS
-    from lerobot.policies.cursor_flow.modeling_cursor_flow import prompt_texts
+    task = arm_task(config.load_arm("condition_goal_free.yaml", {"obstacle": T3, "time_limit_s": 4.0}))
+    layouts = draw_layouts(np.random.default_rng(0), 12, (4, 4), task)  # the rule redraws trial 7 of these
+    for b in range(len(layouts)):
+        each = Layouts.concat([layouts[[b]]] * 4)
+        each.goal = np.arange(4)
+        _, lengths = make_demos(np.random.default_rng(1), each, task, allow_failed=True)
+        assert (lengths > 0).all(), b
 
-    seen = []
 
-    class Encoder(TokenStub):
-        def prefix_tokens(self, images, batch=64, prompts=None):
-            seen.append(list(prompts))
-            return super().prefix_tokens(images, batch, prompts)
+def test_a_draw_spread_over_processes_is_the_draw_one_process_makes():
+    """Every trial's layout comes from its own stream: drawn in worker processes, the layouts are byte for byte the ones
+    one process draws (the validity rule's refusals included), and the caller's stream goes on as it would have."""
+    from cursor_sa import config
+    from cursor_sa.demos import draw_layouts
+    from cursor_sa.session import arm_task
 
-    monkeypatch.setattr(check_base, "policy_path", lambda name: tmp_path / name)
-    monkeypatch.setattr(check_base, "SceneEncoder", Encoder)
-    texts = prompt_texts([name for name, _ in TARGET_COLORS])
-    model = FlowPolicy(
-        d_model=16,
-        layers=1,
-        heads=2,
-        d_ff=32,
-        target_tokens=False,
-        scene_source="vlm_prefix",
-        scene_geometry="relative",
-        prompts=texts,
-    )
-    CursorFlowPolicy.wrapping(model).save_pretrained(tmp_path / "prefix")
-    check_base.main(
-        [
-            "goal-given",
-            "--policy",
-            "prefix",
-            "--arm",
-            "condition_goal_free.yaml",
-            "--trials",
-            "8",
-            "--out",
-            str(tmp_path / "out"),
-            "--device",
-            "cpu",
-        ]
-    )
-    arm = config.load_arm("condition_goal_free.yaml", {"mode": "teleop"})
-    lay = sample_layouts(
-        np.random.default_rng(820), 8, tuple(arm["targets"]), arm_task(arm)
-    )  # the tool's layouts
-    assert seen == [[texts[lay.colors[b, lay.goal[b]]] for b in range(8)]]
-    assert json.loads((tmp_path / "out" / "goal_given_prefix.json").read_text())["trials"] == 8
-    (file,) = (tmp_path / "out" / "scene").glob("goal_given_vlm_prefix_224_*.npy")
-    assert file.name.endswith(scene_digest(lay, "vlm_prefix", 224, prompts=seen[0]) + ".npy")
-    assert scene_digest(lay, "vlm_prefix", 224) not in file.name
-    # the arms play the goal hidden: a sweep's prefix scenes go behind such a base's generic prompt
-    from run_sweep import scene_prompt
+    task = arm_task(config.load_arm("condition_goal_free.yaml", {"obstacle": T3, "time_limit_s": 4.0}))
+    one, many = np.random.default_rng(0), np.random.default_rng(0)
+    a = draw_layouts(one, 12, (4, 4), task)  # the rule redraws trial 7 of these
+    b = draw_layouts(many, 12, (4, 4), task, workers=3)
+    for name in ("start", "targets", "mask", "goal", "obstacles", "obstacle_mask", "colors"):
+        assert getattr(a, name).tobytes() == getattr(b, name).tobytes(), name
+    assert one.bit_generator.seed_seq.n_children_spawned == many.bit_generator.seed_seq.n_children_spawned
+    assert one.integers(2**62) == many.integers(2**62)
 
-    from lerobot.policies.cursor_flow.modeling_cursor_flow import PROMPT_FREE
 
-    assert (
-        scene_prompt({"post": model, "old": FlowPolicy()}) == PROMPT_FREE
-        and scene_prompt({"old": FlowPolicy()}) is None
-    )
+def test_two_writers_of_one_draw_file_at_once_both_finish(tmp_path, monkeypatch):
+    """Sweep shards that all miss the draw cache write its file at once: each writes its own temporary file, so both
+    finish whichever renames last, and the file reads back whole."""
+    import os
+
+    from cursor_sa.demos import load_draws, save_draws
+
+    layouts = sample_layouts(np.random.default_rng(0), 2, (2, 2), cfg(T2))
+    file, actions, lengths = tmp_path / "draw.npz", np.zeros(0), np.zeros(0, dtype=np.int64)
+    replace, raced = os.replace, []
+
+    # another shard writes and renames the file between this writer's write and its rename
+    def racing(src, dst):
+        if not raced:
+            raced.append(src)
+            save_draws(file, layouts, actions, lengths)
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", racing)
+    save_draws(file, layouts, actions, lengths)
+    assert raced and load_draws(file)[0].targets.tobytes() == layouts.targets.tobytes()

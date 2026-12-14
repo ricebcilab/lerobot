@@ -30,9 +30,15 @@ target" where --goal_dropout hides it. No rigid copies; the layouts have no obst
 --fusion post reads the prompt as pi0.5 does: its language model run over the picture behind the prompt (vlm_prefix,
 the image positions of its last hidden state), so the picture's tokens carry what the prompt names; the policy reads
 no prompt tokens. Each demonstration is encoded once, behind its goal's colour or the generic prompt (shown in a share
-1 - --goal_dropout of the demonstrations, drawn per demonstration). --goal_readout (pre fusion) adds the goal readout
-token and its regression loss (FlowPolicy goal_readout, weight --readout_weight) on the samples with the goal shown;
---curriculum N shows the goal in every sample for the first N steps, then reaches --goal_dropout linearly over N more.
+1 - --goal_dropout of the demonstrations, drawn per demonstration; the goal flag then sits on exactly those, with no
+further dropout). --goal_readout adds the goal readout token and its regression loss (FlowPolicy goal_readout, weight
+--readout_weight) on the samples with the goal shown; --curriculum N (pre fusion) shows the goal in every sample for the first N steps, then reaches --goal_dropout linearly over N more.
+--init of a post-fusion picture policy (the goal-free base, base_v2) with --copies_from <task module> fine-tunes it on
+that module's data: its demonstrations and rigid copies (`augment_demos` from default_rng([seed, 11]), mirrored as the
+module's were), every layout read from the module's scene store behind its goal's colour prompt and behind the generic
+one (`train_adapter.prompt_rows`; nothing is encoded anew when the draws match, and a draw unlike the module's is
+refused), the goal shown per sample as --goal_dropout draws it. The base's inputs are kept (picture, prompts, goal
+readout and its loss; no new head); the scorer names every goal by its colour.
 --demo_seconds trains on as many demonstrations as fit in that much demonstrating, drawn as the adapter
 trainer draws them (train_adapter.budget_demos), so a task module given the same budget and seed sees the same
 ones. --eval_steps picks how long the policy trains: at those steps and the last it scores the EMA weights alone
@@ -66,8 +72,8 @@ import yaml
 
 from cursor_sa import config
 from cursor_sa.agents import make_agent
-from cursor_sa.demos import DemoSampler, augment_demos, make_demos
-from lerobot.envs.cursor import SCENE_SIZE, TARGET_COLORS, obstacle_spec, sample_layouts
+from cursor_sa.demos import DemoSampler, augment_demos, copy_rng, draw_layouts, load_draws, make_demos
+from lerobot.envs.cursor import SCENE_SIZE, TARGET_COLORS, obstacle_spec
 from lerobot.policies.cursor_flow import make_cursor_flow_pre_post_processors
 from lerobot.policies.cursor_flow.modeling_cursor_flow import layout_prompts, prompt_texts
 from lerobot.policies.cursor_flow.processor_cursor_flow import render_scene_array
@@ -75,8 +81,9 @@ from lerobot.policies.steering import AdapterModules, SceneEncoder
 from lerobot.policies.steering.processor_steering import SCENE_VLM_PATH
 from cursor_sa.paths import adapter_dir, adapter_path, policy_path
 from cursor_sa.policy import CursorFlowPolicy, FlowPolicy, load_policy
+from cursor_sa.dataset import SceneDataset, encoder_digest
 from cursor_sa.session import arm_task, readout_for, run_trials
-from train.train_adapter import budget_demos, layouts_for
+from train.train_adapter import budget_demos, layout_task, layouts_for, prompt_rows
 
 ENCODE_CHUNK = 4096                # layouts rendered, encoded and reduced at a time (a 3 h budget's copies: 343 GB full width)
 RESIDENT_SCENE_BYTES = 4 << 30     # a split's reduced scene tokens past this stay on the host, gathered per batch
@@ -110,13 +117,41 @@ class Throttle:
         self.tic = time.perf_counter()
 
 
+# kept free on the device for a fine-tune's training, beside the tokens held there: base_v2 at batch 1024 under bf16
+# peaks at 8.1 GiB allocated, 11.7 GiB with the allocator's cache
+TRAINING_BYTES = 14 * 2**30
+
+
+def device_free(device):
+    """The bytes free on a CUDA device now (this process's unused cache returned first); None on any other device."""
+    if torch.device(device).type != "cuda":
+        return None
+    torch.cuda.empty_cache()
+    return torch.cuda.mem_get_info(device)[0]
+
+
+def hold_tokens(samplers, device):
+    """--scene_on_device: every split's store tokens onto `device` (`DemoSampler.hold`) when they fit there with
+    TRAINING_BYTES left for the training; otherwise the batches stay gathered from the store (the same tokens, about
+    four times slower a step). Says which."""
+    needed, free = sum(s.store_bytes() for s in samplers.values()), device_free(device)
+    if free is not None and needed + TRAINING_BYTES > free:
+        print(f"scene tokens gathered from the store: {needed / 2**30:.1f} GiB do not fit on {device} beside the "
+              f"training ({free / 2**30:.1f} GiB free, {TRAINING_BYTES / 2**30:.0f} GiB kept for the training)", flush=True)
+        return
+    for sampler in samplers.values():
+        sampler.hold(device)
+    print(f"scene tokens held on {device}: {needed / 2**30:.1f} GiB", flush=True)
+
+
 def goal_given_scorer(args, device, attach=None):
     """The share of --eval_trials layouts of the task (its obstacle placed as --eval_obstacle says) that a policy alone
     hits with the goal given (the expert_chunk agent with the readout off: grid_task_check's oracle) under --eval_arm's
     controller. The layouts and the trials' noise come from --eval_seed, and scoring leaves the training's random
     state as it was. `attach(layouts)` gives the layouts the scene a policy reading one needs."""
-    arm = config.load_arm(args.eval_arm, {"mode": "teleop", "obstacle": args.eval_obstacle})
-    layouts = sample_layouts(np.random.default_rng(args.eval_seed), args.eval_trials, tuple(arm["targets"]), arm_task(arm))
+    limit = {} if getattr(args, "eval_time_limit", None) is None else {"time_limit_s": args.eval_time_limit}
+    arm = config.load_arm(args.eval_arm, {"mode": "teleop", "obstacle": args.eval_obstacle, **limit})
+    layouts = draw_layouts(np.random.default_rng(args.eval_seed), args.eval_trials, tuple(arm["targets"]), arm_task(arm))
     if attach is not None:
         attach(layouts)
 
@@ -148,12 +183,17 @@ def main(argv=None):
     p.add_argument("--eval_obstacle", type=yaml.safe_load, help="with --eval_steps: the obstacle spec the layouts scored "
                    "are drawn with (default: --obstacle's); a policy trained on `decoy: any` layouts is scored on the "
                    "task's own placement, the obstacle about the goal, or the score would favour early weights")
+    p.add_argument("--eval_time_limit", type=float, help="with --eval_steps: the trials' time limit in seconds "
+                   "(default: --eval_arm's)")
+    p.add_argument("--copies_from", help="with --init of a post-fusion picture policy: the task module (under "
+                   "checkpoints/adapters/) whose demonstrations, rigid copies and scene store the fine-tune trains on; "
+                   "this run's draw (seed, counts, layouts' flags, obstacle) must be the module's")
     p.add_argument("--picture", action="store_true", help="the goal-free base: the picture (full-width tokens) and the "
                    "colour prompts in place of target tokens; needs --goal_free and --palette")
     p.add_argument("--fusion", choices=["pre", "post"], default="pre", help="with --picture: pre, the prompt as pi0.5's "
                    "word embeddings beside the image tokens; post, pi0.5's language model over the picture behind each "
                    "demonstration's prompt (vlm_prefix)")
-    p.add_argument("--goal_readout", action="store_true", help="with --picture (pre): the goal readout token and its "
+    p.add_argument("--goal_readout", action="store_true", help="with --picture: the goal readout token and its "
                    "loss on the samples with the goal shown")
     p.add_argument("--readout_weight", type=float, default=1.0, help="with --goal_readout: the weight of its loss")
     p.add_argument("--curriculum", type=int, default=0, help="with --picture (pre): the goal shown in every sample for "
@@ -194,9 +234,23 @@ def main(argv=None):
     p.add_argument("--goal_dropout", type=float, default=0.0,
                    help="fraction of samples trained with no goal flag (goal-free policy)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--scene_on_device", action="store_true", help="a fine-tune reading its task module's store "
+                   "(--copies_from): each split's tokens loaded onto the device once and picked there per batch, the same "
+                   "tokens without the per-batch copy from the store; loaded once the encoder has left the device, and "
+                   "only when they fit there beside the training (hold_tokens), else gathered from the store as without")
     p.add_argument("--bf16", action="store_true", help="the losses under bfloat16 autocast (the weights, the EMA and "
                    "the scoring stay float32): a policy reading scene tokens trains 2.3x faster")
     args = p.parse_args(argv)
+    base = None
+    if args.init:  # the base policy's architecture (and its weights, below)
+        init = load_policy(policy_path(args.init)).model
+        base = dict(config=init.config, state_dict=init.state_dict())
+        for key in ("horizon", "hist", "d_model", "layers", "heads", "mode"):
+            setattr(args, key, base["config"][key])
+    picture_init = base is not None and base["config"].get("scene_source") == "vlm_prefix" and bool(
+        base["config"].get("prompts"))
+    if args.copies_from and not picture_init:
+        p.error("--copies_from goes with --init of a post-fusion picture policy")
     if args.picture:
         if not (args.goal_free and args.palette):
             p.error("--picture needs --goal_free and --palette")
@@ -205,13 +259,36 @@ def main(argv=None):
                     "--obstacle or --init")
         if args.eval_arm == "condition_grid.yaml":  # scored layouts must be coloured, goal-free ones
             args.eval_arm = "condition_goal_free.yaml"
-        if args.fusion == "post" and (args.goal_readout or args.curriculum):
-            p.error("--fusion post encodes each demonstration behind one prompt: no --goal_readout or --curriculum")
+        if args.fusion == "post" and args.curriculum:
+            p.error("--fusion post encodes each demonstration behind one prompt: no --curriculum")
     elif args.fusion == "post" or args.goal_readout or args.curriculum:
         p.error("--fusion post, --goal_readout and --curriculum go with --picture")
     args.obstacle = obstacle_spec(args.obstacle, "--obstacle", goal_free=args.goal_free)
     args.eval_obstacle = (args.obstacle if args.eval_obstacle is None
-                          else obstacle_spec(args.eval_obstacle, "--eval_obstacle"))
+                          else obstacle_spec(args.eval_obstacle, "--eval_obstacle", goal_free=args.goal_free))
+    if picture_init:  # the module's data and store; the base's inputs and readout kept
+        if args.token_source or args.scene_from or args.fusion == "post":
+            p.error("--init of a picture policy keeps its inputs: no --token_source, --scene_from or --fusion")
+        if not (args.goal_free and args.palette and args.copies_from and args.obstacle is not None):
+            p.error("--init of a picture policy trains on a task module's data: needs --goal_free, --palette, "
+                    "--obstacle and --copies_from")
+        made = json.loads((adapter_dir(args.copies_from) / "train_log.json").read_text())["args"]
+        same = lambda v: json.loads(json.dumps(v))  # noqa: E731  (tuples and lists alike)
+        draw = ["seed", "val_demos", "demo_seconds", "p_free", "obstacle", "goal_free", "palette",
+                "min_target_sep", "targets", "reach", "vlm"] + (["rigid_motions"] if args.rigid_motions is not None else [])
+        if args.demo_seconds is None:  # a time budget decides its own count (the module's log holds what it kept)
+            draw.append("n_demos")
+        differ = [k for k in draw if same(made.get(k)) != same(getattr(args, k))]
+        if differ or made.get("token_source") != "vlm_prefix" or not made.get("scene_store"):
+            p.error(f"--copies_from {args.copies_from}: not a vlm_prefix task module with a scene store drawing as this "
+                    f"run does (differs in {differ})")
+        if made.get("render_size", SCENE_SIZE) != base["config"]["image_size"]:
+            p.error(f"--copies_from {args.copies_from}: its pictures are not the base's size")
+        args.rigid_motions, args.rigid_mirror = made.get("rigid_motions") or 0, made.get("rigid_mirror") is not False
+        args.copies_per_demo = bool(made.get("copies_per_demo"))  # the module's copies, drawn as it drew them
+        args.scene_store, args.goal_readout = made["scene_store"], bool(base["config"].get("goal_readout"))
+        if args.eval_arm == "condition_grid.yaml":  # scored layouts must be coloured, goal-free ones
+            args.eval_arm = "condition_goal_free.yaml"
     module = None
     if args.token_source:  # the task module's view of the scene, and its rigid copies
         if args.obstacle is None or not args.scene_from:
@@ -224,13 +301,7 @@ def main(argv=None):
             p.error(f"--scene_from {args.scene_from} read the scene through {made.get('vlm')}, not --vlm {args.vlm}")
         args.rigid_motions = (made.get("rigid_motions") or 0) if args.rigid_motions is None else args.rigid_motions
         args.rigid_mirror = made.get("rigid_mirror") is not False
-    base = None
-    if args.init:  # the base policy's architecture (and its weights, below)
-        init = load_policy(policy_path(args.init)).model
-        base = dict(config=init.config, state_dict=init.state_dict())
-        for key in ("horizon", "hist", "d_model", "layers", "heads", "mode"):
-            setattr(args, key, base["config"][key])
-
+        args.copies_per_demo = bool(made.get("copies_per_demo"))
     out = policy_path(args.name or args.mode)
     out.mkdir(parents=True, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -240,27 +311,35 @@ def main(argv=None):
     tic = time.time()
     data = {}
     for split, n in [("train", args.n_demos), ("val", args.val_demos)]:
-        if split == "train" and args.demo_seconds is not None:  # a time budget; n_demos becomes the count it held
+        drawn = adapter_dir(args.copies_from) / f"draws_{split}.npz" if args.copies_from else None
+        if drawn is not None and drawn.exists():  # the module's very draws: what it trained on, not drawn again
+            layouts, *demos = load_draws(drawn)
+            task = layout_task(args, args.obstacle)
+            if split == "train":
+                args.n_demos = len(layouts)
+            data[split] = (layouts, *demos)
+        elif split == "train" and args.demo_seconds is not None:  # a time budget; n_demos becomes the count it held
             layouts, task, *demos = budget_demos(args, args.obstacle, rng, args.demo_seconds, args.p_free)
             args.n_demos = len(layouts)
             data[split] = (layouts, *demos)
         else:
             layouts, task = layouts_for(args, args.obstacle, rng, n, args.p_free)
             data[split] = (layouts, *make_demos(rng, layouts, task, allow_failed=args.obstacle is not None))
-        if split == "train" and module is not None and args.rigid_motions:  # the module's copies (train_adapter.expert_splits)
-            layouts, actions, lengths, kept, _ = augment_demos(np.random.default_rng([args.seed, 11]), *data[split],
-                                                               args.rigid_motions, task, mirror=args.rigid_mirror)
+        if split == "train" and (module is not None or picture_init) and args.rigid_motions:  # the module's copies
+            copies = copy_rng(args.seed, len(data[split][0]), args.copies_per_demo)
+            layouts, actions, lengths, kept, _ = augment_demos(copies, *data[split], args.rigid_motions, task,
+                                                               mirror=args.rigid_mirror)
             data[split], args.rigid_kept = (layouts, actions, lengths), int(kept.sum())
             print(f"train: {len(kept)} demonstrations and {kept.sum()} moved copies ({kept.min()}-{kept.max()} per "
                   f"demonstration{'' if args.rigid_mirror else ', no mirror'})", flush=True)
     attach, throttle = None, Throttle(device)
     prompts = None
+    shown = {}  # post fusion: the demonstrations encoded behind their goal's colour, the rest behind the generic one
     if args.picture:  # every split's scenes at full width (on the host when large), and the prompts
         encoder = SceneEncoder(args.vlm, device)
         texts = prompt_texts([name for name, _ in TARGET_COLORS[: args.palette]])
         source = "vlm_image" if args.fusion == "pre" else "vlm_prefix"
         prompts = (texts, *encoder.word_embeddings(texts)) if args.fusion == "pre" else (texts,)
-        shown = {}  # post fusion: the demonstrations encoded behind their goal's colour, the rest behind the generic one
         if args.fusion == "post":
             draw = np.random.default_rng([args.seed, 13])
             shown = {split: draw.random(len(layouts)) >= args.goal_dropout for split, (layouts, *_) in data.items()}
@@ -281,6 +360,25 @@ def main(argv=None):
             attach(layouts, shown.get(split))
             print(f"{split}: {len(layouts)} scenes encoded at full width ({source}, {time.time() - started:.0f}s)",
                   flush=True)
+    stores = {}  # a picture policy's fine-tune: each split's rows in the module's store, both prompts
+    if picture_init:
+        encoder, source, texts = SceneEncoder(args.vlm, device), "vlm_prefix", base["config"]["prompts"]
+        store = SceneDataset(args.scene_store, source, base["config"]["image_size"], encoder_digest(args.vlm), args.vlm)
+        for split, (layouts, *_) in data.items():
+            started = time.time()
+            try:  # the module's draws, so its store holds every row: a missing one means other data
+                stores[split] = (store, prompt_rows(store, layouts, encoder, texts, encode=False), source)
+            except LookupError as e:
+                raise SystemExit(f"--copies_from {args.copies_from}: the {split} split's layouts are not in the task "
+                                 f"module's store ({e}): the draws differ from the module's (the code or the store "
+                                 "changed since it ran), and the fine-tune would train on other data") from e
+            print(f"{split}: {len(layouts)} scenes, {store.encoded} newly encoded ({time.time() - started:.0f} s), "
+                  f"store {store.path}", flush=True)
+
+        def attach(layouts):  # the scorer's layouts, every goal named by its colour: the goal given
+            prompts_ = layout_prompts(texts, layouts.colors, layouts.goal)
+            layouts.scene = {source: render_scene_array(layouts, source, base["config"]["image_size"], encoder,
+                                                        prompts=prompts_)}
     if module is not None:  # every split's scene tokens, reduced as the module reduces them, resident
         encoder = SceneEncoder(args.vlm, device)
         mean, basis = module.scene_mean.to(device), module.scene_basis.to(device)
@@ -303,12 +401,19 @@ def main(argv=None):
     moving = actions[np.linalg.norm(actions, axis=-1) > 0]
     action_scale = float(np.sqrt((moving ** 2).mean()))
     big = lambda layouts: sum(a.nbytes for a in (layouts.scene or {}).values()) > RESIDENT_SCENE_BYTES  # noqa: E731
-    samplers = {k: DemoSampler(*v, args.horizon, args.hist, device, scene_device="cpu" if big(v[0]) else None)
+    samplers = {k: DemoSampler(*v, args.horizon, args.hist, device, scene_device="cpu" if big(v[0]) else None,
+                               shown=shown.get(k), store=stores.get(k))
                 for k, v in data.items()}
+    if shown:  # post fusion: the goal flag where the scene names the goal, as encoded (the readout's loss reads it)
+        print("goal flagged in " + ", ".join(f"{k} {s.goal.any(1).float().mean().item():.4f}" for k, s in samplers.items())
+              + f" of demonstrations (shown share {args.shown_share})", flush=True)
+    flag_dropout = 0.0 if shown else args.goal_dropout  # post fusion's goal was hidden at encoding
     print(f"{args.n_demos} demos ({data['train'][2].sum()} samples, {data['train'][2].sum() * task.dt:.0f} s of "
           f"demonstrating) in {time.time() - tic:.0f}s; action scale {action_scale:.4f}", flush=True)
 
     inputs = dict(obstacle_tokens=args.obstacle is not None and module is None)  # obstacle tokens, or the module's scene
+    if picture_init:  # the picture shows the obstacles: the base's inputs as they are
+        inputs = {}
     if prompts is not None:  # the picture and the prompt, no target tokens
         inputs.update(target_tokens=False, scene_source=source, scene_dim=2048, scene_rank=None, scene_tokens=256,
                       image_size=SCENE_SIZE, scene_geometry="relative", scene_scale=0.2, prompts=prompts[0],
@@ -341,8 +446,10 @@ def main(argv=None):
 
     scored = set(args.eval_steps) | ({args.steps} if args.eval_steps else set())
     score = goal_given_scorer(args, device, attach) if scored else None
-    if module is not None or args.picture:
+    if module is not None or args.picture or picture_init:
         encoder.close()  # pi0.5 leaves the GPU before training
+    if stores and args.scene_on_device:  # after pi0.5: it and a task's tokens do not fit on one card together
+        hold_tokens(samplers, device)
     scores, best = [], None  # best: (success, step, the EMA weights then)
     # the readout's loss trains, the logged validation loss is the flow's alone (comparable with a policy without it)
     readout, flow_only = ({"readout_weight": args.readout_weight}, {"readout_weight": 0}) if args.goal_readout else ({}, {})
@@ -350,7 +457,7 @@ def main(argv=None):
     autocast = lambda: torch.autocast(torch.device(device).type, dtype=torch.bfloat16, enabled=args.bf16)  # noqa: E731
     for step in range(1, args.steps + 1):
         with autocast():
-            loss = model.loss(*samplers["train"].sample(args.batch, dropout_at(step, args.goal_dropout, args.curriculum)),
+            loss = model.loss(*samplers["train"].sample(args.batch, dropout_at(step, flag_dropout, args.curriculum)),
                               **readout)
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -371,7 +478,7 @@ def main(argv=None):
 
         if step % args.log_every == 0:
             with torch.no_grad(), autocast():
-                val = np.mean([ema.loss(*samplers["val"].sample(args.batch, args.goal_dropout), **flow_only).item()
+                val = np.mean([ema.loss(*samplers["val"].sample(args.batch, flag_dropout), **flow_only).item()
                                for _ in range(10)])
             log.append(dict(step=step, train=running / args.log_every, val=float(val)))
             print(f"step {step:6d}  train {running / args.log_every:.4f}  val(ema) {val:.4f}  "

@@ -18,7 +18,7 @@ from lerobot.envs.cursor import (
 )
 
 DISC = {"kind": "disc", "radius": 0.08, "along": 0.5}
-RING = {"kind": "ring", "around": "goal", "gap_angle": [15, 30]}
+RING = {"kind": "ring", "around": "goal", "gap_away_from_start": [150, 165]}
 
 
 def _layouts(n=3, spec=None, seed=4, reach=(0.3, 0.5)):

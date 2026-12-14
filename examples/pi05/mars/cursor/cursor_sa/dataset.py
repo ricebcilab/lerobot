@@ -3,7 +3,8 @@
 `SceneDataset(dir, source, size, encoder_digest)` lives in `<dir>/<source>_<size>_<encoder digest>/`:
 
 - `tokens.f16`: a raw float16 array [rows, 256, 2048], grown by appending and read through `np.memmap`;
-- `index.json`: {layout digest: row}, the rows the store holds (rows 0 .. n - 1, every one named once);
+- `index.json`: {layout digest: row}, the rows the store holds (rows 0 .. n - 1, every one named once); a vlm_prefix
+  row encoded behind a prompt of the caller's is keyed `<layout digest>|<prompt>`;
 - `meta.json`: rows, tokens, width, dtype, source, size, encoder (the encoder's path when given), encoder_digest.
 
 A layout's digest (`layout_digests`) is the sha256 of its start, targets, mask, goal, obstacles and obstacle mask (each
@@ -12,8 +13,9 @@ sha256 of the encoder's path and prompt, 12 hex characters (the encoder part of 
 layout drawn twice (two budgets of one seed, a split drawn again) is encoded once, and a moved copy, another render
 size or another encoder gets rows of its own.
 
-`rows_for(layouts, encoder)` returns every layout's row, rendering and encoding (`render_scene_array`, 256 layouts at a time) the
-ones the store lacks and appending them. An append writes the rows, then the index (to a temporary file, renamed), then
+`rows_for(layouts, encoder, prompts)` returns every layout's row, rendering and encoding (`render_scene_array`, 256 layouts at a
+time) the ones the store lacks and appending them; with `prompts` (vlm_prefix, one per layout) a layout gets a row per
+prompt it is encoded behind. An append writes the rows, then the index (to a temporary file, renamed), then
 the meta, under an exclusive lock on the folder, so writers in several processes take turns; a crash before the index is
 renamed leaves the index naming only rows that were whole before, and the next append writes over the orphan bytes.
 The encoding runs on forked torch generators, so whether the store already held a layout never changes a caller's draws.
@@ -23,7 +25,9 @@ import fcntl
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +41,7 @@ from lerobot.policies.steering.processor_steering import SCENE_PROMPT, STORED_SC
 from .records import atomic_write_json
 
 ENCODE_CHUNK = 256  # layouts rendered and encoded at a time
+GATHER_THREADS = 8  # threads copying a batch's rows out of a store (8 gathered 512 rows in 9 ms, one in 58 ms, 12-11)
 
 
 def encoder_digest(vlm_path: str) -> str:
@@ -80,6 +85,12 @@ def layout_digests(layouts, size: int) -> list[str]:
 def store_name(source: str, size: int, encoder_digest: str) -> str:
     """The folder a `SceneDataset` keeps its files in, under the store's directory."""
     return f"{source}_{int(size)}_{encoder_digest}"
+
+
+@cache
+def _gather_pool() -> ThreadPoolExecutor:
+    """The threads `SceneDataset.gather` copies with, one pool per process."""
+    return ThreadPoolExecutor(GATHER_THREADS, thread_name_prefix="gather")
 
 
 class SceneDataset:
@@ -157,14 +168,23 @@ class SceneDataset:
             self.index = index
             self._write_meta()
 
-    def rows_for(self, layouts, encoder) -> np.ndarray:
+    def rows_for(self, layouts, encoder, prompts=None, encode=True) -> np.ndarray:
         """The row of every layout (int64 [B]), in the layouts' order; the layouts the store lacks are rendered and
         encoded (`render_scene_array` with `encoder`, ENCODE_CHUNK at a time, each distinct layout once) and appended in
-        their first order. Sets `encoded` to the number of layouts this call encoded."""
+        their first order. With `prompts` (vlm_prefix, one per layout) each layout is encoded behind its own prompt and
+        its row keyed by both (`<layout digest>|<prompt>`); without, the keys are the layout digests they always were.
+        Sets `encoded` to the number of rows this call encoded. With `encode` False nothing is encoded: a layout the
+        store lacks raises LookupError."""
         digests = layout_digests(layouts, self.size)
+        if prompts is not None:
+            if len(prompts) != len(digests):
+                raise ValueError(f"prompts must be one per layout, got {len(prompts)} for {len(digests)}")
+            digests = [f"{d}|{p}" for d, p in zip(digests, prompts, strict=True)]
         self.index = self._read_index()
         missing = list(dict.fromkeys(d for d in digests if d not in self.index))
         self.encoded = 0
+        if missing and not encode:
+            raise LookupError(f"{len(missing)} of {len(set(digests))} rows are not in the store {self._path}")
         if missing:
             first = {}
             for b, d in enumerate(digests):
@@ -174,7 +194,8 @@ class SceneDataset:
             with torch.random.fork_rng(devices=range(torch.cuda.device_count())):
                 for lo in range(0, len(at), ENCODE_CHUNK):
                     chunk = at[lo:lo + ENCODE_CHUNK]
-                    tokens = render_scene_array(layouts[chunk], self.source, self.size, encoder)
+                    kw = {} if prompts is None else {"prompts": [prompts[b] for b in chunk]}
+                    tokens = render_scene_array(layouts[chunk], self.source, self.size, encoder, **kw)
                     if tokens.shape[1:] != (self.tokens, self.width):
                         raise ValueError(f"the encoder gave tokens {tokens.shape[1:]}, not ({self.tokens}, {self.width})")
                     self._append([digests[b] for b in chunk], tokens)
@@ -200,8 +221,15 @@ class SceneDataset:
             raise ValueError(f"out must be a CPU float16 tensor [>= {len(rows)}, {self.tokens}, {self.width}]")
         out = out[:len(rows)]
         if len(rows):
-            # mode="clip" (the rows are checked above): with "raise" numpy buffers the whole output first
-            np.take(self._rows_view(), rows, axis=0, out=out.numpy(), mode="clip")
+            # mode="clip" (the rows are checked above): with "raise" numpy buffers the whole output first. A run of
+            # rows per thread, each written in place (numpy lets go of the GIL while it copies)
+            view, into = self._rows_view(), out.numpy()
+            runs = [r for r in np.array_split(np.arange(len(rows)), min(GATHER_THREADS, len(rows))) if len(r)]
+            take = lambda r: np.take(view, rows[r[0]:r[-1] + 1], axis=0, out=into[r[0]:r[-1] + 1], mode="clip")  # noqa: E731
+            if len(runs) > 1:
+                list(_gather_pool().map(take, runs))
+            else:
+                take(runs[0])
         return out
 
     @staticmethod

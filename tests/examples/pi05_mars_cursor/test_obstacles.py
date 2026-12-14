@@ -14,8 +14,8 @@ WALL = {"kind": "wall", "along": 0.5, "gap": 0.16, "gap_offset": 0.14}
 STUDY = dict(min_reach=0.35, max_reach=0.5)
 GRID_DISC = {"kind": "disc", "radius": 0.08, "along": 0.5, "offset": [0.012, 0.024]}
 GRID_WALL = {"kind": "wall", "along": 0.5, "gap": 0.16, "gap_offset": 0.14, "radius": 0.015, "extent": 0.4}
-RING_GOAL = {"kind": "ring", "around": "goal", "gap_angle": [15, 30]}
-RING_START = {"kind": "ring", "around": "start", "gap_angle": [15, 30]}
+RING_GOAL = {"kind": "ring", "around": "goal", "gap_away_from_start": [150, 165]}
+RING_START = {"kind": "ring", "around": "start", "gap_away_from_goal": [150, 165]}
 
 
 def _one(start, goal, obstacles, extra_targets=()):

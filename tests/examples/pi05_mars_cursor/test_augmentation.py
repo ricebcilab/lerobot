@@ -3,7 +3,7 @@ off the screen or without success is refused."""
 
 import numpy as np
 import pytest
-from cursor_sa.demos import augment_demos, demo_positions, make_demos, replay
+from cursor_sa.demos import augment_demos, copy_rng, demo_positions, make_demos, replay
 
 from lerobot.envs.cursor import (
     Layouts,
@@ -104,3 +104,17 @@ def test_a_copy_is_refused_off_the_screen_or_without_success():
     lay, actions, lengths = _demos(FREE)  # layouts and path fit, but the cursor never moves: no copy succeeds
     still = augment_demos(np.random.default_rng(1), lay, np.zeros_like(actions), lengths, 2, FREE, tries=1)
     assert still[3].sum() == 0
+
+
+def test_copies_drawn_per_demonstration_begin_with_a_smaller_sets_copies():
+    """With a stream per demonstration (`copy_rng(..., per_demo=True)`) a demonstration's copies depend on it alone: the
+    copies of a set's first demonstrations are those the smaller set of them gets, byte for byte (a smaller time
+    budget's copies are rows its seed's largest budget already put in the store)."""
+    lay, actions, lengths = _demos(TASK)
+    big = augment_demos(copy_rng(3, 6, per_demo=True), lay, actions, lengths, 2, TASK)
+    small = augment_demos(copy_rng(3, 4, per_demo=True), lay[:4], actions[:4], lengths[:4], 2, TASK)
+    copies = int(small[3].sum())
+    assert copies > 0 and np.array_equal(big[3][:4], small[3])
+    rows = np.r_[0:4, 6 : 6 + copies]  # the four originals, then their copies
+    assert all(getattr(big[0], name)[rows].tobytes() == getattr(small[0], name).tobytes() for name in FIELDS)
+    assert big[1][rows].tobytes() == small[1].tobytes() and np.array_equal(big[2][rows], small[2])

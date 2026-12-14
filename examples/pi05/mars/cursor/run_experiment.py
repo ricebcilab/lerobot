@@ -8,6 +8,10 @@
     python run_experiment.py --protocol study --task T2 --user U1 --participant p1 --prepare   # an obstacle task's scene tokens, ahead
     python run_experiment.py --protocol study --task T1 --user U1 --participant p1 --calibrate # MARS on the person's own module
 
+--prepare makes an obstacle task's scene tokens ahead of the visit (checkpoints/scene/<protocol>/, or --scene-cache),
+so the session never loads pi0.5; they are removed once the visit's last trial is played (a visit stopped midway
+keeps them for --resume).
+
 A participant is p<N> (a person) or sim (the expert agent). Both run the same
 protocol through the same mechanism (cursor_sa/session.py) and write the same
 records. The study has one protocol file per task and user (study_T<t>_U<k>.yaml);
@@ -62,7 +66,8 @@ def parse_args(argv=None):
     p.add_argument("--allow-keyboard", action="store_true", help="arrow keys may drive the cursor (study runs)")
     p.add_argument("--prepare", action="store_true", help="make and cache the run's scene tokens (the task modules that "
                    "read a picture of the scene), print its order, write nothing under results and exit")
-    p.add_argument("--scene-cache", help="where a run's scene tokens are kept (default checkpoints/scene/<protocol>)")
+    p.add_argument("--scene-cache", help="where a run's scene tokens are kept until its last trial is played (default "
+                   "checkpoints/scene/<protocol>)")
     p.add_argument("--results", default=str(RESULTS), help="results folder; a run goes to <results>/<study>/<participant>/")
     p.add_argument("--cpu", action="store_true", help="run the policy on the CPU")
     args = p.parse_args(argv)
@@ -141,8 +146,26 @@ def attach_scenes(run, cache_dir, encoder_factory=None):
     from run_sweep import attach_scene, scene_prompt, scene_sources
     sources, prompt = scene_sources(run.adapters, run.policies), scene_prompt(run.policies)
     for layouts, split in ((run.layouts, "trials"), (run.practice, "practice")):
-        attach_scene(layouts, sources, cache_dir, f"{run.participant}_s{run.session}_{run.task or 'run'}_{split}", encoder_factory,
-                     prompts=prompt)
+        attach_scene(layouts, sources, cache_dir, scene_key(run, split), encoder_factory, prompts=prompt)
+
+
+def scene_key(run, split):
+    """What a run's scene arrays are named by in the cache: its participant, visit and task, and `split` (trials or
+    practice)."""
+    return f"{run.participant}_s{run.session}_{run.task or 'run'}_{split}"
+
+
+def clear_scenes(run, cache_dir):
+    """Remove a run's scene arrays from the cache, and the cache folder with its last file: a visit played to its
+    last trial is never played again, so nothing reads them (a visit stopped midway keeps them for --resume)."""
+    cache_dir = Path(cache_dir)
+    files = [f for split in ("trials", "practice") for f in cache_dir.glob(f"{scene_key(run, split)}_*.npy")]
+    for file in files:
+        file.unlink()
+    if files:
+        print(f"{run.run_name} is played: its {len(files)} scene arrays are removed from {cache_dir}", flush=True)
+        if not any(cache_dir.iterdir()):
+            cache_dir.rmdir()
 
 
 def scene_encoders(device):
@@ -254,6 +277,8 @@ def run_protocol(args):
         if hasattr(agent, "close"):
             agent.close()
     if (run.dir / "manifest.json").exists():
+        if not run.remaining():
+            clear_scenes(run, cache)
         print_summary(run.dir)
 
 

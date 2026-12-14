@@ -37,8 +37,9 @@ from the reach. Touching one ends the trial (outcome `collision`).
 the demonstrations follow the expert.
 """
 
+import functools
 import heapq
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -63,6 +64,8 @@ CLUTTER_EDGE = 0.02  # clutter centres stay inside [CLUTTER_EDGE, 1 - CLUTTER_ED
 CLUTTER_DRAWS = 20_000  # draws to place one layout's clutter before its start is refused
 GOAL_FREE_CLEARANCES = (0.05, 0.03, 0.015)  # a goal-free layout needs a route to every target at one of these
 START_BATCH = 1024  # a goal-free layout's candidate starts are drawn this many at a time
+# (start, targets, discs) -> keep the layout
+LayoutCheck = Callable[[np.ndarray, np.ndarray, np.ndarray], bool]
 TARGET_COLORS: tuple[
     tuple[str, tuple[int, int, int]], ...
 ] = (  # a goal-free task's target colours: name, RGB
@@ -277,15 +280,18 @@ def obstacle_spec(spec: Any, where: str = "task.obstacle", goal_free: bool = Fal
 
         {kind: disc, radius: r, along: a, offset: o, side: random}
         {kind: wall, along: a, gap: g, gap_offset: go, radius: 0.03, extent: 0.25, side: random}
-        {kind: ring, around: goal, ring_radius: 0.14, radius: 0.02, gap: 0.16, gap_angle: 0, side: random}
+        {kind: ring, around: goal, ring_radius: 0.14, radius: 0.02, gap: 0.16, gap_away_from_start: 180, side: random}
+        {kind: ring, around: start, ring_radius: 0.14, radius: 0.02, gap: 0.16, gap_away_from_goal: 180, side: random}
 
     A wall is a row of touching discs across the reach, `extent` to each side, with a gap of width
     `gap` centered `gap_offset` across the line (on the drawn side). A ring is an arc of touching discs
     of radius `radius` on a circle of radius `ring_radius` around the goal or the start, open by `gap`
-    (between the discs' edges) on the side facing away from the reach, behind the goal or behind the
-    start, turned by `gap_angle` degrees toward the drawn side. A disc's `offset` and a ring's
-    `gap_angle` may be a range [lo, hi], drawn per trial: an off-center disc or a turned gap makes one
-    way round shorter, so the side to pass is part of the scene.
+    (between the discs' edges). Round the goal its gap is turned `gap_away_from_start` degrees away from
+    the start, to the drawn side: at 0 it faces the start, at 180 (the default) it faces directly away
+    from it, behind the goal. Round the start it is turned `gap_away_from_goal` degrees away from the
+    goal, alike. A disc's `offset` and a ring's `gap_away_from_start` or `gap_away_from_goal` may be a
+    range [lo, hi], drawn per trial: an off-center disc or a turned gap makes one way round shorter, so
+    the side to pass is part of the scene.
 
     `decoy: true` (any kind, default false) places the obstacle on a decoy reach instead: from the start to a
     non-goal target drawn per trial (`_layout`), so the obstacle no longer points at the goal; `decoy: any` places
@@ -295,17 +301,36 @@ def obstacle_spec(spec: Any, where: str = "task.obstacle", goal_free: bool = Fal
 
     `goal_free` (a `TaskConfig.goal_free` task, `goal_free_layout`): nothing may be placed about the goal, which is
     drawn after the layout. A disc is then placed on every target's reach, a ring `around: target` round every target
-    (its gap facing away from the start, turned by `gap_angle`), a ring `around: start` with its gap at a random angle
-    (redrawn while any target's straight line from the start leaves through it; `gap_angle` must be 0), and a new kind,
+    (its gap turned `gap_away_from_start` degrees away from the start), a ring `around: start` with its gap facing a
+    random direction (redrawn while any target's straight line from the start leaves through it; `gap_away_from_goal`
+    must be left out) or, given `gap_away_from_targets`, turned that many degrees away from the targets, to the drawn
+    side: away from their mean direction as seen from the start, whichever targets' straight lines it then leaves
+    open. A goal-free ring may give `arc` in place of `gap`: the degrees of the circle its discs span (`arc: 180` is
+    a half circle, the other half open). And a new kind,
 
-        {kind: clutter, count: n, radius: r, within: w}
+        {kind: clutter, count: n, radius: r, within: w, start_clearance: c}
 
-    n discs of radius r scattered uniformly within w of the start. A wall, `around: goal` and `decoy` are refused under
-    `goal_free`; `clutter` and `around: target` without it."""
+    n discs of radius r scattered uniformly within w of the start, every disc's edge at least c from the start
+    (default START_CLEARANCE). A wall, `around: goal` and `decoy` are refused under
+    `goal_free`; `clutter`, `around: target` and `arc` without it."""
     if spec is None:
         return None
     if not isinstance(spec, dict) or spec.get("kind") not in OBSTACLE_KINDS:
         raise ValueError(f"{where}: kind must be one of {OBSTACLE_KINDS}, got {spec!r}")
+    # a ring's gap is turned away from the other end of its reach, and it is open by its gap or spans its arc
+    turned, other = "gap_away_from_start", "gap_away_from_goal"
+    if spec.get("around") == "start":
+        turned, other = other, turned
+    if spec["kind"] == "ring" and other in spec:
+        raise ValueError(
+            f"{where}: a ring round the {spec.get('around')} turns its gap by {turned}, not {other}"
+        )
+    if spec["kind"] == "ring" and "arc" in spec and "gap" in spec:
+        raise ValueError(f"{where}: a ring is given by its gap or by its arc, not both")
+    if "gap_away_from_targets" in spec and not (
+        goal_free and spec["kind"] == "ring" and spec.get("around") == "start"
+    ):
+        raise ValueError(f"{where}: only a goal-free ring round the start takes gap_away_from_targets")
     table: dict[str, dict[str, Any]] = {  # each kind's keys and their defaults (None: required)
         "disc": {"radius": None, "along": None, "offset": 0.0, "side": "random", "decoy": False},
         "wall": {
@@ -321,12 +346,13 @@ def obstacle_spec(spec: Any, where: str = "task.obstacle", goal_free: bool = Fal
             "around": None,
             "ring_radius": 0.14,
             "radius": 0.02,
-            "gap": 0.16,
-            "gap_angle": 0.0,
+            **({"arc": None} if "arc" in spec else {"gap": 0.16}),
+            turned: 180.0,
+            **({"gap_away_from_targets": None} if "gap_away_from_targets" in spec else {}),
             "side": "random",
             "decoy": False,
         },
-        "clutter": {"count": None, "radius": None, "within": None},
+        "clutter": {"count": None, "radius": None, "within": None, "start_clearance": START_CLEARANCE},
     }
     defaults = table[spec["kind"]]
     unknown = set(spec) - set(defaults) - {"kind"}
@@ -347,12 +373,14 @@ def obstacle_spec(spec: Any, where: str = "task.obstacle", goal_free: bool = Fal
             raise ValueError(
                 f"{where}: a goal-free task places nothing about the goal (no wall, around goal or decoy)"
             )
-        if out.get("around") == "start" and out["gap_angle"]:
+        if out.get("around") == "start" and out["gap_away_from_goal"] != 180:
             raise ValueError(
-                f"{where}: a goal-free ring round the start draws its gap's angle; gap_angle must be 0"
+                f"{where}: a goal-free ring round the start draws its gap's direction; leave gap_away_from_goal out"
             )
-    elif out["kind"] == "clutter" or out.get("around") == "target":
-        raise ValueError(f"{where}: clutter and rings round every target need a goal-free task")
+    elif out["kind"] == "clutter" or out.get("around") == "target" or "arc" in out:
+        raise ValueError(
+            f"{where}: clutter, rings round every target and a ring given by its arc need a goal-free task"
+        )
     if out["kind"] == "clutter" and not (
         isinstance(out["count"], int) and not isinstance(out["count"], bool) and out["count"] > 0
     ):
@@ -362,16 +390,23 @@ def obstacle_spec(spec: Any, where: str = "task.obstacle", goal_free: bool = Fal
     for key in ("radius", "gap", "extent", "ring_radius", "within"):
         if key in out and not out[key] > 0:
             raise ValueError(f"{where}: {key} must be positive, got {out[key]!r}")
-    for key in ("offset", "gap_angle"):  # a number, or a range [lo, hi] drawn per trial
+    if "start_clearance" in out and not out["start_clearance"] >= 0:
+        raise ValueError(f"{where}: start_clearance must be >= 0, got {out['start_clearance']!r}")
+    # each a number, or a range [lo, hi] drawn per trial
+    for key, top in (("offset", np.inf), (turned, 180.0), ("gap_away_from_targets", 180.0)):
         if key in out:
             value = out[key]
-            ok = (isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0) or (
-                isinstance(value, (list, tuple)) and len(value) == 2 and 0 <= value[0] <= value[1]
+            ok = (isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= top) or (
+                isinstance(value, (list, tuple)) and len(value) == 2 and 0 <= value[0] <= value[1] <= top
             )
             if not ok:
-                raise ValueError(f"{where}: {key} must be a number >= 0 or a range [lo, hi], got {value!r}")
+                raise ValueError(
+                    f"{where}: {key} must be a number from 0 to {top} or a range [lo, hi] within that, got {value!r}"
+                )
             out[key] = [float(v) for v in value] if isinstance(value, (list, tuple)) else float(value)
-    if out["kind"] == "ring" and not out["gap"] / 2 + out["radius"] < out["ring_radius"]:
+    if "arc" in out and not 0 < out["arc"] < 360:
+        raise ValueError(f"{where}: a ring's arc must be above 0 and below 360 degrees, got {out['arc']!r}")
+    if "gap" in out and out["kind"] == "ring" and not out["gap"] / 2 + out["radius"] < out["ring_radius"]:
         raise ValueError(f"{where}: a ring's gap/2 + radius must be below its ring_radius, got {out!r}")
     return {
         k: (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and k != "count" else v)
@@ -386,11 +421,11 @@ def _draw(rng, value):
 
 def _ring_angles(spec):
     """Angles of a ring's discs from the axis of its gap: an arc from the gap's edge round to its other
-    edge, discs at most 2 * radius apart (so they touch or overlap), the opening exactly `gap` wide."""
+    edge, discs at most 2 * radius apart (so they touch or overlap). The opening is exactly `gap` wide, or
+    the discs' centers span `arc` degrees."""
     R, r = spec["ring_radius"], spec["radius"]
-    edge = np.arcsin(
-        (spec["gap"] / 2 + r) / R
-    )  # the discs flanking the gap are gap + 2r apart, center to center
+    # the centers span `arc` degrees, or the discs flanking the gap are gap + 2r apart, center to center
+    edge = np.pi - np.radians(spec["arc"]) / 2 if "arc" in spec else np.arcsin((spec["gap"] / 2 + r) / R)
     n = int(np.ceil(R * (2 * np.pi - 2 * edge) / (2 * r) - 1e-9)) + 1
     return np.linspace(edge, 2 * np.pi - edge, n)
 
@@ -411,16 +446,20 @@ def obstacle_count(spec: dict[str, Any] | None, n_targets: int = 1) -> int:
 
 def place_obstacles(rng, start, goal, spec):
     """The spec's discs for one reach: ([K, 3], mask [K], side). Dropped discs (a wall's gap) are masked out.
-    A ring with no `gap_angle` draws no random number (it is symmetric about the reach)."""
+    A ring whose gap faces directly away (180 degrees, the default) draws no random number (it is symmetric about
+    the reach)."""
     u = (goal - start) / np.linalg.norm(goal - start)
     n = np.array([-u[1], u[0]])
     r = spec["radius"]
     if spec["kind"] == "ring":
         center, away = (goal, u) if spec["around"] == "goal" else (start, -u)
+        # the gap is turned away from the reach's other end; `turn` is what is left of that from directly away
+        turned = spec["gap_away_from_goal" if spec["around"] == "start" else "gap_away_from_start"]
         sign, turn = 1.0, 0.0
-        if spec["gap_angle"]:
+        if turned != 180.0:
             sign = 1.0 if spec["side"] == "fixed" else (1.0 if rng.random() < 0.5 else -1.0)
-            turn = sign * np.radians(_draw(rng, spec["gap_angle"]))
+            back = [180.0 - turned[1], 180.0 - turned[0]] if isinstance(turned, list) else 180.0 - turned
+            turn = sign * np.radians(_draw(rng, back))
         ang = np.arctan2(away[1], away[0]) + turn + _ring_angles(spec)
         discs = np.concatenate(
             [
@@ -740,6 +779,15 @@ def _goal_free_obstacles(
             discs, mask, _ = place_obstacles(rng, start, p, about)
             parts.append(discs[mask])
         return np.concatenate(parts)
+    if spec["kind"] == "ring" and "gap_away_from_targets" in spec:
+        # round the start, its gap turned away from the targets' mean direction as from a goal that way
+        reach = pts - start
+        mean = (reach / np.linalg.norm(reach, axis=1, keepdims=True)).sum(0)
+        if not np.linalg.norm(mean) > 1e-9:
+            return None  # targets evenly round the start: no direction to turn the gap away from
+        about = {**spec, "gap_away_from_goal": spec["gap_away_from_targets"]}
+        discs, mask, _ = place_obstacles(rng, start, start + mean, about)
+        return np.asarray(discs[mask])
     if spec["kind"] == "ring":  # round the start, its gap facing a drawn angle
         for _ in range(GAP_PATIENCE):
             angle = rng.uniform(0.0, 2 * np.pi)
@@ -762,7 +810,7 @@ def _goal_free_obstacles(
             continue
         if np.linalg.norm(pts - c, axis=1).min() < radius + cfg.target_radius + TARGET_CLEARANCE:
             continue
-        if np.linalg.norm(start - c) < radius + START_CLEARANCE:
+        if np.linalg.norm(start - c) < radius + spec["start_clearance"]:
             continue
         if (
             placed
@@ -791,11 +839,17 @@ def _goal_free_valid(start: np.ndarray, pts: np.ndarray, discs: np.ndarray, cfg:
 
 
 def goal_free_layout(
-    rng: np.random.Generator, n: int, cfg: TaskConfig, max_tries: int = 20_000, rounds: int = 20
+    rng: np.random.Generator,
+    n: int,
+    cfg: TaskConfig,
+    max_tries: int = 20_000,
+    rounds: int = 20,
+    accept: LayoutCheck | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """A layout drawn without the goal: n targets at least `min_target_sep` apart, a start with every target
     `min_reach`-`max_reach` from it (and clear of it), and the task's obstacles placed alike for every target or
-    about the start, kept when `_goal_free_valid`. Rejection sampling: up to `max_tries` starts per set of targets (a
+    about the start, kept when `_goal_free_valid` and the caller's `accept(start, targets, discs)` (if given; it
+    draws nothing from `rng`) hold. Rejection sampling: up to `max_tries` starts per set of targets (a
     ring task redraws the targets after RING_PATIENCE refused starts), the targets redrawn up to `rounds` times.
     Returns the start [2], the targets [n, 2], the discs [k, 3] and their mask [k] (all True). The goal is drawn by
     the caller, after this."""
@@ -810,7 +864,11 @@ def goal_free_layout(
             fits = ((d >= cfg.min_reach) & (d <= hi)).all(1) & (d.min(1) >= 2 * cfg.target_radius)
             for s in starts[fits]:
                 discs = _goal_free_obstacles(rng, s, pts, cfg)
-                if discs is not None and _goal_free_valid(s, pts, discs, cfg):
+                if (
+                    discs is not None
+                    and _goal_free_valid(s, pts, discs, cfg)
+                    and (accept is None or accept(s, pts, discs))
+                ):
                     return s, pts, discs, np.ones(len(discs), dtype=bool)
                 refused += 1
                 if ring and refused >= RING_PATIENCE:
@@ -824,10 +882,16 @@ def goal_free_layout(
 
 
 def _sample_goal_free(
-    rng: np.random.Generator, n_trials: int, n_targets: int | tuple[int, int], cfg: TaskConfig
+    rng: np.random.Generator,
+    n_trials: int,
+    n_targets: int | tuple[int, int],
+    cfg: TaskConfig,
+    accept: LayoutCheck | None = None,
+    trial_map: Callable[..., Iterable[Any]] | None = None,
 ) -> Layouts:
     """`sample_layouts` for a goal-free task: every trial's layout (`goal_free_layout`, each from its own stream
-    spawned from `rng`), then every trial's colours, then every goal, uniform over the trial's targets, drawn last."""
+    spawned from `rng`, `accept` passed on, mapped over the trials with `trial_map`), then every trial's colours, then
+    every goal, uniform over the trial's targets, drawn last."""
     lo, hi = (n_targets, n_targets) if isinstance(n_targets, (int, np.integer)) else n_targets
     lo, hi = int(lo), int(hi)
     if cfg.palette and cfg.palette < hi:
@@ -838,10 +902,10 @@ def _sample_goal_free(
     mask: np.ndarray = np.zeros((n_trials, hi), dtype=bool)
     obstacles = np.zeros((n_trials, k, 3))
     obstacle_mask: np.ndarray = np.zeros((n_trials, k), dtype=bool)
-    for b, stream in enumerate(
-        rng.spawn(n_trials)
-    ):  # a stream per trial: drawn in any order, the same layouts
-        s, pts, discs, real = goal_free_layout(stream, int(counts[b]), cfg)
+    draw = functools.partial(goal_free_layout, cfg=cfg, accept=accept)
+    # a stream per trial: drawn in any order, the same layouts
+    drawn = (trial_map or map)(draw, rng.spawn(n_trials), [int(c) for c in counts])
+    for b, (s, pts, discs, real) in enumerate(drawn):
         start[b], targets[b, : counts[b]], mask[b, : counts[b]] = s, pts, True
         obstacles[b, : len(discs)], obstacle_mask[b, : len(discs)] = discs, real
     colors: np.ndarray | None = None
@@ -882,23 +946,37 @@ def curl_steady_state(tau: float, curl: float) -> np.ndarray:
     return readout.curl_steady_state(tau, curl, n_dims=2)
 
 
-def sample_layouts(rng, n_trials, n_targets, cfg=TaskConfig()):
+def sample_layouts(
+    rng: np.random.Generator,
+    n_trials: int,
+    n_targets: int | tuple[int, int],
+    cfg: TaskConfig = TaskConfig(),
+    accept: LayoutCheck | None = None,
+    trial_map: Callable[..., Iterable[Any]] | None = None,
+) -> Layouts:
     """Random start, targets, goal (and the task's obstacles) for each trial.
 
     n_targets is an int, or an inclusive (lo, hi) range drawn per trial. A goal-free task (`cfg.goal_free`) draws
-    every layout first, without the goal, then the targets' colours (`cfg.palette`), then the goals.
+    every layout first, without the goal, then the targets' colours (`cfg.palette`), then the goals. `accept`
+    (start [2], targets [n, 2], discs [k, 3]) -> bool refuses a goal-free layout as the generator's own rules do
+    (e.g. a demonstrator that cannot reach every target); a goal-free task only. `trial_map(fn, *iterables)` (like
+    the builtin `map`, results in order, e.g. a process pool's) is what a goal-free task maps its trials' layouts
+    with: each comes from its own stream, so any map draws the same layouts.
     """
     if cfg.goal_free:
-        return _sample_goal_free(rng, n_trials, n_targets, cfg)
-    lo, hi = (n_targets, n_targets) if np.isscalar(n_targets) else n_targets
+        return _sample_goal_free(rng, n_trials, n_targets, cfg, accept, trial_map)
+    if accept is not None:
+        raise ValueError("accept checks a goal-free layout; this task draws its layouts with the goal")
+    lo, hi = (n_targets, n_targets) if isinstance(n_targets, (int, np.integer)) else n_targets
+    lo, hi = int(lo), int(hi)
     counts = rng.integers(lo, hi + 1, n_trials)
     goal = rng.integers(0, counts)
     k = obstacle_count(cfg.obstacle)
     start = np.zeros((n_trials, 2))
     targets = np.zeros((n_trials, hi, 2))
-    mask = np.zeros((n_trials, hi), dtype=bool)
+    mask: np.ndarray = np.zeros((n_trials, hi), dtype=bool)
     obstacles = np.zeros((n_trials, k, 3))
-    obstacle_mask = np.zeros((n_trials, k), dtype=bool)
+    obstacle_mask: np.ndarray = np.zeros((n_trials, k), dtype=bool)
     for b in range(n_trials):
         start[b], targets[b, : counts[b]], obstacles[b], obstacle_mask[b] = _layout(
             rng, counts[b], goal[b], cfg

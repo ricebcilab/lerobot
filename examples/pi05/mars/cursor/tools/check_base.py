@@ -3,12 +3,16 @@ base policy alone with the goal shown, and the expert's completion times that th
 The goal-hidden half of the check is a sweep (configs/check_base.yaml: FRS with the expert through each user).
 
     python tools/check_base.py goal-given --policy flow_goaldrop --out ../results/cursor_goal_free/check_base/reference
+    python tools/check_base.py goal-given --policy goal_free/base_v2 --obstacle '{kind: disc, radius: 0.05, along: 0.5}' \
+        --task-module goal_free/task_disc_n300_s0_with_gain025y --time-limit 4.0 --out ../results/cursor_goal_free/grid/checks/T2
     python tools/check_base.py times --tasks configs/goal_free_tasks.yaml --out ../results/cursor_goal_free/check_base/new
 
 goal-given: --trials layouts of --arm (seed --seed), the policy alone with the goal shown (the expert_chunk agent, its
 readout off, as train_policy.goal_given_scorer scores a fine-tune), the scene's tokens attached when the policy reads
-it (a post-fusion base's prefix tokens behind the prompt naming each goal's colour). Writes
-<out>/goal_given_<policy>.json {policy, arm, hits, trials, seed}.
+it (a post-fusion base's prefix tokens behind the prompt naming each goal's colour). --obstacle and --time-limit set
+the task (the arm's when absent); --task-module shapes the policy's chunks with that task module (the arm's reversal
+adapter, as a sweep binds one; the old grid check's oracle_task). Writes <out>/goal_given_<policy>[_<module>].json
+{policy, task_module, obstacle, arm, time_limit_s, hits, trials, seed}.
 
 times: for every task of --tasks (name -> obstacle spec, null for none), --trials layouts of --arm with that obstacle:
 the expert alone (teleop, readout off, a 60 s limit), its hit share and its hits' completion times (s, the hold
@@ -31,27 +35,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # cursor_sa and ru
 
 from cursor_sa import config  # noqa: E402
 from cursor_sa.agents import make_agent  # noqa: E402
-from cursor_sa.demos import make_demos  # noqa: E402
-from cursor_sa.paths import policy_path  # noqa: E402
+from cursor_sa.demos import draw_layouts, make_demos  # noqa: E402
+from cursor_sa.paths import adapter_path, policy_path  # noqa: E402
 from cursor_sa.policy import FlowPolicy, load_policy  # noqa: E402
 from cursor_sa.session import arm_task, readout_for, run_trials  # noqa: E402
 from run_sweep import attach_scene, scene_sources  # noqa: E402
 
-from lerobot.envs.cursor import sample_layouts  # noqa: E402
 from lerobot.policies.cursor_flow.modeling_cursor_flow import layout_prompts  # noqa: E402
-from lerobot.policies.steering import SceneEncoder  # noqa: E402
+from lerobot.policies.steering import AdapterModules, SceneEncoder  # noqa: E402
 from lerobot.policies.steering.processor_steering import SCENE_VLM_PATH  # noqa: E402
 
 TIMES_LIMIT_S = 60.0  # the expert's runs in `times` are not cut short
 LIMIT_FACTOR, LIMIT_STEP = 1.5, 0.5  # proposed limit: this many times the 99th percentile, rounded up to this step
 
 
-def goal_given_hits(name, arm_path, trials, seed, device, cache, vlm=SCENE_VLM_PATH):
-    """The share of `trials` layouts of the arm that the policy `name` hits alone with the goal shown."""
-    arm = config.load_arm(arm_path, {"mode": "teleop"})
-    layouts = sample_layouts(np.random.default_rng(seed), trials, tuple(arm["targets"]), arm_task(arm))
+def goal_given_hits(name, arm_path, trials, seed, device, cache, vlm=SCENE_VLM_PATH, obstacle=None, task_module=None,
+                    time_limit=None, min_target_sep=None):
+    """The share of `trials` layouts of the arm (with `obstacle`, a `time_limit` in s and the targets `min_target_sep`
+    apart when given) that the policy `name` hits with the goal shown: alone, or with the task module `task_module`
+    shaping its chunks."""
+    overrides = {"mode": "teleop"}
+    if min_target_sep is not None:
+        overrides["min_target_sep"] = min_target_sep
+    if obstacle is not None:
+        overrides["obstacle"] = obstacle
+    if time_limit is not None:
+        overrides["time_limit_s"] = time_limit
+    if task_module is not None:
+        overrides["reversal_adapter"] = {"task": task_module}
+    arm = config.load_arm(arm_path, overrides)
+    layouts = draw_layouts(np.random.default_rng(seed), trials, tuple(arm["targets"]), arm_task(arm))
     policy = load_policy(policy_path(name), device)
-    sources = scene_sources({}, {name: policy})
+    adapters = {} if task_module is None else {task_module: AdapterModules.load(adapter_path(task_module), device)}
+    sources = scene_sources(adapters, {name: policy})
     if sources:
         encoder = []
 
@@ -67,8 +83,8 @@ def goal_given_hits(name, arm_path, trials, seed, device, cache, vlm=SCENE_VLM_P
     with torch.random.fork_rng(devices=range(torch.cuda.device_count())):
         torch.manual_seed(seed + 1)
         readout = readout_for(arm, np.random.default_rng(seed + 1), off=True)
-        records = run_trials(arm, layouts, make_agent("expert_chunk"), readout, policy, {}, device)
-    return float(np.mean([r["outcome"] == "hit" for r in records]))
+        records = run_trials(arm, layouts, make_agent("expert_chunk"), readout, policy, adapters, device)
+    return float(np.mean([r["outcome"] == "hit" for r in records])), arm
 
 
 def completion_times(arm_path, tasks, trials, seed, device):
@@ -78,7 +94,7 @@ def completion_times(arm_path, tasks, trials, seed, device):
     for name, spec in tasks.items():
         arm = config.load_arm(arm_path, {"mode": "teleop", "obstacle": spec, "time_limit_s": TIMES_LIMIT_S})
         task = arm_task(arm)
-        layouts = sample_layouts(np.random.default_rng(seed), trials, tuple(arm["targets"]), task)
+        layouts = draw_layouts(np.random.default_rng(seed), trials, tuple(arm["targets"]), task)
         readout = readout_for(arm, np.random.default_rng(seed + 1), off=True)
         records = run_trials(arm, layouts, make_agent("expert"), readout, FlowPolicy(), {}, device)
         hits = [r["duration_s"] for r in records if r["outcome"] == "hit"]
@@ -100,6 +116,10 @@ def main(argv=None):
     sub = p.add_subparsers(dest="command", required=True)
     given = sub.add_parser("goal-given", help="a policy alone with the goal shown")
     given.add_argument("--policy", required=True, help="the policy, under checkpoints/policies/")
+    given.add_argument("--obstacle", type=yaml.safe_load, help="the task's obstacle spec (default: the arm's)")
+    given.add_argument("--task-module", help="a task module (under checkpoints/adapters/) shaping the policy's chunks")
+    given.add_argument("--time-limit", type=float, help="the trials' time limit in s (default: the arm's)")
+    given.add_argument("--min-target-sep", type=float, help="the targets at least this far apart (default: the arm's)")
     times = sub.add_parser("times", help="the expert's completion times and the proposed limits")
     times.add_argument("--tasks", required=True, help="YAML: task name -> obstacle spec (null: none)")
     for part, seed in ((given, 820), (times, 821)):
@@ -113,10 +133,15 @@ def main(argv=None):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     if args.command == "goal-given":
-        hits = goal_given_hits(args.policy, args.arm, args.trials, args.seed, args.device, out / "scene", args.vlm)
-        row = dict(policy=args.policy, arm=args.arm, hits=hits, trials=args.trials, seed=args.seed)
-        (out / f"goal_given_{args.policy.replace('/', '_')}.json").write_text(json.dumps(row, indent=1))
-        print(f"{args.policy}: {hits:.1%} hits alone with the goal shown ({args.trials} layouts, seed {args.seed})")
+        hits, arm = goal_given_hits(args.policy, args.arm, args.trials, args.seed, args.device, out / "scene", args.vlm,
+                                    args.obstacle, args.task_module, args.time_limit, args.min_target_sep)
+        row = dict(policy=args.policy, task_module=args.task_module, obstacle=arm["obstacle"], arm=args.arm,
+                   time_limit_s=arm["time_limit_s"], min_target_sep=arm["min_target_sep"], hits=hits,
+                   trials=args.trials, seed=args.seed)
+        name = args.policy + ("" if args.task_module is None else f"_{args.task_module}")
+        (out / f"goal_given_{name.replace('/', '_')}.json").write_text(json.dumps(row, indent=1))
+        with_module = "alone" if args.task_module is None else f"with {args.task_module}"
+        print(f"{args.policy} {with_module}: {hits:.1%} hits with the goal shown ({args.trials} layouts, seed {args.seed})")
     else:
         tasks = yaml.safe_load(Path(args.tasks).read_text())
         rows = completion_times(args.arm, tasks, args.trials, args.seed, args.device)

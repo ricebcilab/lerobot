@@ -1,7 +1,12 @@
 # The goal-free grid's base (docs/superpowers/specs/2026-12-08-cursor-goal-free-redo-design.md): the grid's controller
-# and noise, on layouts drawn without the goal. 4 targets at least 0.25 apart, every one 0.3-0.55 from the start,
-# coloured from a palette of 6, the goal drawn after the layout; a cell's task sets its obstacle (configs/goal_free_tasks.yaml).
+# at noise 0.8 at every read (the user's pick of 2026-12-13; 1.0 before), on layouts drawn without the goal. 4 targets at least 0.25 apart, every one 0.3-0.55 from the start,
+# coloured from a palette of 6, the goal drawn after the layout; a cell's task sets its obstacle (configs/goal_free_tasks.yaml)
+# and, where it needs one, its own spacing (T4: 0.35).
 extends: condition_grid.yaml
+control:
+  input_noise: 0.8
+policy:
+  model: goal_free/base_v2   # the goal-free base (round 3's base_post_readout)
 task:
   goal_free: true
   palette: 6

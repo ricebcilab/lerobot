@@ -105,3 +105,46 @@ def test_shipped_study_protocols_resolve():
             files[t, u]["cells"]["grid"]["users"] == files[TASKS[0], u]["cells"]["grid"]["users"]
             for t in TASKS
         ), u
+
+
+VISIT = """
+name: tiny
+cells:
+  arm: condition_grid.yaml
+  methods:
+    teleop: {mode: teleop}
+  grid:
+    users:
+      U3: {corruption: {rotation_deg: 60}, adapter: null}
+    tasks:
+      T1: {obstacle: null, adapter: null, time_limit_s: 5.0}
+    noises: [0.5]
+  settings: {}
+blocks: {trials: 2, practice: 1}
+trial: {ready_s: 0.0, feedback_s: 0.0}
+"""
+
+
+def test_a_visits_scene_arrays_leave_the_cache_once_it_is_played(tmp_path, monkeypatch):
+    """A visit's scene arrays (made by --prepare or at its start) are removed from the cache when every trial is
+    played (the user, 12-13); a visit stopped midway keeps them for --resume, and other visits' arrays stay."""
+    (tmp_path / "tiny.yaml").write_text(VISIT)
+    cache = tmp_path / "scene"
+    cache.mkdir()
+    names = [
+        f"sim_s{k}_T1_{split}_cnn_64_0123456789ab.npy" for k in (1, 2) for split in ("trials", "practice")
+    ]
+    for name in names:
+        (cache / name).write_bytes(b"")
+    visit = ["--protocol", str(tmp_path / "tiny.yaml"), "--participant", "sim", "--cpu"]
+    visit += ["--results", str(tmp_path), "--scene-cache", str(cache)]
+
+    def stopped(*args, **kwargs):
+        raise session.Aborted([])
+
+    with monkeypatch.context() as m:
+        m.setattr(session, "run_trials", stopped)
+        run_experiment.main(visit)
+    assert sorted(p.name for p in cache.iterdir()) == sorted(names)
+    run_experiment.main([*visit, "--resume"])
+    assert sorted(p.name for p in cache.iterdir()) == sorted(names[2:])

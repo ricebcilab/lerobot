@@ -1,7 +1,13 @@
-# The goal-free redo's five tasks (docs/superpowers/specs/2026-12-08-cursor-goal-free-redo-design.md, 3.3), as the
-# obstacle a goal-free arm (condition_goal_free.yaml) takes: one per target, or about the start, never about the goal.
+# The goal-free redo's five tasks (docs/superpowers/specs/2026-12-08-cursor-goal-free-redo-design.md, 3.3; eased for
+# people on 2026-12-13, the user's choices from teleop alone at noise 0.5), as the obstacle a goal-free arm
+# (condition_goal_free.yaml) takes: one per target, or about the start, never about the goal.
 T1: null
-T2: {kind: disc, radius: 0.05, along: 0.5, offset: [0.008, 0.015]}
-T3: {kind: clutter, count: 12, radius: 0.035, within: 0.45}
-T4: {kind: ring, around: target, ring_radius: 0.10, radius: 0.015, gap: 0.12, gap_angle: [15, 30]}
-T5: {kind: ring, around: start}
+# a disc of radius 0.04 on every target's straight path, halfway
+T2: {kind: disc, radius: 0.04, along: 0.5, offset: [0.008, 0.015]}
+# twelve scattered discs, none within 0.12 of the start
+T3: {kind: clutter, count: 12, radius: 0.035, within: 0.45, start_clearance: 0.12}
+# a ring round every target, its gap turned 90-120 deg away from the start; the targets at least 0.35 apart (the
+# grid's `min_target_sep` on T4: the rings need the room)
+T4: {kind: ring, around: target, ring_radius: 0.12, radius: 0.015, gap: 0.2, gap_away_from_start: [90, 120]}
+# a half circle round the start, its gap turned 150-180 deg away from the targets: it stands in front of them
+T5: {kind: ring, around: start, ring_radius: 0.14, radius: 0.02, arc: 180, gap_away_from_targets: [150, 180]}

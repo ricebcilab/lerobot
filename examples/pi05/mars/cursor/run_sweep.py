@@ -20,8 +20,8 @@ task axes (`grid.axes`: arm parameters such as targets, min_target_sep, reach or
 dwell_s, each with a list of values, or a mapping name -> value; every
 combination is a cell), or a USERS x TASKS grid (`grid.users`: named corruption
 profiles with their user-module checkpoint, `grid.tasks`: named obstacle specs
-with their task-module checkpoint and optionally a time limit of their own
-(`time_limit_s`), `grid.train`: the cells trained on; a
+with their task-module checkpoint and optionally a time limit and a target
+spacing of their own (`time_limit_s`, `min_target_sep`), `grid.train`: the cells trained on; a
 method's reversal_adapter may say `cell` in its user or task slot, resolved per
 cell to that cell's checkpoint, and a method's `model` or adapter slot may be
 given per user or per task, nested in either order, e.g. a policy retrained for
@@ -50,6 +50,11 @@ tests every method at the settings a settings.yaml gives (a cell per key, as a
 sweep writes it): the test trials are the same ones a tuned run would test at
 those settings, tuning.json is empty and settings.yaml is a copy of the input.
 --module-seed k runs the sweep with the modules of training seed k (each name's `_n<demos>_s0` or `_t<seconds>_s0`).
+A sweep splits further, by setting, since every setting's trials draw from the sweep's seeds alone: `--stage tune
+--shard I/N` plays every N-th of the cells' tuning settings (from the I-th) into <out>/shards/, `--stage test --shard
+I/N`, once every tuning shard is in, every N-th test run at the tuned settings, and `--stage assemble` writes the
+sweep's files from the shards, as one run writes them. --draw-cache keeps the drawn layouts on disk, so the parts of
+a split sweep draw each task's layouts once (`cached_draw`).
 
 Task modules that read an image of the scene (token_source cnn, vlm_image, vlm_prefix) get it attached to each
 cell's layouts, tuning and test split alike, and the arrays are cached on disk as
@@ -71,6 +76,7 @@ import hashlib
 import itertools
 import json
 import os
+import pickle
 import re
 import time
 import zlib
@@ -87,10 +93,15 @@ import yaml
 from cursor_sa import config
 from cursor_sa.agents import make_agent
 from cursor_sa.analysis import INK, INK_2, bootstrap_mean, draw_scene, style
-from lerobot.envs.cursor import ROUTE_CLEARANCE, TaskConfig, center_out, curl_steady_state, plan_route, route_side, sample_layouts
+from lerobot.envs.cursor import (ROUTE_CLEARANCE, TaskConfig, center_out, curl_steady_state, plan_route, route_side,
+                                 straight_blocked)
 from cursor_sa import paths as cursor_paths
 from cursor_sa.paths import RESULTS
 from cursor_sa.dataset import array_head, render_spec
+import cursor_sa.agents
+import cursor_sa.demos
+import lerobot.envs.cursor
+from cursor_sa.demos import draw_layouts, load_draws, save_draws
 from cursor_sa.records import atomic_write_json, atomic_write_text, logged, summarize
 from cursor_sa.session import arm_task, readout_for, load_checkpoints, run_trials
 from cursor_sa.steering import MAX_SPEED
@@ -221,7 +232,7 @@ def finish_sweep(sweep, path):
 def grid_cells(grid, where):
     """The cells of a users x tasks grid, 'UxT' -> settings, in user-major order."""
     users, tasks = grid.get("users") or {}, grid.get("tasks") or {}
-    for kind, items, keys in (("users", users, {"corruption", "adapter"}), ("tasks", tasks, {"obstacle", "adapter", "time_limit_s"})):
+    for kind, items, keys in (("users", users, {"corruption", "adapter"}), ("tasks", tasks, {"obstacle", "adapter", "time_limit_s", "min_target_sep"})):
         if not isinstance(items, dict) or not items:
             raise ValueError(f"{where}: grid.{kind} must map names to settings")
         for name, spec in items.items():
@@ -232,7 +243,8 @@ def grid_cells(grid, where):
         if u not in users or t not in tasks:
             raise ValueError(f"{where}: grid.train names an unknown cell {u} x {t}")
     return {f"{u}x{t}": dict(user=u, task=t, corruption=user.get("corruption"), obstacle=task.get("obstacle"),
-                             time_limit_s=task.get("time_limit_s"), user_adapter=user.get("adapter"),
+                             time_limit_s=task.get("time_limit_s"), min_target_sep=task.get("min_target_sep"),
+                             user_adapter=user.get("adapter"),
                              task_adapter=task.get("adapter"), train=(u, t) in train)
             for u, user in users.items() for t, task in tasks.items()}
 
@@ -279,8 +291,9 @@ def method_arm(sweep, method, level, axes=None):
     spec = {k: v for k, v in sweep["methods"][method].items() if k not in ("readout", "tune")}
     if grid["family"] == "grid":
         cell = grid["cells"][level]
-        limit = {} if cell["time_limit_s"] is None else {"time_limit_s": cell["time_limit_s"]}  # a task's own, if it sets one
-        over = {"corruption": cell["corruption"], "obstacle": cell["obstacle"], **limit, **axes, **spec}
+        # a task's own time limit and target spacing, where it sets them
+        own = {key: cell[key] for key in ("time_limit_s", "min_target_sep") if cell[key] is not None}
+        over = {"corruption": cell["corruption"], "obstacle": cell["obstacle"], **own, **axes, **spec}
         if "model" in spec:  # a policy per task (or user), e.g. one retrained for each task
             over["model"] = per_cell(spec["model"], cell, grid)
         if "reversal_adapter" in spec:
@@ -352,6 +365,45 @@ def run_cell_batch(sweep, arm, method, layouts, noises, agent, policy, adapters,
     played = layouts if len(noises) == 1 else layouts.tile(len(noises))  # no copy of the scene for one level
     records = run_trials(arm, played, agent, readout, policy, adapters, device, scene_encoder=scene_encoder)
     return {str(s): records[i * n:(i + 1) * n] for i, s in enumerate(noises)}
+
+
+DRAW_CODE = tuple(Path(m.__file__) for m in (lerobot.envs.cursor, cursor_sa.demos, cursor_sa.agents))  # what draws
+
+
+def cached_draw(cache_dir, seed, n, targets, task):
+    """`draw_layouts` from default_rng(seed), kept in `cache_dir` (None: drawn every time) as draw_<seed>_<n>_<digest>.npz,
+    the digest over the arguments and the code that draws (DRAW_CODE: the env, the demonstrator and its validity rule),
+    so a changed draw never reads an old file. Written to a temporary name and renamed."""
+    if cache_dir is None:
+        return draw_layouts(np.random.default_rng(seed), n, targets, task)
+    h = hashlib.sha256(repr((seed, n, targets, task)).encode())
+    for path in DRAW_CODE:
+        h.update(path.read_bytes())
+    file = Path(cache_dir) / f"draw_{seed}_{n}_{h.hexdigest()[:16]}.npz"
+    if file.exists():
+        return load_draws(file)[0]
+    layouts = draw_layouts(np.random.default_rng(seed), n, targets, task)
+    save_draws(file, layouts, np.zeros(0), np.zeros(0, dtype=np.int64))
+    return layouts
+
+
+def read_shards(folder, stage):
+    """Every <stage>_*of*.json (tune) or .pkl (test) shard in `folder`: {cell group: {method: {setting: result}}}."""
+    played = {}
+    for path in sorted(Path(folder).glob(f"{stage}_*of*.{'json' if stage == 'tune' else 'pkl'}")):
+        data = json.loads(path.read_text()) if stage == "tune" else pickle.loads(path.read_bytes())
+        for group, by_method in data.items():
+            for method, by_setting in by_method.items():
+                played.setdefault(group, {}).setdefault(method, {}).update(by_setting)
+    return played
+
+
+def shard_result(played, group, method, key, stage):
+    """One setting's results from `read_shards`; a missing one stops the stage (a shard not yet run)."""
+    try:
+        return played[group][method][key]
+    except KeyError:
+        raise ValueError(f"the {stage} shards are missing {group} {method} {key}: run every {stage} shard first") from None
 
 
 def pass_sides(layouts, target_radius):
@@ -968,8 +1020,23 @@ def main(argv=None):
                    "run only the methods --rerun names on its cells and trials, keeping its other methods' results")
     p.add_argument("--rerun", nargs="+", help="with --rerun-from: the methods to tune (or replay, --fixed-settings) and test "
                    "again, e.g. after their checkpoints were retrained; the leads are redrawn from every method's outcomes")
+    p.add_argument("--draw-cache", help="folder keeping the drawn layouts (`cached_draw`), so the parts of a split sweep "
+                   "draw each task's layouts once (default: none, every run draws)")
+    p.add_argument("--stage", choices=["tune", "test", "assemble"],
+                   help="a stage of a sweep split by setting, all into one --out: tune plays its --shard of the cells' "
+                   "tuning settings, test (once every tuning shard is in) its shard of the test runs at the tuned "
+                   "settings, assemble writes the sweep's files from the shards, as one run writes them")
+    p.add_argument("--shard", help="with --stage tune or test: I/N, every N-th setting from the I-th (0-based)")
     p.add_argument("--cpu", action="store_true")
     args = p.parse_args(argv)
+    if args.stage and (args.merge or args.resume or args.precompute_scene or args.rerun):
+        p.error("--stage goes with neither --merge, --resume, --precompute-scene nor --rerun")
+    if bool(args.shard) != (args.stage in ("tune", "test")):
+        p.error("--shard I/N goes with --stage tune or test")
+    if args.shard:
+        i, n = (int(x) for x in args.shard.split("/"))
+        if not 0 <= i < n:
+            p.error(f"--shard {args.shard}: I/N with 0 <= I < N")
     if args.precompute_scene and args.merge:
         p.error("--precompute-scene runs no trials; it cannot be combined with --merge")
     if bool(args.rerun) != bool(args.rerun_from) or (args.rerun and (args.merge or args.resume or args.precompute_scene)):
@@ -983,11 +1050,18 @@ def main(argv=None):
     out = Path(args.results) / "cursor_sim" / "sweeps" / (args.out or sweep["name"])
     if not args.precompute_scene:  # which writes nothing under --out
         (out / "figs").mkdir(parents=True, exist_ok=True)
-    with (nullcontext() if args.precompute_scene else logged(out / "log.txt", append=args.resume)) as log:
+    log_file = out / "log.txt"
+    if args.stage in ("tune", "test"):  # shards run at once into one folder: each its own log
+        log_file = out / "shards" / f"{args.stage}_{args.shard.replace('/', 'of')}.log"
+        log_file.parent.mkdir(exist_ok=True)
+    with (nullcontext() if args.precompute_scene else logged(log_file, append=args.resume)) as log:
         for part in [] if args.precompute_scene else args.merge or []:  # a merged sweep's log starts with its parts' logs
             src = Path(args.results) / "cursor_sim" / "sweeps" / part / "log.txt"
             if src.exists():
                 log.write(f"=== {part}\n{src.read_text()}")
+        if args.stage == "assemble":  # and an assembled one with its shards'
+            for src in sorted((out / "shards").glob("*.log")):
+                log.write(f"=== {src.stem}\n{src.read_text()}")
         encoders = []
 
         def encoder_factory():  # one encoder for the whole run, made at the first vlm_* source to compute or vlm_views module to play
@@ -1015,10 +1089,13 @@ def run(args, sweep, out, encoder_factory=None):
             raise ValueError(f"--cells: {sorted(unknown)} are not levels of {sweep['name']} ({grid['levels']})")
         run = [(level, axes) for level, axes in groups if str(level) in args.cells]
 
-    # every arm the sweep will play, so the checkpoints load once (the task axes do not change them)
+    # every arm the run will play, so the checkpoints load once (the task axes do not change them); only the cells it
+    # runs, so a part runs while other cells' checkpoints are still training (a merge's traces, or a run's, may show
+    # any cell)
     policies = adapters = None
     if not args.merge or sweep["traces"]:
-        arms = {f"{m}@{l}": method_arm(sweep, m, l) for m in methods for l in grid["levels"]}
+        levels = grid["levels"] if args.merge or sweep["traces"] else list(dict.fromkeys(level for level, _ in run))
+        arms = {f"{m}@{l}": method_arm(sweep, m, l) for m in methods for l in levels}
         policies, adapters = load_checkpoints(arms, device)
     agent = make_agent(sweep["agent"])
     sources = scene_sources(adapters, policies)
@@ -1101,6 +1178,21 @@ def run(args, sweep, out, encoder_factory=None):
         atomic_write_json(out / "test.json", dict(args=run_args, showcase=showcase(), skipped=skipped, test=test),
                           indent=1)
 
+    drawn = {}
+
+    def draw(seed, n, targets, task):  # cells that differ only in the readout play one task: one draw each, copied
+        key = (seed, n, targets, repr(task))
+        if key not in drawn:
+            drawn[key] = cached_draw(getattr(args, "draw_cache", None), seed, n, targets, task)
+        return drawn[key][np.arange(n)]
+
+    stage = getattr(args, "stage", None)  # a stage of a sweep split by setting (None: the whole sweep)
+    shard_i, shard_n = (int(x) for x in args.shard.split("/")) if stage in ("tune", "test") else (0, 1)
+    shards = out / "shards"
+    played_tune = read_shards(shards, "tune") if stage in ("test", "assemble") and fixed is None else {}
+    played_test = read_shards(shards, "test") if stage == "assemble" else {}
+    mine = {}  # a tune or test shard's own results, by cell group, method and setting
+
     tic = time.time()
     if args.merge:
         save()
@@ -1112,41 +1204,59 @@ def run(args, sweep, out, encoder_factory=None):
         arm0 = method_arm(sweep, methods[0], level, axes)
         task, targets = arm_task(arm0), tuple(arm0["targets"])
         try:
-            tune_layouts = sample_layouts(np.random.default_rng(sweep["seed"]), sweep["trials"]["tune"], targets, task)
-            test_layouts = sample_layouts(np.random.default_rng(sweep["seed"] + 10), sweep["trials"]["test"], targets, task)
+            tune_layouts = draw(sweep["seed"], sweep["trials"]["tune"], targets, task)
+            test_layouts = draw(sweep["seed"] + 10, sweep["trials"]["test"], targets, task)
         except ValueError as e:
             skipped.update({k: str(e) for k in keys.values()})
-            if not args.precompute_scene:
+            if not args.precompute_scene and stage in (None, "assemble"):
                 save()
             print(f"{g}/{len(run)} skipping {label}: {e}", flush=True)
             continue
-        scene_of(tune_layouts, f"{cell_key(level, noises[0], axes)}_tune")
-        scene_of(test_layouts, f"{cell_key(level, noises[0], axes)}_test")
+        if stage in (None, "tune"):  # the scenes of the trials this stage plays
+            scene_of(tune_layouts, f"{cell_key(level, noises[0], axes)}_tune")
+        if stage in (None, "test"):
+            scene_of(test_layouts, f"{cell_key(level, noises[0], axes)}_test")
         if args.precompute_scene:
             print(f"{g}/{len(run)} scene cached for {label}", flush=True)
             continue
 
-        # tuning: every method at every setting, all noises at once (none with --fixed-settings)
+        # tuning: every method at every setting, all noises at once (none with --fixed-settings); a tune shard plays its
+        # share of the settings, later stages read them from the shards
+        group = keys[noises[0]]  # the cell group's name in the shards
         if fixed is not None:  # a kept method keeps the setting its saved outcomes were played at
             settings = {s: {m: fixed[keys[s]][m] if m in rerun else old_test[keys[s]]["settings"][m] for m in methods}
                         for s in noises}
         else:
             for k in keys.values():
                 tuning[k] = {m: {} if m in rerun else old_tuning[k][m] for m in methods}
+            batches = []
             for m in methods:
-                if m not in rerun:
+                if m in rerun:
+                    arm = method_arm(sweep, m, level, axes)
+                    batches += [(m, arm, d) for d in (settings_for(sweep, arm["mode"], m) if is_tuned(arm) else [None])]
+            for j, (m, arm, d) in enumerate(batches):
+                if stage == "tune" and j % shard_n != shard_i:
                     continue
-                arm = method_arm(sweep, m, level, axes)
-                for d in (settings_for(sweep, arm["mode"], m) if is_tuned(arm) else [None]):
+                if stage in ("test", "assemble"):
+                    summaries = shard_result(played_tune, group, m, setting_key(d), "tune")
+                else:
                     per_noise = run_cell_batch(sweep, arm if d is None else with_setting(arm, d), m, tune_layouts, noises,
                                                agent, policies[arm["model"]], adapters, device, sweep["seed"] + 1,
                                                scene_encoder=encoder_factory)
-                    for s, recs in per_noise.items():
-                        tuning[keys[float(s)]][m][setting_key(d)] = summarize(recs)
+                    summaries = {s: summarize(recs) for s, recs in per_noise.items()}
+                    mine.setdefault(group, {}).setdefault(m, {})[setting_key(d)] = summaries
+                for s, summary in summaries.items():
+                    tuning[keys[float(s)]][m][setting_key(d)] = summary
+            if stage == "tune":
+                atomic_write_json(shards / f"tune_{shard_i}of{shard_n}.json", mine)
+                print(f"{g}/{len(run)} {label}: tune shard {shard_i}/{shard_n} saved ({time.time() - tic:.0f}s)", flush=True)
+                continue
             settings = {s: tuned_settings(tuning[keys[s]]) for s in noises}
 
-        # test: every method at its tuned setting, on new layouts
+        # test: every method at its tuned setting, on new layouts; a test shard plays its share of the runs, the
+        # assembly reads them from the shards
         hit, records = {s: {} for s in noises}, {s: {} for s in noises}
+        batches = []
         for m in methods:
             if m not in rerun:  # its saved outcomes, on the same trials
                 for s in noises:
@@ -1156,15 +1266,31 @@ def run(args, sweep, out, encoder_factory=None):
             by_setting = {}  # noises sharing a setting run together, keyed by its label
             for s in noises:
                 by_setting.setdefault(setting_key(settings[s][m]), (settings[s][m], []))[1].append(s)
-            for d, ss in by_setting.values():
+            batches += [(m, arm, d, ss) for d, ss in by_setting.values()]
+        for j, (m, arm, d, ss) in enumerate(batches):
+            if stage == "test" and j % shard_n != shard_i:
+                continue
+            if stage == "assemble":
+                per_noise = shard_result(played_test, group, m, setting_key(d), "test")
+            else:
                 per_noise = run_cell_batch(sweep, arm if d is None else with_setting(arm, d), m, test_layouts, ss, agent,
                                            policies[arm["model"]], adapters, device, sweep["seed"] + 11,
                                            scene_encoder=encoder_factory)
-                for s, recs in per_noise.items():
-                    hit[float(s)][m] = np.array([r["outcome"] == "hit" for r in recs])
-                    records[float(s)][m] = recs
+                if stage == "test":
+                    mine.setdefault(group, {}).setdefault(m, {})[setting_key(d)] = per_noise
+            for s, recs in per_noise.items():
+                hit[float(s)][m] = np.array([r["outcome"] == "hit" for r in recs])
+                records[float(s)][m] = recs
+        if stage == "test":
+            path = shards / f"test_{shard_i}of{shard_n}.pkl"
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_bytes(pickle.dumps(mine))
+            os.replace(tmp, path)
+            print(f"{g}/{len(run)} {label}: test shard {shard_i}/{shard_n} saved ({time.time() - tic:.0f}s)", flush=True)
+            continue
         cell = grid["cells"][level] if grid["family"] == "grid" else {}
         sides = pass_sides(test_layouts, task.target_radius)
+        blocked = straight_blocked(test_layouts).tolist()  # per trial: the straight line to the goal meets an obstacle
         for s in noises:  # the focus method's paired lead over every other method; best_other and beats_all over `against`
             boot = np.random.default_rng([0, zlib.crc32(keys[s].encode())])  # a cell's own bootstrap
             lead = {m: bootstrap_mean(hit[s][focus].astype(float) - hit[s][m], boot) for m in methods if m != focus}
@@ -1184,7 +1310,7 @@ def run(args, sweep, out, encoder_factory=None):
                     for side in ("left", "right", "straight") if side in sides}
             played = lambda m, field: ([r[field] for r in records[s][m]] if m in rerun  # noqa: E731
                                        else was["trials"][field][m])
-            test[keys[s]]["trials"] = dict(side=sides, outcome={m: played(m, "outcome") for m in methods},
+            test[keys[s]]["trials"] = dict(side=sides, blocked=blocked, outcome={m: played(m, "outcome") for m in methods},
                                            duration_s={m: played(m, "duration_s") for m in methods})
         save()
         elapsed = time.time() - tic
@@ -1193,6 +1319,8 @@ def run(args, sweep, out, encoder_factory=None):
     if args.precompute_scene:
         if sweep["traces"]:
             attach_scene(center_out(), sources, cache_dir / "showcase", "showcase", encoder_factory, args.vlm, prompt)
+        return
+    if stage in ("tune", "test"):  # the shard is in shards/; the assembly writes the sweep's files
         return
     if not test:
         print("no cell could be run" + (f"; skipped: {skipped}" if skipped else ""))

@@ -1,218 +1,176 @@
-# Figure 2c: the grid's 16 obstacle cells (U1-U4 x T2-T5, noise 1.0) against the time spent demonstrating each task
-# (30 s to 180 min; 2026-11-25, demo_time_vision.yaml, demo_time_ft.yaml and demo_time_baselines.yaml in one; its
-# runs, results/cursor_sim/sweeps/demo_time_s<k>, are merged from theirs; the fine-tuned arms rerun on 2026-11-28 on
-# the policies below, the other arms kept: run_sweep.py --rerun-from). Per budget t<seconds>, on the same trials:
-#   mars_t<s>                MARS with the vision task module trained on that budget's demonstrations
-#                            (cursor_time/task_<task>_t<s>_s0_with_<user>_vlm_image_rel_rigid_r256) and the grid's user module
-#   ft_mars_user_t<s>        the frozen policy fine-tuned as that module learned (train_policy.py --demo_seconds <s>
-#                            --token_source vlm_image --scene_from <that module> --bf16 --scene_geometry relative): its
-#                            demonstrations and its 32 rigid copies of each, the scene read through its vision tokens,
-#                            rank-256 reduction and relative patch geometry in place of the obstacle geometry (as
-#                            configs/grid.yaml's fine-tunes), through each user's module refitted on it
-#   ft_flow_control_t<s>, ft_frs_t<s>  flow control and FRS on that fine-tuned policy, each tuned on its paper's one knob
-# teleop replays the grid's trials, a check. The cells are the grid's, so --scene-cache ../checkpoints/scene/grid reads
-# the scene arrays the grid sweep cached (without it they are encoded again into checkpoints/scene/demo_time).
-# Seeds: 0 tuned, 1-2 at its settings:
-#   python run_sweep.py --sweep grid_demo_time --cells U1xT2 --out demo_time_s0_parts/U1xT2   # a part per cell, then --merge
-#   python run_sweep.py --sweep grid_demo_time --module-seed 1 --fixed-settings ../results/cursor_sim/sweeps/demo_time_s0/settings.yaml --out demo_time_s1
-name: demo_time
+# Figure 2c on the goal-free layouts (docs/superpowers/specs/2026-12-08-cursor-goal-free-redo-design.md, 6): the goal-free
+# grid's 16 obstacle cells (configs/grid.yaml: U1-U4 x T2-T5, noise 0.8, the same trials) against the time
+# spent demonstrating each task: 1, 2, 4, 8, 15 and 30 minutes (the full scope, the user's word of 2026-12-13). Per
+# budget t<seconds>, on the same trials:
+#   mars_t<s>                MARS with the task module trained on that budget's demonstrations (train_adapter.py
+#                            --kind task --demo-seconds <s>: the grid's recipe, with each demonstration's 32 rigid
+#                            copies drawn from its own stream, --copies-per-demo, so a seed's budgets share their
+#                            encodings, and the losses under bf16) and the grid's user module
+#   ft_flow_control_t<s>, ft_frs_t<s>  base_v2 fine-tuned on that module's demonstrations, copies and store
+#                            (train_policy.py --demo_seconds <s> --copies_from <the module>), Flow Control and FRS
+#                            as their papers define them
+#   ft_mars_user_t<s>        that fine-tune steered through each user's module refitted on it
+# teleop replays the grid's trials, a check. Every MARS arm tuned over the reversal depth x the pinned prefix, the
+# baselines each over its paper's one knob. Seeds (the training seed of every checkpoint; _s0 tuned, seeds 1-2 at
+# seed 0's settings), built and played by experiments/fig2c_demo_time.sh:
+#   experiments/fig2c_demo_time.sh 0        # then 1, 2: results/cursor_goal_free/cursor_sim/sweeps/demo_time_s<seed>
+name: grid_demo_time
 agent: expert
-arm: condition_grid.yaml
+arm: condition_goal_free.yaml
 methods:
   teleop: {mode: teleop}
-  mars_t30:
+  mars_t60:
     mode: frs
     tune: &mars {n_reverse_steps: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], pinned_steps: [2, 4, 8, 16]}
     reversal_adapter:
       user: cell
-      task: {T2: cursor_time/task_disc_large_t30_s0_with_gain025y_vlm_image_rel_rigid_r256, T3: cursor_time/task_wall_gap_t30_s0_with_gain025x_vlm_image_rel_rigid_r256, T4: cursor_time/task_ring_goal_t30_s0_with_rot60_vlm_image_rel_rigid_r256, T5: cursor_time/task_ring_start_t30_s0_with_curl20_vlm_image_rel_rigid_r256}
-  mars_t60:
+      task: {T2: goal_free/task_disc_t60_s0_with_gain025y, T3: goal_free/task_clutter_t60_s0_with_gain025x, T4: goal_free/task_ring_target_t60_s0_with_rot60, T5: goal_free/task_ring_start_t60_s0_with_curl5_tau02}
+  ft_flow_control_t60:
+    mode: flow_control
+    model: &ft60 {T2: goal_free/ft_disc_t60_s0, T3: goal_free/ft_clutter_t60_s0, T4: goal_free/ft_ring_target_t60_s0, T5: goal_free/ft_ring_start_t60_s0}
+  ft_frs_t60:
+    mode: frs
+    model: *ft60
+  ft_mars_user_t60:
     mode: frs
     tune: *mars
+    model: *ft60
     reversal_adapter:
-      user: cell
-      task: {T2: cursor_time/task_disc_large_t60_s0_with_gain025y_vlm_image_rel_rigid_r256, T3: cursor_time/task_wall_gap_t60_s0_with_gain025x_vlm_image_rel_rigid_r256, T4: cursor_time/task_ring_goal_t60_s0_with_rot60_vlm_image_rel_rigid_r256, T5: cursor_time/task_ring_start_t60_s0_with_curl20_vlm_image_rel_rigid_r256}
+      user:
+        T2: {U1: goal_free/user_gain025y_n100_s0_on_ft_disc_t60, U2: goal_free/user_gain025x_n100_s0_on_ft_disc_t60, U3: goal_free/user_rot60_n100_s0_on_ft_disc_t60, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_disc_t60}
+        T3: {U1: goal_free/user_gain025y_n100_s0_on_ft_clutter_t60, U2: goal_free/user_gain025x_n100_s0_on_ft_clutter_t60, U3: goal_free/user_rot60_n100_s0_on_ft_clutter_t60, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_clutter_t60}
+        T4: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_target_t60, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_target_t60, U3: goal_free/user_rot60_n100_s0_on_ft_ring_target_t60, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_target_t60}
+        T5: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_start_t60, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_start_t60, U3: goal_free/user_rot60_n100_s0_on_ft_ring_start_t60, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_start_t60}
   mars_t120:
     mode: frs
     tune: *mars
     reversal_adapter:
       user: cell
-      task: {T2: cursor_time/task_disc_large_t120_s0_with_gain025y_vlm_image_rel_rigid_r256, T3: cursor_time/task_wall_gap_t120_s0_with_gain025x_vlm_image_rel_rigid_r256, T4: cursor_time/task_ring_goal_t120_s0_with_rot60_vlm_image_rel_rigid_r256, T5: cursor_time/task_ring_start_t120_s0_with_curl20_vlm_image_rel_rigid_r256}
-  mars_t300:
-    mode: frs
-    tune: *mars
-    reversal_adapter:
-      user: cell
-      task: {T2: cursor_time/task_disc_large_t300_s0_with_gain025y_vlm_image_rel_rigid_r256, T3: cursor_time/task_wall_gap_t300_s0_with_gain025x_vlm_image_rel_rigid_r256, T4: cursor_time/task_ring_goal_t300_s0_with_rot60_vlm_image_rel_rigid_r256, T5: cursor_time/task_ring_start_t300_s0_with_curl20_vlm_image_rel_rigid_r256}
-  mars_t600:
-    mode: frs
-    tune: *mars
-    reversal_adapter:
-      user: cell
-      task: {T2: cursor_time/task_disc_large_t600_s0_with_gain025y_vlm_image_rel_rigid_r256, T3: cursor_time/task_wall_gap_t600_s0_with_gain025x_vlm_image_rel_rigid_r256, T4: cursor_time/task_ring_goal_t600_s0_with_rot60_vlm_image_rel_rigid_r256, T5: cursor_time/task_ring_start_t600_s0_with_curl20_vlm_image_rel_rigid_r256}
-  mars_t1200:
-    mode: frs
-    tune: *mars
-    reversal_adapter:
-      user: cell
-      task: {T2: cursor_time/task_disc_large_t1200_s0_with_gain025y_vlm_image_rel_rigid_r256, T3: cursor_time/task_wall_gap_t1200_s0_with_gain025x_vlm_image_rel_rigid_r256, T4: cursor_time/task_ring_goal_t1200_s0_with_rot60_vlm_image_rel_rigid_r256, T5: cursor_time/task_ring_start_t1200_s0_with_curl20_vlm_image_rel_rigid_r256}
-  mars_t3600:
-    mode: frs
-    tune: *mars
-    reversal_adapter:
-      user: cell
-      task: {T2: cursor_time/task_disc_large_t3600_s0_with_gain025y_vlm_image_rel_rigid_r256, T3: cursor_time/task_wall_gap_t3600_s0_with_gain025x_vlm_image_rel_rigid_r256, T4: cursor_time/task_ring_goal_t3600_s0_with_rot60_vlm_image_rel_rigid_r256, T5: cursor_time/task_ring_start_t3600_s0_with_curl20_vlm_image_rel_rigid_r256}
-  mars_t10800:
-    mode: frs
-    tune: *mars
-    reversal_adapter:
-      user: cell
-      task: {T2: cursor_time/task_disc_large_t10800_s0_with_gain025y_vlm_image_rel_rigid_r256, T3: cursor_time/task_wall_gap_t10800_s0_with_gain025x_vlm_image_rel_rigid_r256, T4: cursor_time/task_ring_goal_t10800_s0_with_rot60_vlm_image_rel_rigid_r256, T5: cursor_time/task_ring_start_t10800_s0_with_curl20_vlm_image_rel_rigid_r256}
-  ft_mars_user_t30:
-    mode: frs
-    tune: *mars
-    model: {T2: demo_time/flow_goaldrop_disc_large_ft_t30_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t30_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t30_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t30_s0}
-    reversal_adapter:
-      user:
-        T2: {U1: cursor_time/user_gain025y_expert_n100_s0_on_disc_large_ft_t30, U2: cursor_time/user_gain025x_expert_n100_s0_on_disc_large_ft_t30, U3: cursor_time/user_rot60_expert_n100_s0_on_disc_large_ft_t30, U4: cursor_time/user_curl20_expert_n100_s0_on_disc_large_ft_t30}
-        T3: {U1: cursor_time/user_gain025y_expert_n100_s0_on_wall_gap_ft_t30, U2: cursor_time/user_gain025x_expert_n100_s0_on_wall_gap_ft_t30, U3: cursor_time/user_rot60_expert_n100_s0_on_wall_gap_ft_t30, U4: cursor_time/user_curl20_expert_n100_s0_on_wall_gap_ft_t30}
-        T4: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_goal_ft_t30, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_goal_ft_t30, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_goal_ft_t30, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_goal_ft_t30}
-        T5: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_start_ft_t30, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_start_ft_t30, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_start_ft_t30, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_start_ft_t30}
-  ft_mars_user_t60:
-    mode: frs
-    tune: *mars
-    model: {T2: demo_time/flow_goaldrop_disc_large_ft_t60_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t60_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t60_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t60_s0}
-    reversal_adapter:
-      user:
-        T2: {U1: cursor_time/user_gain025y_expert_n100_s0_on_disc_large_ft_t60, U2: cursor_time/user_gain025x_expert_n100_s0_on_disc_large_ft_t60, U3: cursor_time/user_rot60_expert_n100_s0_on_disc_large_ft_t60, U4: cursor_time/user_curl20_expert_n100_s0_on_disc_large_ft_t60}
-        T3: {U1: cursor_time/user_gain025y_expert_n100_s0_on_wall_gap_ft_t60, U2: cursor_time/user_gain025x_expert_n100_s0_on_wall_gap_ft_t60, U3: cursor_time/user_rot60_expert_n100_s0_on_wall_gap_ft_t60, U4: cursor_time/user_curl20_expert_n100_s0_on_wall_gap_ft_t60}
-        T4: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_goal_ft_t60, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_goal_ft_t60, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_goal_ft_t60, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_goal_ft_t60}
-        T5: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_start_ft_t60, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_start_ft_t60, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_start_ft_t60, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_start_ft_t60}
-  ft_mars_user_t120:
-    mode: frs
-    tune: *mars
-    model: {T2: demo_time/flow_goaldrop_disc_large_ft_t120_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t120_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t120_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t120_s0}
-    reversal_adapter:
-      user:
-        T2: {U1: cursor_time/user_gain025y_expert_n100_s0_on_disc_large_ft_t120, U2: cursor_time/user_gain025x_expert_n100_s0_on_disc_large_ft_t120, U3: cursor_time/user_rot60_expert_n100_s0_on_disc_large_ft_t120, U4: cursor_time/user_curl20_expert_n100_s0_on_disc_large_ft_t120}
-        T3: {U1: cursor_time/user_gain025y_expert_n100_s0_on_wall_gap_ft_t120, U2: cursor_time/user_gain025x_expert_n100_s0_on_wall_gap_ft_t120, U3: cursor_time/user_rot60_expert_n100_s0_on_wall_gap_ft_t120, U4: cursor_time/user_curl20_expert_n100_s0_on_wall_gap_ft_t120}
-        T4: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_goal_ft_t120, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_goal_ft_t120, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_goal_ft_t120, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_goal_ft_t120}
-        T5: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_start_ft_t120, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_start_ft_t120, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_start_ft_t120, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_start_ft_t120}
-  ft_mars_user_t300:
-    mode: frs
-    tune: *mars
-    model: {T2: demo_time/flow_goaldrop_disc_large_ft_t300_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t300_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t300_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t300_s0}
-    reversal_adapter:
-      user:
-        T2: {U1: cursor_time/user_gain025y_expert_n100_s0_on_disc_large_ft_t300, U2: cursor_time/user_gain025x_expert_n100_s0_on_disc_large_ft_t300, U3: cursor_time/user_rot60_expert_n100_s0_on_disc_large_ft_t300, U4: cursor_time/user_curl20_expert_n100_s0_on_disc_large_ft_t300}
-        T3: {U1: cursor_time/user_gain025y_expert_n100_s0_on_wall_gap_ft_t300, U2: cursor_time/user_gain025x_expert_n100_s0_on_wall_gap_ft_t300, U3: cursor_time/user_rot60_expert_n100_s0_on_wall_gap_ft_t300, U4: cursor_time/user_curl20_expert_n100_s0_on_wall_gap_ft_t300}
-        T4: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_goal_ft_t300, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_goal_ft_t300, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_goal_ft_t300, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_goal_ft_t300}
-        T5: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_start_ft_t300, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_start_ft_t300, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_start_ft_t300, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_start_ft_t300}
-  ft_mars_user_t600:
-    mode: frs
-    tune: *mars
-    model: {T2: demo_time/flow_goaldrop_disc_large_ft_t600_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t600_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t600_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t600_s0}
-    reversal_adapter:
-      user:
-        T2: {U1: cursor_time/user_gain025y_expert_n100_s0_on_disc_large_ft_t600, U2: cursor_time/user_gain025x_expert_n100_s0_on_disc_large_ft_t600, U3: cursor_time/user_rot60_expert_n100_s0_on_disc_large_ft_t600, U4: cursor_time/user_curl20_expert_n100_s0_on_disc_large_ft_t600}
-        T3: {U1: cursor_time/user_gain025y_expert_n100_s0_on_wall_gap_ft_t600, U2: cursor_time/user_gain025x_expert_n100_s0_on_wall_gap_ft_t600, U3: cursor_time/user_rot60_expert_n100_s0_on_wall_gap_ft_t600, U4: cursor_time/user_curl20_expert_n100_s0_on_wall_gap_ft_t600}
-        T4: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_goal_ft_t600, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_goal_ft_t600, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_goal_ft_t600, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_goal_ft_t600}
-        T5: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_start_ft_t600, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_start_ft_t600, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_start_ft_t600, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_start_ft_t600}
-  ft_mars_user_t1200:
-    mode: frs
-    tune: *mars
-    model: {T2: demo_time/flow_goaldrop_disc_large_ft_t1200_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t1200_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t1200_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t1200_s0}
-    reversal_adapter:
-      user:
-        T2: {U1: cursor_time/user_gain025y_expert_n100_s0_on_disc_large_ft_t1200, U2: cursor_time/user_gain025x_expert_n100_s0_on_disc_large_ft_t1200, U3: cursor_time/user_rot60_expert_n100_s0_on_disc_large_ft_t1200, U4: cursor_time/user_curl20_expert_n100_s0_on_disc_large_ft_t1200}
-        T3: {U1: cursor_time/user_gain025y_expert_n100_s0_on_wall_gap_ft_t1200, U2: cursor_time/user_gain025x_expert_n100_s0_on_wall_gap_ft_t1200, U3: cursor_time/user_rot60_expert_n100_s0_on_wall_gap_ft_t1200, U4: cursor_time/user_curl20_expert_n100_s0_on_wall_gap_ft_t1200}
-        T4: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_goal_ft_t1200, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_goal_ft_t1200, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_goal_ft_t1200, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_goal_ft_t1200}
-        T5: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_start_ft_t1200, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_start_ft_t1200, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_start_ft_t1200, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_start_ft_t1200}
-  ft_mars_user_t3600:
-    mode: frs
-    tune: *mars
-    model: {T2: demo_time/flow_goaldrop_disc_large_ft_t3600_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t3600_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t3600_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t3600_s0}
-    reversal_adapter:
-      user:
-        T2: {U1: cursor_time/user_gain025y_expert_n100_s0_on_disc_large_ft_t3600, U2: cursor_time/user_gain025x_expert_n100_s0_on_disc_large_ft_t3600, U3: cursor_time/user_rot60_expert_n100_s0_on_disc_large_ft_t3600, U4: cursor_time/user_curl20_expert_n100_s0_on_disc_large_ft_t3600}
-        T3: {U1: cursor_time/user_gain025y_expert_n100_s0_on_wall_gap_ft_t3600, U2: cursor_time/user_gain025x_expert_n100_s0_on_wall_gap_ft_t3600, U3: cursor_time/user_rot60_expert_n100_s0_on_wall_gap_ft_t3600, U4: cursor_time/user_curl20_expert_n100_s0_on_wall_gap_ft_t3600}
-        T4: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_goal_ft_t3600, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_goal_ft_t3600, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_goal_ft_t3600, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_goal_ft_t3600}
-        T5: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_start_ft_t3600, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_start_ft_t3600, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_start_ft_t3600, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_start_ft_t3600}
-  ft_mars_user_t10800:
-    mode: frs
-    tune: *mars
-    model: {T2: demo_time/flow_goaldrop_disc_large_ft_t10800_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t10800_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t10800_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t10800_s0}
-    reversal_adapter:
-      user:
-        T2: {U1: cursor_time/user_gain025y_expert_n100_s0_on_disc_large_ft_t10800, U2: cursor_time/user_gain025x_expert_n100_s0_on_disc_large_ft_t10800, U3: cursor_time/user_rot60_expert_n100_s0_on_disc_large_ft_t10800, U4: cursor_time/user_curl20_expert_n100_s0_on_disc_large_ft_t10800}
-        T3: {U1: cursor_time/user_gain025y_expert_n100_s0_on_wall_gap_ft_t10800, U2: cursor_time/user_gain025x_expert_n100_s0_on_wall_gap_ft_t10800, U3: cursor_time/user_rot60_expert_n100_s0_on_wall_gap_ft_t10800, U4: cursor_time/user_curl20_expert_n100_s0_on_wall_gap_ft_t10800}
-        T4: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_goal_ft_t10800, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_goal_ft_t10800, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_goal_ft_t10800, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_goal_ft_t10800}
-        T5: {U1: cursor_time/user_gain025y_expert_n100_s0_on_ring_start_ft_t10800, U2: cursor_time/user_gain025x_expert_n100_s0_on_ring_start_ft_t10800, U3: cursor_time/user_rot60_expert_n100_s0_on_ring_start_ft_t10800, U4: cursor_time/user_curl20_expert_n100_s0_on_ring_start_ft_t10800}
-  ft_flow_control_t30:
-    mode: flow_control
-    model: &ft30 {T2: demo_time/flow_goaldrop_disc_large_ft_t30_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t30_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t30_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t30_s0}
-  ft_frs_t30:
-    mode: frs
-    model: *ft30
-  ft_flow_control_t60:
-    mode: flow_control
-    model: &ft60 {T2: demo_time/flow_goaldrop_disc_large_ft_t60_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t60_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t60_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t60_s0}
-  ft_frs_t60:
-    mode: frs
-    model: *ft60
+      task: {T2: goal_free/task_disc_t120_s0_with_gain025y, T3: goal_free/task_clutter_t120_s0_with_gain025x, T4: goal_free/task_ring_target_t120_s0_with_rot60, T5: goal_free/task_ring_start_t120_s0_with_curl5_tau02}
   ft_flow_control_t120:
     mode: flow_control
-    model: &ft120 {T2: demo_time/flow_goaldrop_disc_large_ft_t120_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t120_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t120_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t120_s0}
+    model: &ft120 {T2: goal_free/ft_disc_t120_s0, T3: goal_free/ft_clutter_t120_s0, T4: goal_free/ft_ring_target_t120_s0, T5: goal_free/ft_ring_start_t120_s0}
   ft_frs_t120:
     mode: frs
     model: *ft120
-  ft_flow_control_t300:
-    mode: flow_control
-    model: &ft300 {T2: demo_time/flow_goaldrop_disc_large_ft_t300_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t300_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t300_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t300_s0}
-  ft_frs_t300:
+  ft_mars_user_t120:
     mode: frs
-    model: *ft300
-  ft_flow_control_t600:
-    mode: flow_control
-    model: &ft600 {T2: demo_time/flow_goaldrop_disc_large_ft_t600_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t600_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t600_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t600_s0}
-  ft_frs_t600:
+    tune: *mars
+    model: *ft120
+    reversal_adapter:
+      user:
+        T2: {U1: goal_free/user_gain025y_n100_s0_on_ft_disc_t120, U2: goal_free/user_gain025x_n100_s0_on_ft_disc_t120, U3: goal_free/user_rot60_n100_s0_on_ft_disc_t120, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_disc_t120}
+        T3: {U1: goal_free/user_gain025y_n100_s0_on_ft_clutter_t120, U2: goal_free/user_gain025x_n100_s0_on_ft_clutter_t120, U3: goal_free/user_rot60_n100_s0_on_ft_clutter_t120, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_clutter_t120}
+        T4: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_target_t120, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_target_t120, U3: goal_free/user_rot60_n100_s0_on_ft_ring_target_t120, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_target_t120}
+        T5: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_start_t120, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_start_t120, U3: goal_free/user_rot60_n100_s0_on_ft_ring_start_t120, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_start_t120}
+  mars_t240:
     mode: frs
-    model: *ft600
-  ft_flow_control_t1200:
+    tune: *mars
+    reversal_adapter:
+      user: cell
+      task: {T2: goal_free/task_disc_t240_s0_with_gain025y, T3: goal_free/task_clutter_t240_s0_with_gain025x, T4: goal_free/task_ring_target_t240_s0_with_rot60, T5: goal_free/task_ring_start_t240_s0_with_curl5_tau02}
+  ft_flow_control_t240:
     mode: flow_control
-    model: &ft1200 {T2: demo_time/flow_goaldrop_disc_large_ft_t1200_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t1200_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t1200_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t1200_s0}
-  ft_frs_t1200:
+    model: &ft240 {T2: goal_free/ft_disc_t240_s0, T3: goal_free/ft_clutter_t240_s0, T4: goal_free/ft_ring_target_t240_s0, T5: goal_free/ft_ring_start_t240_s0}
+  ft_frs_t240:
     mode: frs
-    model: *ft1200
-  ft_flow_control_t3600:
+    model: *ft240
+  ft_mars_user_t240:
+    mode: frs
+    tune: *mars
+    model: *ft240
+    reversal_adapter:
+      user:
+        T2: {U1: goal_free/user_gain025y_n100_s0_on_ft_disc_t240, U2: goal_free/user_gain025x_n100_s0_on_ft_disc_t240, U3: goal_free/user_rot60_n100_s0_on_ft_disc_t240, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_disc_t240}
+        T3: {U1: goal_free/user_gain025y_n100_s0_on_ft_clutter_t240, U2: goal_free/user_gain025x_n100_s0_on_ft_clutter_t240, U3: goal_free/user_rot60_n100_s0_on_ft_clutter_t240, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_clutter_t240}
+        T4: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_target_t240, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_target_t240, U3: goal_free/user_rot60_n100_s0_on_ft_ring_target_t240, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_target_t240}
+        T5: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_start_t240, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_start_t240, U3: goal_free/user_rot60_n100_s0_on_ft_ring_start_t240, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_start_t240}
+  mars_t480:
+    mode: frs
+    tune: *mars
+    reversal_adapter:
+      user: cell
+      task: {T2: goal_free/task_disc_t480_s0_with_gain025y, T3: goal_free/task_clutter_t480_s0_with_gain025x, T4: goal_free/task_ring_target_t480_s0_with_rot60, T5: goal_free/task_ring_start_t480_s0_with_curl5_tau02}
+  ft_flow_control_t480:
     mode: flow_control
-    model: &ft3600 {T2: demo_time/flow_goaldrop_disc_large_ft_t3600_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t3600_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t3600_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t3600_s0}
-  ft_frs_t3600:
+    model: &ft480 {T2: goal_free/ft_disc_t480_s0, T3: goal_free/ft_clutter_t480_s0, T4: goal_free/ft_ring_target_t480_s0, T5: goal_free/ft_ring_start_t480_s0}
+  ft_frs_t480:
     mode: frs
-    model: *ft3600
-  ft_flow_control_t10800:
+    model: *ft480
+  ft_mars_user_t480:
+    mode: frs
+    tune: *mars
+    model: *ft480
+    reversal_adapter:
+      user:
+        T2: {U1: goal_free/user_gain025y_n100_s0_on_ft_disc_t480, U2: goal_free/user_gain025x_n100_s0_on_ft_disc_t480, U3: goal_free/user_rot60_n100_s0_on_ft_disc_t480, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_disc_t480}
+        T3: {U1: goal_free/user_gain025y_n100_s0_on_ft_clutter_t480, U2: goal_free/user_gain025x_n100_s0_on_ft_clutter_t480, U3: goal_free/user_rot60_n100_s0_on_ft_clutter_t480, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_clutter_t480}
+        T4: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_target_t480, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_target_t480, U3: goal_free/user_rot60_n100_s0_on_ft_ring_target_t480, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_target_t480}
+        T5: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_start_t480, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_start_t480, U3: goal_free/user_rot60_n100_s0_on_ft_ring_start_t480, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_start_t480}
+  mars_t900:
+    mode: frs
+    tune: *mars
+    reversal_adapter:
+      user: cell
+      task: {T2: goal_free/task_disc_t900_s0_with_gain025y, T3: goal_free/task_clutter_t900_s0_with_gain025x, T4: goal_free/task_ring_target_t900_s0_with_rot60, T5: goal_free/task_ring_start_t900_s0_with_curl5_tau02}
+  ft_flow_control_t900:
     mode: flow_control
-    model: &ft10800 {T2: demo_time/flow_goaldrop_disc_large_ft_t10800_s0, T3: demo_time/flow_goaldrop_wall_gap_ft_t10800_s0, T4: demo_time/flow_goaldrop_ring_goal_ft_t10800_s0, T5: demo_time/flow_goaldrop_ring_start_ft_t10800_s0}
-  ft_frs_t10800:
+    model: &ft900 {T2: goal_free/ft_disc_t900_s0, T3: goal_free/ft_clutter_t900_s0, T4: goal_free/ft_ring_target_t900_s0, T5: goal_free/ft_ring_start_t900_s0}
+  ft_frs_t900:
     mode: frs
-    model: *ft10800
+    model: *ft900
+  ft_mars_user_t900:
+    mode: frs
+    tune: *mars
+    model: *ft900
+    reversal_adapter:
+      user:
+        T2: {U1: goal_free/user_gain025y_n100_s0_on_ft_disc_t900, U2: goal_free/user_gain025x_n100_s0_on_ft_disc_t900, U3: goal_free/user_rot60_n100_s0_on_ft_disc_t900, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_disc_t900}
+        T3: {U1: goal_free/user_gain025y_n100_s0_on_ft_clutter_t900, U2: goal_free/user_gain025x_n100_s0_on_ft_clutter_t900, U3: goal_free/user_rot60_n100_s0_on_ft_clutter_t900, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_clutter_t900}
+        T4: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_target_t900, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_target_t900, U3: goal_free/user_rot60_n100_s0_on_ft_ring_target_t900, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_target_t900}
+        T5: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_start_t900, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_start_t900, U3: goal_free/user_rot60_n100_s0_on_ft_ring_start_t900, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_start_t900}
+  mars_t1800:
+    mode: frs
+    tune: *mars
+    reversal_adapter:
+      user: cell
+      task: {T2: goal_free/task_disc_t1800_s0_with_gain025y, T3: goal_free/task_clutter_t1800_s0_with_gain025x, T4: goal_free/task_ring_target_t1800_s0_with_rot60, T5: goal_free/task_ring_start_t1800_s0_with_curl5_tau02}
+  ft_flow_control_t1800:
+    mode: flow_control
+    model: &ft1800 {T2: goal_free/ft_disc_t1800_s0, T3: goal_free/ft_clutter_t1800_s0, T4: goal_free/ft_ring_target_t1800_s0, T5: goal_free/ft_ring_start_t1800_s0}
+  ft_frs_t1800:
+    mode: frs
+    model: *ft1800
+  ft_mars_user_t1800:
+    mode: frs
+    tune: *mars
+    model: *ft1800
+    reversal_adapter:
+      user:
+        T2: {U1: goal_free/user_gain025y_n100_s0_on_ft_disc_t1800, U2: goal_free/user_gain025x_n100_s0_on_ft_disc_t1800, U3: goal_free/user_rot60_n100_s0_on_ft_disc_t1800, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_disc_t1800}
+        T3: {U1: goal_free/user_gain025y_n100_s0_on_ft_clutter_t1800, U2: goal_free/user_gain025x_n100_s0_on_ft_clutter_t1800, U3: goal_free/user_rot60_n100_s0_on_ft_clutter_t1800, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_clutter_t1800}
+        T4: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_target_t1800, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_target_t1800, U3: goal_free/user_rot60_n100_s0_on_ft_ring_target_t1800, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_target_t1800}
+        T5: {U1: goal_free/user_gain025y_n100_s0_on_ft_ring_start_t1800, U2: goal_free/user_gain025x_n100_s0_on_ft_ring_start_t1800, U3: goal_free/user_rot60_n100_s0_on_ft_ring_start_t1800, U4: goal_free/user_curl5_tau02_n100_s0_on_ft_ring_start_t1800}
 tune:  # the baselines as their papers define them, each with its one knob tuned
   flow_control: {tau: [2, 4, 6, 8, 10, 12, 14, 16]}
   frs: {pinned_steps: [2, 4, 8, 16]}
-grid:
+grid:  # the goal-free grid's users, obstacle tasks and noise (configs/grid.yaml)
   users:
-    U1: {corruption: {scale: [1.0, 0.25]}, adapter: cursor_sim/user_gain025y_expert_n100_s0}
-    U2: {corruption: {scale: [0.25, 1.0]}, adapter: cursor_sim/user_gain025x_expert_n100_s0}
-    U3: {corruption: {rotation_deg: 60}, adapter: cursor_sim/user_rot60_expert_n100_s0}
-    U4: {corruption: {curl: 20, tau: 0.1}, adapter: cursor_sim/user_curl20_expert_n100_s0}
+    U1: {corruption: {scale: [1.0, 0.25]}, adapter: goal_free/user_gain025y_n100_s0}
+    U2: {corruption: {scale: [0.25, 1.0]}, adapter: goal_free/user_gain025x_n100_s0}
+    U3: {corruption: {rotation_deg: 60}, adapter: goal_free/user_rot60_n100_s0}
+    U4: {corruption: {curl: 5, tau: 0.2}, adapter: goal_free/user_curl5_tau02_n100_s0}
   tasks:
-    T2: {obstacle: {kind: disc, radius: 0.08, along: 0.5, offset: [0.012, 0.024]}, adapter: null}
-    T3: {obstacle: {kind: wall, along: 0.5, gap: 0.16, gap_offset: 0.14, radius: 0.015, extent: 0.4}, adapter: null}
-    T4: {obstacle: {kind: ring, around: goal, gap_angle: [15, 30]}, adapter: null}
-    T5: {obstacle: {kind: ring, around: start, gap_angle: [15, 30]}, adapter: null}
-  noises: [1.0]
+    T2: {obstacle: {kind: disc, radius: 0.04, along: 0.5, offset: [0.008, 0.015]}, adapter: null, time_limit_s: 4.0}
+    T3: {obstacle: {kind: clutter, count: 12, radius: 0.035, within: 0.45, start_clearance: 0.12}, adapter: null,
+         time_limit_s: 4.0}
+    T4: {obstacle: {kind: ring, around: target, ring_radius: 0.12, radius: 0.015, gap: 0.2, gap_away_from_start: [90, 120]},
+         adapter: null, time_limit_s: 6.0, min_target_sep: 0.35}
+    T5: {obstacle: {kind: ring, around: start, ring_radius: 0.14, radius: 0.02, arc: 180, gap_away_from_targets: [150, 180]},
+         adapter: null, time_limit_s: 6.0}
+  noises: [0.8]
   train: [[U1, T2], [U2, T3], [U3, T4], [U4, T5]]
 trials: {tune: 200, test: 500}
-focus: mars_t300
+focus: mars_t480
 against: [teleop]
 seed: 800
